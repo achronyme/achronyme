@@ -26,6 +26,11 @@ jobs:
         with:
           toolchain: 1.96.0
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: llvm-gate-${{ matrix.arch }}
+
       - name: Install LLVM 21
         uses: ./.github/actions/setup-llvm
         with:

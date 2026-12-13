@@ -4,11 +4,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-ACH="$REPO_ROOT/target/release/ach"
+ACH_PROFILE="${ACH_PROFILE:-ci}"
+ACH="$REPO_ROOT/target/$ACH_PROFILE/ach"
 
 # Build once
-echo "Building ach (release)..."
-cargo build --release --manifest-path="$REPO_ROOT/Cargo.toml" 2>/dev/null
+echo "Building ach ($ACH_PROFILE)..."
+cargo build --profile "$ACH_PROFILE" --manifest-path="$REPO_ROOT/Cargo.toml" 2>/dev/null
 
 PASS=0
 FAIL=0

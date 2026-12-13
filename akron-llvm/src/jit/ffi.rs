@@ -231,7 +231,7 @@ fn load_library() -> Result<SharedLibrary, String> {
         }
     }
     Err(format!(
-        "could not load a supported LLVM 21 shared library: {}",
+        "could not load a supported LLVM 21..=23 shared library: {}",
         errors.join("; ")
     ))
 }
@@ -243,9 +243,9 @@ unsafe fn load_library_candidate(path: &OsString) -> Result<SharedLibrary, Strin
     let mut minor = 0;
     let mut patch = 0;
     unsafe { get_version(&mut major, &mut minor, &mut patch) };
-    if major != 21 {
+    if !(21..=23).contains(&major) {
         return Err(format!(
-            "unsupported LLVM C API {major}.{minor}.{patch}; this backend requires LLVM 21"
+            "unsupported LLVM C API {major}.{minor}.{patch}; this backend requires LLVM 21..=23"
         ));
     }
 
@@ -280,6 +280,16 @@ fn library_candidates(selected: Option<OsString>) -> Vec<OsString> {
                 "libLLVM-21.so",
                 "/usr/lib64/libLLVM.so.21.1",
                 "/lib64/libLLVM.so.21.1",
+                "libLLVM.so.22.1",
+                "libLLVM.so.22",
+                "libLLVM-22.so",
+                "/usr/lib64/libLLVM.so.22.1",
+                "/lib64/libLLVM.so.22.1",
+                "libLLVM.so.23.1",
+                "libLLVM.so.23",
+                "libLLVM-23.so",
+                "/usr/lib64/libLLVM.so.23.1",
+                "/lib64/libLLVM.so.23.1",
             ]
             .into_iter()
             .map(OsString::from),

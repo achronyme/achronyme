@@ -62,10 +62,13 @@ clang_major="$(
     printf '%s\n' "$clang_version" |
         sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p'
 )"
-if [[ "$clang_major" != "21" ]]; then
-    echo "LLVM production gate requires Clang 21, found: $clang_version" >&2
-    exit 1
-fi
+case "$clang_major" in
+    21|22|23) ;;
+    *)
+        echo "LLVM production gate requires Clang 21..=23, found: $clang_version" >&2
+        exit 1
+        ;;
+esac
 
 echo "Gate host: $(uname -s) $(uname -m)"
 echo "Gate Rust: $(rustc --version)"
