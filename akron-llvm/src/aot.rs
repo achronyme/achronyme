@@ -68,9 +68,9 @@ impl AotCompiler {
             )));
         }
         let clang_version = clang_version(&self.options.clang)?;
-        if clang_version.major != 21 {
+        if !(21..=23).contains(&clang_version.major) {
             return Err(AotError::Configuration(format!(
-                "AOT requires clang 21, found {}.{}.{}",
+                "AOT requires clang 21..=23, found {}.{}.{}",
                 clang_version.major, clang_version.minor, clang_version.patch
             )));
         }

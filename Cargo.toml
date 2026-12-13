@@ -42,6 +42,20 @@ opt-level = 3
 codegen-units = 1
 panic = "abort"
 
+# Fast optimized profile for CI integration tests: keeps full runtime
+# optimization (opt-level = 3) while avoiding single-threaded fat LTO
+# to cut build time and peak RAM usage.
+[profile.ci]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+# Optimize external dependencies (especially arkworks / halo2 elliptic-curve
+# and finite-field crates) in dev/test builds while keeping workspace crates
+# unoptimized with debug_assertions enabled.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Montgomery field arithmetic and the R1CS optimizer's row reduction
 # dominate debug-profile test time; unoptimized they make the workspace
 # suite take over an hour. Optimizing only these math-heavy leaf crates

@@ -167,7 +167,7 @@ fn nested_bailout_error_program() -> CompiledProgram {
 fn orc_jit_executes_lowered_integer_arithmetic() {
     let program = arithmetic_program(OpCode::Add, 40, 2);
     let engine = JitEngine::compile(&program).unwrap();
-    assert_eq!(engine.llvm_version().major, 21);
+    assert!((21..=23).contains(&engine.llvm_version().major));
     assert_eq!(engine.optimization_pipeline(), "default<O2>");
     assert!(engine.compile_timings().lowering.as_nanos() > 0);
     assert!(engine.compile_timings().llvm_optimization.as_nanos() > 0);
