@@ -41,3 +41,6 @@ docs/dist/
 
 # Proving helpers
 scripts/proving/drand/node_modules/
+
+# Formal verification (Lean 4 / Lake build cache)
+formal/.lake/
