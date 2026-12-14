@@ -7,18 +7,36 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_INCREMENTAL: 0
 
 jobs:
   lint:
     name: Lint
-    runs-on: self-hosted
+    # Never schedule untrusted fork PRs on the self-hosted workstation.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure a Rust toolchain is on PATH
+      - name: Ensure a Rust toolchain is on PATH (self-hosted)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/setup-rust
+
+      - name: Install Rust 1.96.0 (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-lint
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -28,18 +46,34 @@ jobs:
 
   test:
     name: Test
-    runs-on: self-hosted
+    # Never schedule untrusted fork PRs on the self-hosted workstation.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-24.04' }}
     concurrency:
-      group: ci-test-self-hosted
+      group: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'ci-test-self-hosted' || format('ci-test-fork-{0}', github.ref) }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure a Rust toolchain is on PATH
+      - name: Ensure a Rust toolchain is on PATH (self-hosted)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/setup-rust
+
+      - name: Install Rust 1.96.0 (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache Rust build artifacts (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
 
       - name: Ensure LLVM tools (21..=23) are on PATH
         uses: ./.github/actions/setup-llvm
+        with:
+          install: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'true' || 'false' }}
 
       - name: Build
         run: cargo build --workspace
@@ -55,22 +89,45 @@ jobs:
 
   formal:
     name: Formal Verification (Lean 4)
-    runs-on: [self-hosted, lean4]
+    # Never schedule untrusted fork PRs on the self-hosted workstation.
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted", "lean4"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure a Rust toolchain is on PATH
+      - name: Ensure a Rust toolchain is on PATH (self-hosted)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/setup-rust
+
+      - name: Install Rust 1.96.0 (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache Rust build artifacts (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-formal
+
+      - name: Install Lean 4 elan toolchain (hosted)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "${ELAN_HOME:-$HOME/.elan}/bin" >> "$GITHUB_PATH"
 
       - name: Ensure Lean 4 toolchain is on PATH
         shell: bash
         run: |
+          set -euo pipefail
           elan_bin="${ELAN_HOME:-$HOME/.elan}/bin"
           if [ -x "$elan_bin/lake" ]; then
             echo "$elan_bin" >> "$GITHUB_PATH"
           fi
-          "$elan_bin/lake" --version
-          "$elan_bin/lean" --version
+          (cd formal && "$elan_bin/lake" --version && "$elan_bin/lean" --version)
 
       - name: Verify Lean 4 proofs and Rust translation validation
         run: bash formal/check.sh --with-rust
@@ -78,7 +135,11 @@ jobs:
   proving:
     name: Proving conformance
     uses: ./.github/workflows/proving-conformance.yml
+    with:
+      use_self_hosted: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
   llvm:
     name: LLVM production gate
     uses: ./.github/workflows/llvm-production-gate.yml
+    with:
+      use_self_hosted: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
