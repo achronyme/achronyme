@@ -10,31 +10,26 @@ permissions:
 jobs:
   conformance:
     name: Trusted setup and proof interoperability
-    runs-on: ubuntu-24.04
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.96.0
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96.0
+      - name: Ensure a Rust toolchain is on PATH
+        uses: ./.github/actions/setup-rust
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: proving-conformance
-
-      - name: Install Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
+      - name: Verify Node.js runtime
+        shell: bash
+        run: |
+          node --version
+          npm --version
 
       - name: Install pinned snarkjs
         shell: bash
         run: |
           set -euo pipefail
           snarkjs_root="$RUNNER_TEMP/achronyme-snarkjs"
+          rm -rf "$snarkjs_root"
           npm install --prefix "$snarkjs_root" --no-audit --no-fund \
             --no-package-lock snarkjs@0.7.6
           test -x "$snarkjs_root/node_modules/.bin/snarkjs"
