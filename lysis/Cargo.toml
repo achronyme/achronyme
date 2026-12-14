@@ -14,6 +14,7 @@ categories.workspace = true
 artik = { path = "../artik" }
 lysis-types = { path = "../lysis-types" }
 memory = { path = "../memory" }
+hashbrown = { version = "0.16", default-features = false, features = ["inline-more"] }
 indexmap = "2"
 rustc-hash = "2"
 siphasher = "1"

@@ -75,11 +75,19 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 }
             }
             let out = self.cs.mul_lc(a, b);
-            self.push_witness_op(WitnessOp::Multiply {
-                target: out,
-                a: a.clone(),
-                b: b.clone(),
-            });
+            if let (Some(av), Some(bv)) = (a.as_single_variable(), b.as_single_variable()) {
+                self.push_witness_op(WitnessOp::MulVars {
+                    target: out,
+                    a: av,
+                    b: bv,
+                });
+            } else {
+                self.push_witness_op(WitnessOp::Multiply(Box::new(crate::witness::MultiplyOp {
+                    target: out,
+                    a: a.clone(),
+                    b: b.clone(),
+                })));
+            }
             return LinearCombination::from_variable(out);
         }
 
@@ -110,11 +118,19 @@ impl<F: FieldBackend> R1CSCompiler<F> {
 
         // General case: allocate witness for product (1 constraint)
         let out = self.cs.mul_lc(&a_mat, &b_mat);
-        self.push_witness_op(WitnessOp::Multiply {
-            target: out,
-            a: a_mat,
-            b: b_mat,
-        });
+        if let (Some(av), Some(bv)) = (a_mat.as_single_variable(), b_mat.as_single_variable()) {
+            self.push_witness_op(WitnessOp::MulVars {
+                target: out,
+                a: av,
+                b: bv,
+            });
+        } else {
+            self.push_witness_op(WitnessOp::Multiply(Box::new(crate::witness::MultiplyOp {
+                target: out,
+                a: a_mat,
+                b: b_mat,
+            })));
+        }
         LinearCombination::from_variable(out)
     }
 
@@ -141,11 +157,19 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         });
         let den_inv_lc = LinearCombination::from_variable(den_inv);
         let out = self.cs.mul_lc(num, &den_inv_lc);
-        self.push_witness_op(WitnessOp::Multiply {
-            target: out,
-            a: num.clone(),
-            b: den_inv_lc,
-        });
+        if let Some(nv) = num.as_single_variable() {
+            self.push_witness_op(WitnessOp::MulVars {
+                target: out,
+                a: nv,
+                b: den_inv,
+            });
+        } else {
+            self.push_witness_op(WitnessOp::Multiply(Box::new(crate::witness::MultiplyOp {
+                target: out,
+                a: num.clone(),
+                b: den_inv_lc,
+            })));
+        }
         Ok(LinearCombination::from_variable(out))
     }
 
@@ -174,9 +198,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             );
             sum.add_term(bit_var, coeff);
             coeff = coeff.mul(&two);
-            self.push_witness_op(WitnessOp::BitExtract {
+            self.push_witness_op(WitnessOp::BitExtractVar {
                 target: bit_var,
-                source: src_lc.clone(),
+                source: src_var,
                 bit_index: i,
             });
         }
@@ -226,9 +250,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             );
             sum.add_term(bit_var, coeff);
             coeff = coeff.mul(&two);
-            self.push_witness_op(WitnessOp::BitExtract {
+            self.push_witness_op(WitnessOp::BitExtractVar {
                 target: bit_var,
-                source: src_lc.clone(),
+                source: src_var,
                 bit_index: i,
             });
             if i == top_index {

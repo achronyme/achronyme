@@ -14,6 +14,11 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             bindings: HashMap::new(),
             public_inputs: Vec::new(),
             witnesses: Vec::new(),
+            compact_input_bindings: false,
+            compact_input_names: Vec::new(),
+            compact_input_records: Vec::new(),
+            compact_pub_count: 0,
+            compact_wit_count: 0,
             prime_id: PrimeId::Bn254,
             poseidon_params: None,
             witness_ops: SegmentedVec::new(),
@@ -93,6 +98,32 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         let mut c = Self::new();
         c.track_constraint_origins = false;
         c
+    }
+
+    /// Store declared input `(name, wire)` bindings in a contiguous UTF-8 byte
+    /// arena instead of duplicating every `String` across `bindings: HashMap`
+    /// and `public_inputs`/`witnesses: Vec<String>`.
+    ///
+    /// Saves ~220–300 MiB and millions of `String` clones + SipHash inserts on
+    /// multi-million-witness circuits where inputs are only scanned once during
+    /// witness seeding (`fill_witness_seeded_and_compacted`).
+    pub fn enable_compact_input_bindings(&mut self) {
+        self.compact_input_bindings = true;
+    }
+
+    /// True if compact arena-backed input bindings are active.
+    pub fn uses_compact_input_bindings(&self) -> bool {
+        self.compact_input_bindings
+    }
+
+    /// `(num_public_inputs, num_witness_inputs)` across both normal and
+    /// compact input-binding modes.
+    pub fn input_counts(&self) -> (usize, usize) {
+        if self.compact_input_bindings {
+            (self.compact_pub_count, self.compact_wit_count)
+        } else {
+            (self.public_inputs.len(), self.witnesses.len())
+        }
     }
 
     /// Create a compiler that folds linear-constraint elimination into
@@ -302,6 +333,21 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         let (subs, stats) = self.cs.optimize_linear();
         self.install_finalize_substitutions(subs);
         stats
+    }
+
+    /// Run O1 optimization and immediately compact referenced wires in place,
+    /// dropping the eliminated-wire `SubstitutionMap` BEFORE the flattening
+    /// apply pass expands surviving constraints and BEFORE dedup / compaction.
+    ///
+    /// Returns `(gather, stats)` and clears `constraint_origins` and
+    /// `substitution_map`. Callers use `gather` with
+    /// [`Self::fill_witness_seeded_and_compacted`] or
+    /// [`crate::witness::WitnessGenerator::from_compiler_compacted`].
+    pub fn optimize_r1cs_and_compact(&mut self) -> (Vec<usize>, R1CSOptimizeResult) {
+        let _ = self.cs.take_collapse_substitution_map();
+        self.substitution_map = None;
+        self.constraint_origins.clear();
+        self.cs.optimize_linear_and_compact_in_place()
     }
 
     /// Install a finalize pass's substitution map: compose it with the

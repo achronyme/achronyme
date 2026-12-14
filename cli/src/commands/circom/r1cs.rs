@@ -43,7 +43,9 @@ where
     // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
     // `constraint_origins`; skip populating that parallel Vec during emission.
     let mut compiler = if !no_optimize {
-        R1CSCompiler::<F>::new_prover()
+        let mut c = R1CSCompiler::<F>::new_prover();
+        c.enable_compact_input_bindings();
+        c
     } else {
         R1CSCompiler::<F>::new()
     };
@@ -80,8 +82,7 @@ where
             None
         }
     };
-    let n_public = compiler.public_inputs.len();
-    let n_witness = compiler.witnesses.len();
+    let (n_public, n_witness) = compiler.input_counts();
     compiler.release_emission_state();
     // Ensure diagnostic-only program is dropped if not needed.
     if release_optimized_program && !no_optimize {
@@ -97,9 +98,16 @@ where
 
     // Bind and parse trusted key material against the optimized circuit
     // before hint evaluation or witness generation.
+    let mut full_num_vars = compiler.cs.num_variables();
+    let mut wire_gather: Option<Vec<usize>> = None;
     if !no_optimize {
         let t_opt = std::time::Instant::now();
-        let r1cs_stats = compiler.optimize_r1cs();
+        full_num_vars = compiler.cs.num_variables();
+        // Run O1 and compact referenced wires in place, dropping the
+        // eliminated-wire `substitution_map` BEFORE the flattening apply pass
+        // expands surviving constraints (~350–450 MiB peak RSS cut).
+        let (gather, r1cs_stats) = compiler.optimize_r1cs_and_compact();
+        wire_gather = Some(gather);
         if release_optimized_program {
             trim_allocator_if_large(r1cs_stats.constraints_before);
         }
@@ -132,7 +140,7 @@ where
     // to the fill, which re-runs the same big-integer programs.
     let t_hints = std::time::Instant::now();
     let mut artik_memo = artik::ArtikMemo::<F>::new();
-    let input_map = walk_hints(&mut artik_memo)?;
+    let mut input_map = Some(walk_hints(&mut artik_memo)?);
     if stage_prof {
         eprintln!(
             "[STAGE] walk_hints: {:.3}s",
@@ -143,23 +151,37 @@ where
 
     let (witness_vec, generator) = {
         let t_fill = std::time::Instant::now();
-        let witness_vec = compiler
-            .fill_witness_with(|name| input_map.lookup(name))
-            .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+        let release_bindings = !want_reusable;
+        let trim_after_inputs = release_optimized_program && !no_optimize;
+        let large_hint = full_num_vars;
+        let witness_vec = {
+            let map_slot = std::cell::RefCell::new(input_map.take());
+            compiler
+                .fill_witness_seeded_and_compacted(
+                    full_num_vars,
+                    wire_gather.as_deref(),
+                    release_bindings,
+                    |name| map_slot.borrow().as_ref().and_then(|m| m.lookup(name)),
+                    || {
+                        // Drop `SlotEnv` right after Step 3a (before Step 3b replay)
+                        // so its byte arena never stacks with peak replay/export RAM.
+                        let _ = map_slot.borrow_mut().take();
+                        if trim_after_inputs {
+                            trim_allocator_if_large(large_hint);
+                        }
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+        };
         if stage_prof {
             eprintln!(
                 "[STAGE] fill_witness: {:.3}s",
                 t_fill.elapsed().as_secs_f64()
             );
         }
-        // The merged input/hint env is read only by the fill above.
-        drop(input_map);
 
         // A single-shot run never replays the witness-op trace after the
-        // fill; shed it (and the Artik cache) immediately. Note that
-        // `fill_witness` already ran the `substitution_map` post-fixup
-        // (verified idempotent in `formal/Achronyme/R1CS/Substitution.lean`),
-        // so no second fixup pass is needed here.
+        // fill; shed it (and the Artik cache) immediately.
         if !want_reusable {
             compiler.witness_ops = Default::default();
             let _ = compiler.take_artik_memo();
@@ -209,7 +231,9 @@ where
 
         // The witness-op trace stays pristine through optimize_r1cs, so the
         // generator captured here replays correctly for any further input set.
-        let generator = want_reusable.then(|| WitnessGenerator::from_compiler(&compiler));
+        let generator = want_reusable.then(|| {
+            WitnessGenerator::from_compiler_compacted(&compiler, full_num_vars, wire_gather.take())
+        });
         (witness_vec, generator)
     };
 
@@ -369,23 +393,83 @@ fn path_stem(path: &str) -> &std::path::Path {
         .unwrap_or(std::path::Path::new("."))
 }
 
-/// On Linux/glibc, return freed heap arenas to the OS between memory-heavy
-/// pipeline phases (after dropping the Lysis interner + `lc_map`, and after
-/// dropping O1's transient flattening/cluster working set) so subsequent
-/// stages (`optimize_r1cs`, `walk_hints`) do not stack on top of retained
-/// fragmentation. Gated on large circuits (`>= 100k` constraints) so tiny
-/// circuits pay zero overhead.
-fn trim_allocator_if_large(constraints: usize) {
-    if constraints < 100_000 {
+/// Return freed allocator pages to the OS between memory-heavy pipeline phases
+/// (after dropping the Lysis interner + `lc_map`, after dropping O1's cluster
+/// and `substitution_map` working set, and after dropping `SlotEnv`).
+///
+/// The `ach` binary installs `tikv_jemallocator::Jemalloc` (`_rjem_` symbol
+/// prefix) on non-MSVC targets; calling glibc `malloc_trim(0)` was a no-op
+/// under jemalloc, leaving hundreds of MiB of dirty extents and per-thread
+/// Rayon `tcache` slabs resident across stages. Here we flush every Rayon
+/// worker `tcache`, flush the main thread's `tcache`, and purge all jemalloc
+/// arenas (`MALLCTL_ARENAS_ALL = 4096`), plus tighten dirty/muzzy decay to
+/// 500 ms once on large circuits (`>= 100k` constraints/wires).
+fn trim_allocator_if_large(scale_hint: usize) {
+    if scale_hint < 100_000 {
         return;
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(not(target_env = "msvc"))]
     {
+        use std::ffi::c_char;
+        use std::sync::Once;
+
         unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
+            fn _rjem_mallctl(
+                name: *const c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
         }
+
+        static TUNE_DECAY: Once = Once::new();
+        TUNE_DECAY.call_once(|| {
+            let mut decay_ms: isize = 500;
+            let len = std::mem::size_of::<isize>();
+            unsafe {
+                let _ = _rjem_mallctl(
+                    c"arenas.dirty_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    (&raw mut decay_ms).cast(),
+                    len,
+                );
+                let _ = _rjem_mallctl(
+                    c"arenas.muzzy_decay_ms".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    (&raw mut decay_ms).cast(),
+                    len,
+                );
+            }
+        });
+
+        let flush_tcache = || unsafe {
+            let _ = _rjem_mallctl(
+                c"thread.tcache.flush".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        };
+
+        if rayon::current_num_threads() > 1 {
+            rayon::broadcast(|_| flush_tcache());
+        }
+        flush_tcache();
+
+        // `arena.4096.purge` = `MALLCTL_ARENAS_ALL`: purge all dirty pages across
+        // every jemalloc arena back to the OS immediately.
         unsafe {
-            let _ = malloc_trim(0);
+            let _ = _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
         }
     }
 }

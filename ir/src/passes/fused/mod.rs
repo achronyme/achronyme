@@ -98,7 +98,7 @@ pub enum FusedInstructionStream<F: FieldBackend> {
 /// Owned single-pass iterator over the post-optimize instruction stream.
 pub enum FusedInstructionIter<F: FieldBackend> {
     Fused {
-        events: std::iter::Enumerate<IntoEmissionEvents<F>>,
+        events: Box<std::iter::Enumerate<IntoEmissionEvents<F>>>,
         dead: Vec<bool>,
         taut: Vec<bool>,
         folded: FxHashMap<u32, FieldElement<F>>,
@@ -383,10 +383,12 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 rewrites,
                 ..
             } => {
-                let events = interner
-                    .into_emission_events()
-                    .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
-                    .enumerate();
+                let events = Box::new(
+                    interner
+                        .into_emission_events()
+                        .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
+                        .enumerate(),
+                );
                 FusedInstructionIter::Fused {
                     events,
                     dead,
@@ -417,10 +419,12 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 ..
             } => {
                 let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
-                let events = interner
-                    .into_emission_events()
-                    .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
-                    .enumerate();
+                let events = Box::new(
+                    interner
+                        .into_emission_events()
+                        .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
+                        .enumerate(),
+                );
                 let iter = FusedInstructionIter::Fused {
                     events,
                     dead,

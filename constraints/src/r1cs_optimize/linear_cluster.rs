@@ -106,6 +106,20 @@ pub fn optimize_linear_clustered<F: FieldBackend>(
     optimize_linear_clustered_with_protected(constraints, num_pub_inputs, &HashSet::new())
 }
 
+/// Same as [`optimize_linear_clustered`], but drops `all_subs` inside
+/// `canonicalize_against_constraints` BEFORE the apply pass expands
+/// `constraints` and BEFORE dedup / final trivial sweep. Used when the caller
+/// immediately compacts wires (`compact_referenced_in_place`) and discards
+/// the eliminated-wire substitution map.
+pub fn optimize_linear_clustered_drop_subs<F: FieldBackend>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+) -> R1CSOptimizeResult {
+    let (_, stats) =
+        optimize_linear_clustered_inner(constraints, num_pub_inputs, &HashSet::new(), true);
+    stats
+}
+
 /// Like `optimize_linear_clustered`, but also protects extra variable
 /// indices from substitution. Used by O2's outer loop to shield
 /// decompose aux wires.
@@ -113,6 +127,15 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     constraints: &mut Vec<Constraint<F>>,
     num_pub_inputs: usize,
     extra_protected: &HashSet<usize>,
+) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
+    optimize_linear_clustered_inner(constraints, num_pub_inputs, extra_protected, false)
+}
+
+fn optimize_linear_clustered_inner<F: FieldBackend>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+    extra_protected: &HashSet<usize>,
+    drop_subs_early: bool,
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
     let constraints_before = constraints.len();
 
@@ -465,7 +488,15 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     // clusters partition variables, so the unioned map is acyclic outside
     // the greedy's contribution -- this only does real work there.
     let t0 = timings.enabled().then(std::time::Instant::now);
-    super::flatten::canonicalize_against_constraints(&mut all_subs, constraints);
+    let variables_eliminated = if drop_subs_early {
+        let count_before_drop = all_subs.len();
+        super::flatten::canonicalize_against_constraints_dropping_subs(all_subs, constraints);
+        all_subs = FxHashMap::default();
+        count_before_drop
+    } else {
+        super::flatten::canonicalize_against_constraints(&mut all_subs, constraints);
+        all_subs.len()
+    };
     if let Some(t) = t0 {
         t_canonicalize += t.elapsed();
     }
@@ -482,7 +513,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     let result = R1CSOptimizeResult {
         constraints_before,
         constraints_after: constraints.len(),
-        variables_eliminated: all_subs.len(),
+        variables_eliminated,
         duplicates_removed,
         trivial_removed: total_trivial_removed,
         rounds,

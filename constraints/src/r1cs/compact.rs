@@ -80,6 +80,56 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         );
         (compacted, gather)
     }
+
+    /// In-place counterpart of [`Self::compact_referenced`].
+    ///
+    /// Remaps every `Variable` index inside `self.constraints` in place without
+    /// allocating a second constraint vector, updates `self.num_variables` to
+    /// `gather.len()`, and returns `gather` (strictly ascending old wire indices).
+    ///
+    /// Because `gather` is strictly ascending (`new_idx <= gather[new_idx]`), a
+    /// witness vector of the original length can also be compacted in place via
+    /// `for (new_idx, &old_idx) in gather.iter().enumerate() { w[new_idx] = w[old_idx]; }`.
+    pub fn compact_referenced_in_place(&mut self) -> Vec<usize> {
+        let (num_variables, num_pub_inputs, constraints) = self.compaction_parts_mut();
+        let nv = *num_variables;
+        let mut keep = vec![false; nv];
+        for slot in keep.iter_mut().take(num_pub_inputs + 1) {
+            *slot = true;
+        }
+        for c in constraints.iter() {
+            for lc in [&c.a, &c.b, &c.c] {
+                for (var, _) in lc.terms() {
+                    keep[var.index()] = true;
+                }
+            }
+        }
+
+        let kept_count = keep.iter().filter(|k| **k).count();
+        if kept_count == nv {
+            return (0..nv).collect();
+        }
+
+        let mut old_to_new = vec![usize::MAX; nv];
+        let mut gather = Vec::with_capacity(kept_count);
+        for (old, &kept) in keep.iter().enumerate() {
+            if kept {
+                old_to_new[old] = gather.len();
+                gather.push(old);
+            }
+        }
+        drop(keep);
+
+        for c in constraints.iter_mut() {
+            for lc in [&mut c.a, &mut c.b, &mut c.c] {
+                for (var, _) in &mut lc.terms {
+                    *var = Variable(old_to_new[var.index()]);
+                }
+            }
+        }
+        *num_variables = gather.len();
+        gather
+    }
 }
 
 #[cfg(test)]
@@ -187,5 +237,27 @@ mod tests {
         assert_eq!(compacted.num_pub_inputs(), 1);
         assert_eq!(gather[1], 1);
         assert_eq!(compacted.num_variables(), 3);
+    }
+
+    #[test]
+    fn compact_referenced_in_place_matches_copy_exact() {
+        let (mut cs, mut witness) = gappy_system();
+        let (expected, expected_gather) = cs.compact_referenced();
+        let gather = cs.compact_referenced_in_place();
+        assert_eq!(gather, expected_gather);
+        assert_eq!(cs.num_variables(), expected.num_variables());
+        assert_eq!(cs.num_pub_inputs(), expected.num_pub_inputs());
+        assert_eq!(cs.num_constraints(), expected.num_constraints());
+        for (a, b) in cs.constraints().iter().zip(expected.constraints().iter()) {
+            assert_eq!(a.a.terms(), b.a.terms());
+            assert_eq!(a.b.terms(), b.b.terms());
+            assert_eq!(a.c.terms(), b.c.terms());
+        }
+        // In-place witness compaction via ascending `gather` must verify cleanly.
+        for (new_idx, &old_idx) in gather.iter().enumerate() {
+            witness[new_idx] = witness[old_idx];
+        }
+        witness.truncate(gather.len());
+        assert!(cs.verify(&witness).is_ok());
     }
 }

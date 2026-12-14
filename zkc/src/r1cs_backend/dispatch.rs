@@ -28,16 +28,39 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     IrVisibility::Public => {
                         let v = self.cs.alloc_input();
                         if self.track_input_metadata {
-                            self.bindings.insert(name.clone(), v);
-                            self.public_inputs.push(name.clone());
+                            if self.compact_input_bindings {
+                                self.compact_input_names.extend_from_slice(name.as_bytes());
+                                let end = u32::try_from(self.compact_input_names.len())
+                                    .expect("compact input-name arena exceeded 4 GiB");
+                                let raw_var = u32::try_from(v.index())
+                                    .expect("wire index exceeded 31-bit compact limit");
+                                debug_assert!(raw_var & (1u32 << 31) == 0);
+                                self.compact_input_records
+                                    .push((end, raw_var | (1u32 << 31)));
+                                self.compact_pub_count += 1;
+                            } else {
+                                self.bindings.insert(name.clone(), v);
+                                self.public_inputs.push(name.clone());
+                            }
                         }
                         v
                     }
                     IrVisibility::Witness => {
                         let v = self.cs.alloc_witness();
                         if self.track_input_metadata {
-                            self.bindings.insert(name.clone(), v);
-                            self.witnesses.push(name.clone());
+                            if self.compact_input_bindings {
+                                self.compact_input_names.extend_from_slice(name.as_bytes());
+                                let end = u32::try_from(self.compact_input_names.len())
+                                    .expect("compact input-name arena exceeded 4 GiB");
+                                let raw_var = u32::try_from(v.index())
+                                    .expect("wire index exceeded 31-bit compact limit");
+                                debug_assert!(raw_var & (1u32 << 31) == 0);
+                                self.compact_input_records.push((end, raw_var));
+                                self.compact_wit_count += 1;
+                            } else {
+                                self.bindings.insert(name.clone(), v);
+                                self.witnesses.push(name.clone());
+                            }
                         }
                         v
                     }
@@ -153,11 +176,21 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     );
                     sum.add_term(bit_var, coeff);
                     coeff = coeff.mul(&two);
-                    self.push_witness_op(WitnessOp::BitExtract {
-                        target: bit_var,
-                        source: lc.clone(),
-                        bit_index: i,
-                    });
+                    if let Some(src_var) = lc.as_single_variable() {
+                        self.push_witness_op(WitnessOp::BitExtractVar {
+                            target: bit_var,
+                            source: src_var,
+                            bit_index: i,
+                        });
+                    } else {
+                        self.push_witness_op(WitnessOp::BitExtract(Box::new(
+                            crate::witness::BitExtractOp {
+                                target: bit_var,
+                                source: lc.clone(),
+                                bit_index: i,
+                            },
+                        )));
+                    }
                 }
                 self.cs.enforce_equal(lc.clone(), sum);
                 // Record tightest proven bound for IsLt/IsLe optimization
@@ -236,11 +269,11 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 // enforce: diff * eq_result = 0
                 let inv_var = self.cs.alloc_witness();
                 let eq_var = self.cs.alloc_witness();
-                self.push_witness_op(WitnessOp::IsZero {
+                self.push_witness_op(WitnessOp::IsZero(Box::new(crate::witness::IsZeroOp {
                     diff: diff.clone(),
                     target_inv: inv_var,
                     target_result: eq_var,
-                });
+                })));
                 let inv_lc = LinearCombination::from_variable(inv_var);
                 let eq_lc = LinearCombination::from_variable(eq_var);
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
@@ -256,11 +289,11 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 // IsZero gadget then negate
                 let inv_var = self.cs.alloc_witness();
                 let eq_var = self.cs.alloc_witness();
-                self.push_witness_op(WitnessOp::IsZero {
+                self.push_witness_op(WitnessOp::IsZero(Box::new(crate::witness::IsZeroOp {
                     diff: diff.clone(),
                     target_inv: inv_var,
                     target_result: eq_var,
-                });
+                })));
                 let inv_lc = LinearCombination::from_variable(inv_var);
                 let eq_lc = LinearCombination::from_variable(eq_var);
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
@@ -415,13 +448,15 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 );
                 let internal_count = self.cs.num_variables() - internal_start;
 
-                self.push_witness_op(WitnessOp::PoseidonHash {
-                    left: left_var,
-                    right: right_var,
-                    output: hash_var,
-                    internal_start,
-                    internal_count,
-                });
+                self.push_witness_op(WitnessOp::PoseidonHash(Box::new(
+                    crate::witness::PoseidonHashOp {
+                        left: left_var,
+                        right: right_var,
+                        output: hash_var,
+                        internal_start,
+                        internal_count,
+                    },
+                )));
 
                 self.cache_lc(*result, LinearCombination::from_variable(hash_var));
             }
@@ -476,9 +511,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.bool_enforced.insert(*bit_ssa);
                     sum.add_term(bit_var, coeff);
                     coeff = coeff.mul(&two);
-                    self.push_witness_op(WitnessOp::BitExtract {
+                    self.push_witness_op(WitnessOp::BitExtractVar {
                         target: bit_var,
-                        source: src_lc.clone(),
+                        source: src_var,
                         bit_index: i as u32,
                     });
                     // Register each bit in lc_map so subsequent instructions can use it
@@ -526,11 +561,13 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.fresh_unconstrained_ssa.insert(*out_ssa);
                 }
                 let interned = self.intern_artik_program(&call.program_bytes);
-                self.push_witness_op(WitnessOp::ArtikCall {
-                    outputs: output_vars,
-                    inputs: input_vars,
-                    program_bytes: interned,
-                });
+                self.push_witness_op(WitnessOp::ArtikCall(Box::new(
+                    crate::witness::ArtikCallOp {
+                        outputs: output_vars,
+                        inputs: input_vars,
+                        program_bytes: interned,
+                    },
+                )));
             }
         }
 

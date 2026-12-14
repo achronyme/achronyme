@@ -22,7 +22,8 @@
 
 use memory::field::FieldBackend;
 
-use crate::intern::interner::Emission;
+use crate::intern::interner::storage::{ChunkedDrain, CompactTimelineBitIter};
+use crate::intern::interner::{Emission, NodeMeta};
 use crate::intern::{NodeId, NodeInterner, NodeKey, SideEffect};
 
 /// One borrowed emission-timeline entry.
@@ -59,7 +60,7 @@ impl<F: FieldBackend> NodeInterner<F> {
             return None;
         }
         Some(self.timeline.iter().map(move |event| {
-            match *event {
+            match event {
                 Emission::Pure(idx) => {
                     let (key, meta) = self
                         .nodes
@@ -84,7 +85,7 @@ impl<F: FieldBackend> NodeInterner<F> {
         if !self.is_eager() {
             return None;
         }
-        Some(match *self.timeline.get(idx)? {
+        Some(match self.timeline.get(idx)? {
             Emission::Pure(i) => {
                 let (key, meta) = self
                     .nodes
@@ -103,6 +104,8 @@ impl<F: FieldBackend> NodeInterner<F> {
     /// Consuming timeline-ordered iteration over the emission stream.
     /// Yields the same sequence as [`Self::materialize`] (before its
     /// `InstructionKind` conversion), without building the flat Vec.
+    /// Drops the node hash table immediately and frees each 262K chunk of
+    /// `nodes` and `effects` incrementally as the stream is consumed.
     /// Returns the interner back via `Err` when it is not eager.
     pub fn into_emission_events(self) -> Result<IntoEmissionEvents<F>, Box<Self>> {
         if !self.is_eager() {
@@ -125,40 +128,42 @@ impl<F: FieldBackend> NodeInterner<F> {
             "every effect emission records exactly one Effect event"
         );
         Ok(IntoEmissionEvents {
-            timeline: self.timeline.into_iter(),
-            nodes: self.nodes.into_iter(),
-            effects: self.effects.into_iter(),
+            timeline: self.timeline.into_bit_iter(),
+            nodes: self.nodes.into_chunked_iter(),
+            effects: self.effects.into_chunked_iter(),
         })
     }
 }
 
 /// Consuming iterator returned by [`NodeInterner::into_emission_events`].
 pub struct IntoEmissionEvents<F: FieldBackend> {
-    timeline: std::vec::IntoIter<Emission>,
-    nodes: indexmap::map::IntoIter<NodeKey<F>, crate::intern::NodeMeta>,
-    effects: std::vec::IntoIter<SideEffect>,
+    timeline: CompactTimelineBitIter,
+    nodes: ChunkedDrain<(NodeKey<F>, NodeMeta)>,
+    effects: ChunkedDrain<SideEffect>,
 }
 
 impl<F: FieldBackend> Iterator for IntoEmissionEvents<F> {
     type Item = EmissionEvent<F>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        match self.timeline.next()? {
-            Emission::Pure(_) => {
-                let (key, meta) = self
-                    .nodes
-                    .next()
-                    .expect("timeline Pure count equals node count");
-                Some(EmissionEvent::Pure { id: meta.id, key })
-            }
-            Emission::Effect(_) => Some(EmissionEvent::Effect(
+        let is_effect = self.timeline.next()?;
+        if !is_effect {
+            let (key, meta) = self
+                .nodes
+                .next()
+                .expect("timeline Pure count equals node count");
+            Some(EmissionEvent::Pure { id: meta.id, key })
+        } else {
+            Some(EmissionEvent::Effect(
                 self.effects
                     .next()
                     .expect("timeline Effect count equals effect count"),
-            )),
+            ))
         }
     }
 
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.timeline.size_hint()
     }

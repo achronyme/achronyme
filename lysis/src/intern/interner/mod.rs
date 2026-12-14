@@ -21,9 +21,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use indexmap::IndexMap;
 use memory::field::{Bn254Fr, FieldBackend, FieldElement};
-use rustc_hash::FxBuildHasher;
 
 use crate::intern::effect::{EffectId, SideEffect};
 use crate::intern::hash::deterministic_hash;
@@ -32,7 +30,10 @@ use crate::intern::span::{SpanList, SpanRange};
 use crate::intern::{InstructionKind, NodeId};
 
 mod core;
+pub(crate) mod storage;
 mod streaming;
+
+pub(crate) use storage::{ChunkedEffects, ChunkedNodeMap, CompactTimeline};
 
 #[cfg(test)]
 mod tests;
@@ -90,15 +91,15 @@ pub enum Emission {
 /// insertion order regardless of the bucket hasher.
 #[derive(Debug, Clone)]
 pub struct NodeInterner<F: FieldBackend = Bn254Fr> {
-    pub(crate) nodes: IndexMap<NodeKey<F>, NodeMeta, FxBuildHasher>,
-    pub(crate) effects: Vec<SideEffect>,
+    pub(crate) nodes: ChunkedNodeMap<F>,
+    pub(crate) effects: ChunkedEffects,
     pub(crate) node_spans: Vec<SpanList>,
     pub(crate) effect_spans: Vec<SpanList>,
-    /// Global emission order: one entry per *new* pure insertion + one
-    /// per side-effect. Dedup hits do not add to the timeline since
-    /// the pure slot already appears. Unused under the streaming path
-    /// (output is built incrementally on emission, no replay needed).
-    pub(crate) timeline: Vec<Emission>,
+    /// Global emission order: one bit per *new* pure insertion (`0`) or
+    /// side-effect (`1`), plus a `u32` prefix count per 64 events (`~1.95 MiB`
+    /// for 10.5M events vs `161 MiB` for `Vec<Emission>`). Dedup hits do not
+    /// add to the timeline. Unused under the streaming path.
+    pub(crate) timeline: CompactTimeline,
     /// Monotonic across both pure and opaque ids. Never rewound.
     pub(crate) next_node_id: u64,
     /// When false, `node_spans` / `effect_spans` are never populated.
@@ -174,11 +175,11 @@ impl<F: FieldBackend> NodeInterner<F> {
     /// historical behavior.
     pub fn new() -> Self {
         Self {
-            nodes: IndexMap::with_hasher(FxBuildHasher),
-            effects: Vec::new(),
+            nodes: ChunkedNodeMap::new(),
+            effects: ChunkedEffects::new(),
             node_spans: Vec::new(),
             effect_spans: Vec::new(),
-            timeline: Vec::new(),
+            timeline: CompactTimeline::new(),
             next_node_id: 0,
             record_spans: true,
             const_table: HashMap::new(),

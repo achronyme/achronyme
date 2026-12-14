@@ -73,6 +73,7 @@ pub use deduce_sparse::optimize_o2_sparse;
 // per-cluster fallback for clusters above CLUSTER_FALLBACK_THRESHOLD.
 pub use incremental::IncrementalCollapse;
 pub use linear_cluster::optimize_linear_clustered as optimize_linear;
+pub use linear_cluster::optimize_linear_clustered_drop_subs as optimize_linear_drop_subs;
 pub use substitution::compose_substitution_maps;
 pub use types::{R1CSOptimizeResult, SubstitutionMap};
 

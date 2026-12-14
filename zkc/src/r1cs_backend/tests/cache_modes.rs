@@ -62,7 +62,7 @@ fn direct_linear_mul_emits_post_o1_shape_for_multi_term_operands() {
     );
     assert!(matches!(
         direct.witness_ops.iter().next(),
-        Some(WitnessOp::Multiply { a, b, .. }) if a.terms().len() == 2 && b.terms().len() == 2
+        Some(WitnessOp::Multiply(op)) if op.a.terms().len() == 2 && op.b.terms().len() == 2
     ));
 }
 #[test]
