@@ -1277,4 +1277,746 @@ theorem constFold_decompose_overflow_unsound_counterexample (h5 : 5 < p) :
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hi
     rcases hi with rfl | rfl | rfl <;> simp [SatInst]
 
+/-! ## Round 2B — unseeded `bool_prop` and sound dead code elimination
+
+### Unseeded `bool_prop` (`bool_prop.rs:60-152`)
+
+`proven_boolean_dense` does **not** seed the set from `program.var_types`: type
+annotations are non-enforcing metadata (and go stale after SSA renumbering). The
+analysis therefore starts from the empty set, and every theorem below is
+*unconditional* — there is no `hseed` assumption left to discharge. -/
+
+/-- `compute_proven_boolean` exactly as in Rust: the set starts empty. -/
+def computeProvenBooleanUnseeded (prog : List (IRInst (Fp p))) : SsaVar → Bool :=
+  computeProvenBoolean (fun _ => false) prog
+
+/-- The fused `bool_prop` + `const_fold` optimizer with no trusted seed. -/
+def constFoldWithBoolPropUnseeded (prog : List (IRInst (Fp p))) : List (IRInst (Fp p)) :=
+  constFoldWithBoolProp (fun _ => false) prog
+
+/-- **Unconditional soundness of `bool_prop`.** With the empty seed, every variable
+of the `proven_boolean` set is `0` or `1` in every satisfying assignment. -/
+theorem boolProp_sound_unseeded {env : SsaVar → Fp p} {prog : List (IRInst (Fp p))}
+    (hsat : SatIR env prog) : BoolSound (computeProvenBooleanUnseeded prog) env :=
+  boolProp_sound hsat (fun _ h => Bool.noConfusion h)
+
+/-- The analysis only ever inserts: one loop iteration keeps every marked variable. -/
+theorem bpStep_mono (defs : SsaVar → Option (IRInst (Fp p))) (cdefs : SsaVar → Option (Fp p))
+    {S : SsaVar → Bool} (i : IRInst (Fp p)) {v : SsaVar} (h : S v = true) :
+    bpStep defs cdefs S i v = true := by
+  have hm : ∀ (T : SsaVar → Bool) (w : SsaVar), T v = true → markB T w v = true := by
+    intro T w hT
+    simp [markB, hT]
+  have ho : ∀ (T : SsaVar → Bool) (o : Option SsaVar), T v = true → markOpt T o v = true := by
+    intro T o hT
+    cases o with
+    | none => exact hT
+    | some w => exact hm T w hT
+  cases i with
+  | const r c => simp only [bpStep]; split <;> first | exact hm _ _ h | exact h
+  | not r a => simp only [bpStep]; split <;> first | exact hm _ _ h | exact h
+  | and r a b => simp only [bpStep]; split <;> first | exact hm _ _ h | exact h
+  | or r a b => simp only [bpStep]; split <;> first | exact hm _ _ h | exact h
+  | mux r c t f => simp only [bpStep]; split <;> first | exact hm _ _ h | exact h
+  | rangeCheck r a bits =>
+    simp only [bpStep]; split <;> first | exact hm _ _ (hm _ _ h) | exact h
+  | assert r a => exact hm _ _ (hm _ _ h)
+  | decompose r a bits n => simp [bpStep, markAll, h]
+  | assertEq r a b => exact ho _ _ (ho _ _ h)
+  | isEq r a b => exact hm _ _ h
+  | isNeq r a b => exact hm _ _ h
+  | isLt r a b => exact hm _ _ h
+  | isLe r a b => exact hm _ _ h
+  | isLtBounded r a b bw => exact hm _ _ h
+  | isLeBounded r a b bw => exact hm _ _ h
+  | input r b => exact h
+  | add r a b => exact h
+  | sub r a b => exact h
+  | mul r a b => exact h
+  | div r a b => exact h
+  | neg r a => exact h
+
+/-- Monotonicity of the whole forward analysis in its starting set. -/
+theorem provenBooleanWith_mono (defs : SsaVar → Option (IRInst (Fp p)))
+    (cdefs : SsaVar → Option (Fp p)) :
+    ∀ (prog : List (IRInst (Fp p))) {S : SsaVar → Bool} {v : SsaVar}, S v = true →
+      provenBooleanWith defs cdefs S prog v = true
+  | [], _, _, h => h
+  | i :: is, _, _, h => provenBooleanWith_mono defs cdefs is (bpStep_mono defs cdefs i h)
+
+/-- Every seeded variable stays in the `proven_boolean` set — which is exactly why an
+*unverified* seed is dangerous (see `boolProp_untrusted_seed_unsound_counterexample`). -/
+theorem computeProvenBoolean_seed_mono {seedBool : SsaVar → Bool}
+    (prog : List (IRInst (Fp p))) {v : SsaVar} (h : seedBool v = true) :
+    computeProvenBoolean seedBool prog v = true :=
+  provenBooleanWith_mono _ _ prog h
+
+theorem provenBooleanWith_rangeCheck1 (defs : SsaVar → Option (IRInst (Fp p)))
+    (cdefs : SsaVar → Option (Fp p)) {r a : SsaVar} :
+    ∀ (prog : List (IRInst (Fp p))) (S : SsaVar → Bool), IRInst.rangeCheck r a 1 ∈ prog →
+      provenBooleanWith defs cdefs S prog r = true ∧
+        provenBooleanWith defs cdefs S prog a = true
+  | [], _, h => by cases h
+  | i :: is, S, h => by
+    rcases List.mem_cons.mp h with rfl | h
+    · exact ⟨provenBooleanWith_mono defs cdefs is (by simp [bpStep, markB]),
+        provenBooleanWith_mono defs cdefs is (by simp [bpStep, markB])⟩
+    · exact provenBooleanWith_rangeCheck1 defs cdefs is _ h
+
+/-- **`RangeCheck { bits: 1 }` is the enforcing replacement for `: Bool` metadata.**
+Both the operand and the result of a 1-bit range check are inserted in the (unseeded)
+`proven_boolean` set, and both really are boolean in every satisfying assignment. -/
+theorem boolProp_rangeCheck1_marks_both {prog : List (IRInst (Fp p))} {r a : SsaVar}
+    (hmem : IRInst.rangeCheck r a 1 ∈ prog) :
+    computeProvenBooleanUnseeded prog r = true ∧
+      computeProvenBooleanUnseeded prog a = true ∧
+      ∀ env : SsaVar → Fp p, SatIR env prog → IsBool (env a) ∧ IsBool (env r) := by
+  have h := provenBooleanWith_rangeCheck1 (buildDefs prog) (buildConsts prog) prog
+    (fun _ => false) hmem
+  exact ⟨h.1, h.2, fun env hsat =>
+    ⟨boolProp_sound_unseeded hsat a h.2, boolProp_sound_unseeded hsat r h.1⟩⟩
+
+/-- **Unconditional end-to-end equivalence of the fused optimizer**: with the empty
+seed the folded program has exactly the solutions of the original, for *every*
+assignment and with no side condition at all. -/
+theorem constFoldWithBoolProp_unseeded_sound_complete (env : SsaVar → Fp p)
+    (prog : List (IRInst (Fp p))) :
+    SatIR env prog ↔ SatIR env (constFoldWithBoolPropUnseeded prog) :=
+  constFoldWithBoolProp_sound_complete (fun _ h => Bool.noConfusion h) prog
+
+theorem not_isBool_two (h2 : 2 < p) : ¬ IsBool (Fp.ofNat p 2) := by
+  intro h
+  have hv : (Fp.ofNat p 2).val = 2 := Fp.val_ofNat_of_lt h2
+  rcases h with h | h
+  · rw [h, Fp.val_zero] at hv; omega
+  · rw [h, Fp.val_one] at hv; omega
+
+/-- **Why `var_types` must not seed the analysis.** Let a stale / unverified
+annotation mark the unconstrained witness `Input 0` as boolean. Then the assignment
+`env 0 = 2` satisfies every constraint of the check-skipping lowering of
+`[Input 0, Not 1 0]` (the boolean enforcement of the `Not` operand is skipped because
+`0` is "proven" boolean), yet it is **not** a solution of the program: `2 ∉ {0, 1}`.
+The optimized circuit accepts a witness the source semantics rejects. -/
+theorem boolProp_untrusted_seed_unsound_counterexample (h2 : 2 < p)
+    (seedBool : SsaVar → Bool) (hstale : seedBool 0 = true) :
+    ∃ env : SsaVar → Fp p, env 0 = Fp.ofNat p 2 ∧
+      (∀ i ∈ ([.input 0 false, .not 1 0] : List (IRInst (Fp p))),
+        SatInstSkip (computeProvenBoolean seedBool
+          ([.input 0 false, .not 1 0] : List (IRInst (Fp p)))) env i) ∧
+      ¬ SatIR env [.input 0 false, .not 1 0] := by
+  refine ⟨fun v => if v = 0 then Fp.ofNat p 2 else 1 - Fp.ofNat p 2, by simp, ?_, ?_⟩
+  · intro i hi
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hi
+    rcases hi with rfl | rfl
+    · simp [SatInstSkip, SatInst]
+    · have hS := computeProvenBoolean_seed_mono
+        ([.input 0 false, .not 1 0] : List (IRInst (Fp p))) hstale
+      simp [SatInstSkip, hS]
+  · intro h
+    have hn := h (.not 1 0) (by simp)
+    simp only [SatInst] at hn
+    exact not_isBool_two h2 (by simpa using hn.1)
+
+/-! ### Dead code elimination (`instruction.rs:286-335`, `dce.rs:25-162`) -/
+
+/-- `Instruction::operands` (`instruction.rs:301-335`): the variables an instruction
+reads. -/
+def IRInst.operands {F : Type} : IRInst F → List SsaVar
+  | .const _ _ | .input _ _ => []
+  | .add _ a b | .sub _ a b | .mul _ a b | .div _ a b => [a, b]
+  | .neg _ a | .not _ a | .assert _ a => [a]
+  | .and _ a b | .or _ a b | .isEq _ a b | .isNeq _ a b | .isLt _ a b | .isLe _ a b
+  | .isLtBounded _ a b _ | .isLeBounded _ a b _ => [a, b]
+  | .mux _ c t f => [c, t, f]
+  | .assertEq _ a b => [a, b]
+  | .rangeCheck _ a _ | .decompose _ a _ _ => [a]
+
+/-- `Instruction::is_dce_eliminable` (`instruction.rs:286-298`): only total,
+constraint-free instructions may be dropped when unused. (`PoseidonHash`, absent from
+this model, is total as well and is the eighth variant of the Rust `matches!`.)
+Everything with an explicit side effect or an implicit operand constraint — `Div`
+(`rhs ≠ 0`), `Mux`/`Not`/`And`/`Or` (boolean operands), the comparisons (range
+bounds) — is retained. -/
+def IRInst.isDceEliminable {F : Type} : IRInst F → Bool
+  | .const _ _ | .add _ _ _ | .sub _ _ _ | .mul _ _ _ | .neg _ _
+  | .isEq _ _ _ | .isNeq _ _ _ => true
+  | .input _ _ | .div _ _ _ | .mux _ _ _ _ | .assertEq _ _ _ | .rangeCheck _ _ _
+  | .not _ _ | .and _ _ _ | .or _ _ _ | .isLt _ _ _ | .isLe _ _ _
+  | .isLtBounded _ _ _ _ | .isLeBounded _ _ _ _ | .assert _ _ | .decompose _ _ _ _ => false
+
+/-- All variables an instruction defines (`result_var` plus `extra_result_vars`). -/
+def IRInst.definedVars {F : Type} : IRInst F → List SsaVar
+  | .decompose r _ bits _ => r :: bits
+  | i => [i.result]
+
+/-- A tautological `AssertEq(x, x)` (the pre-pass of `dead_code_elimination`). -/
+def IRInst.isTautAssert {F : Type} : IRInst F → Bool
+  | .assertEq _ l r => l == r
+  | _ => false
+
+theorem IRInst.result_mem_definedVars {F : Type} (i : IRInst F) :
+    i.result ∈ i.definedVars := by
+  cases i <;> simp [IRInst.definedVars, IRInst.result]
+
+/-- Point update of an assignment. -/
+def updEnv (env : SsaVar → Fp p) (x : SsaVar) (val : Fp p) : SsaVar → Fp p :=
+  fun v => if v = x then val else env v
+
+omit [FactPrime p] in
+theorem updEnv_of_ne {env : SsaVar → Fp p} {x v : SsaVar} {val : Fp p} (h : v ≠ x) :
+    updEnv env x val v = env v := by
+  simp [updEnv, h]
+
+theorem bitsOf_congr {e₁ e₂ : SsaVar → Fp p} :
+    ∀ (bits : List SsaVar) (n : Nat), (∀ b ∈ bits, e₁ b = e₂ b) →
+      (BitsOf e₁ n bits ↔ BitsOf e₂ n bits)
+  | [], _, _ => Iff.rfl
+  | b :: bs, n, h => by
+    simp only [BitsOf]
+    rw [h b (by simp), bitsOf_congr bs (n / 2) (fun x hx => h x (by simp [hx]))]
+
+/-- Satisfaction of an instruction only depends on the variables it reads or defines. -/
+theorem satInst_congr {e₁ e₂ : SsaVar → Fp p} (j : IRInst (Fp p))
+    (ho : ∀ v ∈ j.operands, e₁ v = e₂ v) (hd : ∀ v ∈ j.definedVars, e₁ v = e₂ v) :
+    SatInst e₁ j ↔ SatInst e₂ j := by
+  cases j with
+  | decompose r a bits n =>
+    have hr : e₁ r = e₂ r := hd r (by simp [IRInst.definedVars])
+    have ha : e₁ a = e₂ a := ho a (by simp [IRInst.operands])
+    have hb : ∀ b ∈ bits, e₁ b = e₂ b := fun b hb => hd b (by simp [IRInst.definedVars, hb])
+    have hall : (∀ b ∈ bits, IsBool (e₁ b)) ↔ (∀ b ∈ bits, IsBool (e₂ b)) :=
+      ⟨fun h b hm => by rw [← hb b hm]; exact h b hm,
+        fun h b hm => by rw [hb b hm]; exact h b hm⟩
+    simp only [SatInst]
+    rw [hr, ha, hall, bitsOf_congr bits _ hb]
+  | _ =>
+    simp only [IRInst.operands, IRInst.definedVars, IRInst.result, List.mem_cons,
+      List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq] at ho hd
+    simp_all [SatInst]
+
+/-- Changing the assignment at `x` is invisible to an instruction that neither reads
+nor defines `x`. -/
+theorem satInst_updEnv_iff {env : SsaVar → Fp p} {x : SsaVar} (val : Fp p)
+    (j : IRInst (Fp p)) (ho : x ∉ j.operands) (hd : x ∉ j.definedVars) :
+    SatInst (updEnv env x val) j ↔ SatInst env j :=
+  satInst_congr j
+    (fun _ hv => updEnv_of_ne (fun e => ho (e ▸ hv)))
+    (fun _ hv => updEnv_of_ne (fun e => hd (e ▸ hv)))
+
+/-- Every DCE-eliminable instruction is a *total definition* of its result: whatever
+the other variables are, some value of the result satisfies it (provided the
+instruction does not read its own result). -/
+theorem isDceEliminable_exists (i : IRInst (Fp p)) (helim : i.isDceEliminable = true)
+    (env : SsaVar → Fp p) (hself : i.result ∉ i.operands) :
+    ∃ val : Fp p, SatInst (updEnv env i.result val) i := by
+  cases i with
+  | const r c => exact ⟨c, by simp [SatInst, updEnv, IRInst.result]⟩
+  | add r a b =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      not_or] at hself
+    exact ⟨env a + env b, by
+      simp [SatInst, updEnv, IRInst.result, Ne.symm hself.1, Ne.symm hself.2]⟩
+  | sub r a b =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      not_or] at hself
+    exact ⟨env a - env b, by
+      simp [SatInst, updEnv, IRInst.result, Ne.symm hself.1, Ne.symm hself.2]⟩
+  | mul r a b =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      not_or] at hself
+    exact ⟨env a * env b, by
+      simp [SatInst, updEnv, IRInst.result, Ne.symm hself.1, Ne.symm hself.2]⟩
+  | neg r a =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false]
+      at hself
+    exact ⟨-env a, by simp [SatInst, updEnv, IRInst.result, Ne.symm hself]⟩
+  | isEq r a b =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      not_or] at hself
+    exact ⟨boolF (env a = env b), by
+      simp [SatInst, updEnv, IRInst.result, Ne.symm hself.1, Ne.symm hself.2]⟩
+  | isNeq r a b =>
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      not_or] at hself
+    exact ⟨boolF (env a ≠ env b), by
+      simp [SatInst, updEnv, IRInst.result, Ne.symm hself.1, Ne.symm hself.2]⟩
+  | _ => cases helim
+
+/-- **Totality of DCE-eliminable instructions** (`is_dce_eliminable`). For every
+eliminable, non-self-referential `i` and every assignment `env`:
+
+* some value of `i.result` satisfies `i`, and
+* modifying `env` *only* at `i.result` preserves the satisfaction of every
+  instruction `j` that neither reads nor defines `i.result`.
+
+Together these say an unused eliminable instruction constrains nothing. -/
+theorem isDceEliminable_total (i : IRInst (Fp p)) (helim : i.isDceEliminable = true)
+    (env : SsaVar → Fp p) (hself : i.result ∉ i.operands) :
+    (∃ val : Fp p, SatInst (fun v => if v = i.result then val else env v) i) ∧
+      ∀ (val : Fp p) (j : IRInst (Fp p)), i.result ∉ j.operands → i.result ∉ j.definedVars →
+        (SatInst (fun v => if v = i.result then val else env v) j ↔ SatInst env j) :=
+  ⟨isDceEliminable_exists i helim env hself,
+    fun val j ho hd => satInst_updEnv_iff val j ho hd⟩
+
+/-- A tautological `AssertEq(x, x)` is likewise a total definition of its result
+(its constraints are `x = x` and `result = x`), as long as `result ≠ x`. -/
+theorem isTautAssert_exists (i : IRInst (Fp p)) (htaut : i.isTautAssert = true)
+    (env : SsaVar → Fp p) (hself : i.result ∉ i.operands) :
+    ∃ val : Fp p, SatInst (updEnv env i.result val) i := by
+  cases i with
+  | assertEq r a b =>
+    simp only [IRInst.isTautAssert, beq_iff_eq] at htaut
+    subst htaut
+    simp only [IRInst.result, IRInst.operands, List.mem_cons, List.mem_nil_iff, or_false,
+      or_self] at hself
+    exact ⟨env a, by simp [SatInst, updEnv, IRInst.result, Ne.symm hself]⟩
+  | _ => cases htaut
+
+/-- Equisatisfiability of two IR programs, preserving every observed (`pubVars`)
+variable in both directions: each solution of one program has a solution of the other
+that agrees with it on all public variables. -/
+def EquisatIR (pubVars : SsaVar → Bool) (p₁ p₂ : List (IRInst (Fp p))) : Prop :=
+  (∀ env₁, SatIR env₁ p₁ → ∃ env₂, SatIR env₂ p₂ ∧ ∀ v, pubVars v = true → env₁ v = env₂ v) ∧
+    (∀ env₂, SatIR env₂ p₂ → ∃ env₁, SatIR env₁ p₁ ∧ ∀ v, pubVars v = true → env₁ v = env₂ v)
+
+theorem EquisatIR.refl (pubVars : SsaVar → Bool) (prog : List (IRInst (Fp p))) :
+    EquisatIR pubVars prog prog :=
+  ⟨fun env h => ⟨env, h, fun _ _ => rfl⟩, fun env h => ⟨env, h, fun _ _ => rfl⟩⟩
+
+theorem EquisatIR.trans {pubVars : SsaVar → Bool} {p₁ p₂ p₃ : List (IRInst (Fp p))}
+    (h₁₂ : EquisatIR pubVars p₁ p₂) (h₂₃ : EquisatIR pubVars p₂ p₃) :
+    EquisatIR pubVars p₁ p₃ := by
+  constructor
+  · intro e₁ hs
+    obtain ⟨e₂, hs₂, he₂⟩ := h₁₂.1 e₁ hs
+    obtain ⟨e₃, hs₃, he₃⟩ := h₂₃.1 e₂ hs₂
+    exact ⟨e₃, hs₃, fun v hv => (he₂ v hv).trans (he₃ v hv)⟩
+  · intro e₃ hs
+    obtain ⟨e₂, hs₂, he₂⟩ := h₂₃.2 e₃ hs
+    obtain ⟨e₁, hs₁, he₁⟩ := h₁₂.2 e₂ hs₂
+    exact ⟨e₁, hs₁, fun v hv => (he₁ v hv).trans (he₂ v hv)⟩
+
+/-- SSA uniqueness: no two distinct positions of the program share a defined
+variable (the `def[r] != NO_DEF` check of `dce.rs:98`). -/
+def UniqueDefs {F : Type} (prog : List (IRInst F)) : Prop :=
+  prog.Pairwise (fun i j => ∀ v ∈ i.definedVars, v ∉ j.definedVars)
+
+theorem UniqueDefs.filter {F : Type} {prog : List (IRInst F)} (h : UniqueDefs prog)
+    (keep : IRInst F → Bool) : UniqueDefs (prog.filter keep) :=
+  List.Pairwise.sublist List.filter_sublist h
+
+/-- Under SSA uniqueness two *different* instructions of a program define disjoint
+variables, whatever their relative order. -/
+theorem UniqueDefs.disjoint {F : Type} :
+    ∀ {prog : List (IRInst F)}, UniqueDefs prog → ∀ {a b : IRInst F}, a ∈ prog → b ∈ prog →
+      a ≠ b → ∀ v ∈ a.definedVars, v ∉ b.definedVars
+  | [], _, _, _, ha, _, _, _, _ => by cases ha
+  | x :: xs, h, a, b, ha, hb, hne, v, hva => by
+    have hp := List.pairwise_cons.mp h
+    rcases List.mem_cons.mp ha with ha' | ha'
+    · rcases List.mem_cons.mp hb with hb' | hb'
+      · exact absurd (ha'.trans hb'.symm) hne
+      · rw [ha'] at hva
+        exact hp.1 b hb' v hva
+    · rcases List.mem_cons.mp hb with hb' | hb'
+      · intro hvb
+        rw [hb'] at hvb
+        exact hp.1 a ha' v hvb hva
+      · exact UniqueDefs.disjoint hp.2 ha' hb' hne v hva
+
+/-- `v` is read by some instruction of `prog` (the `used` set of `fixpoint_dce`,
+i.e. `counts[v] > 0` in the worklist version). -/
+def usedIn {F : Type} (prog : List (IRInst F)) (v : SsaVar) : Bool :=
+  prog.any (fun j => j.operands.contains v)
+
+theorem not_mem_operands_of_usedIn_false {F : Type} {prog : List (IRInst F)} {v : SsaVar}
+    (h : usedIn prog v = false) {j : IRInst F} (hj : j ∈ prog) : v ∉ j.operands := by
+  intro hv
+  have : usedIn prog v = true := by
+    simp only [usedIn, List.any_eq_true]
+    exact ⟨j, hj, by simpa using hv⟩
+  rw [h] at this
+  cases this
+
+/-- **Extension lemma.** Let `env` satisfy the kept instructions `ks`, and let `ds` be
+total definitions (in the sense of `isDceEliminable_exists`) with pairwise distinct
+results, none of which is read anywhere in `ds ++ ks` or defined in `ks`. Then `env`
+can be extended — changing only the results of `ds` — to satisfy `ds` and `ks`. -/
+theorem satIR_extend_dropped {ks : List (IRInst (Fp p))} {env : SsaVar → Fp p}
+    (hks : SatIR env ks) :
+    ∀ (ds : List (IRInst (Fp p))),
+      (∀ d ∈ ds, ∀ e : SsaVar → Fp p, ∃ val : Fp p, SatInst (updEnv e d.result val) d) →
+      UniqueDefs ds →
+      (∀ d ∈ ds, ∀ j ∈ ds, d.result ∉ j.operands) →
+      (∀ d ∈ ds, ∀ k ∈ ks, d.result ∉ k.operands ∧ d.result ∉ k.definedVars) →
+      ∃ env' : SsaVar → Fp p, SatIR env' ds ∧ SatIR env' ks ∧
+        ∀ v, (∀ d ∈ ds, v ≠ d.result) → env' v = env v
+  | [], _, _, _, _ => ⟨env, satIR_nil env, hks, fun _ _ => rfl⟩
+  | d :: ds, htot, huniq, hds, hdk => by
+    have hp := List.pairwise_cons.mp huniq
+    obtain ⟨e, hsd, hsk, hagree⟩ := satIR_extend_dropped hks ds
+      (fun x hx => htot x (List.mem_cons_of_mem _ hx)) hp.2
+      (fun x hx j hj => hds x (List.mem_cons_of_mem _ hx) j (List.mem_cons_of_mem _ hj))
+      (fun x hx => hdk x (List.mem_cons_of_mem _ hx))
+    obtain ⟨val, hval⟩ := htot d (List.mem_cons_self) e
+    refine ⟨updEnv e d.result val, ?_, ?_, ?_⟩
+    · rw [satIR_cons]
+      refine ⟨hval, fun j hj => ?_⟩
+      exact (satInst_updEnv_iff val j
+        (hds d (List.mem_cons_self) j (List.mem_cons_of_mem _ hj))
+        (hp.1 j hj _ d.result_mem_definedVars)).mpr (hsd j hj)
+    · intro k hk
+      have hk' := hdk d (List.mem_cons_self) k hk
+      exact (satInst_updEnv_iff val k hk'.1 hk'.2).mpr (hsk k hk)
+    · intro v hv
+      rw [updEnv_of_ne (hv d (List.mem_cons_self))]
+      exact hagree v (fun x hx => hv x (List.mem_cons_of_mem _ hx))
+
+/-- **Master DCE lemma: dropping any set of unused total definitions.** Let `keep`
+select the surviving instructions of an SSA program. If every dropped instruction is
+a total definition of a non-public result that *no* instruction of the program reads
+(itself included), the filtered program is equisatisfiable with the original. -/
+theorem dropUnused_equisat (pubVars : SsaVar → Bool) {prog : List (IRInst (Fp p))}
+    (keep : IRInst (Fp p) → Bool) (huniq : UniqueDefs prog)
+    (hdrop : ∀ d ∈ prog, keep d = false →
+      (d.isDceEliminable = true ∨ d.isTautAssert = true) ∧ pubVars d.result = false ∧
+        ∀ j ∈ prog, d.result ∉ j.operands) :
+    EquisatIR pubVars prog (prog.filter keep) := by
+  constructor
+  · intro env hs
+    exact ⟨env, fun i hi => hs i (List.mem_filter.mp hi).1, fun _ _ => rfl⟩
+  · intro env hs
+    have hmemd : ∀ d, d ∈ prog.filter (fun i => !keep i) → d ∈ prog ∧ keep d = false := by
+      intro d hd
+      have h := List.mem_filter.mp hd
+      exact ⟨h.1, by simpa using h.2⟩
+    obtain ⟨env', hsd, hsk, hagree⟩ := satIR_extend_dropped hs
+      (prog.filter (fun i => !keep i))
+      (by
+        intro d hd e
+        obtain ⟨hdp, hdk⟩ := hmemd d hd
+        obtain ⟨hkind, -, hun⟩ := hdrop d hdp hdk
+        rcases hkind with hk | hk
+        · exact isDceEliminable_exists d hk e (hun d hdp)
+        · exact isTautAssert_exists d hk e (hun d hdp))
+      (huniq.filter _)
+      (by
+        intro d hd j hj
+        obtain ⟨hdp, hdk⟩ := hmemd d hd
+        exact (hdrop d hdp hdk).2.2 j (hmemd j hj).1)
+      (by
+        intro d hd k hk
+        obtain ⟨hdp, hdk⟩ := hmemd d hd
+        have hkm := List.mem_filter.mp hk
+        refine ⟨(hdrop d hdp hdk).2.2 k hkm.1, ?_⟩
+        have hne : d ≠ k := by
+          intro e
+          rw [e, hkm.2] at hdk
+          cases hdk
+        exact huniq.disjoint hdp hkm.1 hne _ d.result_mem_definedVars)
+    refine ⟨env', ?_, ?_⟩
+    · intro i hi
+      cases hk : keep i with
+      | true => exact hsk i (List.mem_filter.mpr ⟨hi, hk⟩)
+      | false => exact hsd i (List.mem_filter.mpr ⟨hi, by simp [hk]⟩)
+    · intro v hv
+      apply hagree
+      intro d hd e
+      obtain ⟨hdp, hdk⟩ := hmemd d hd
+      have := (hdrop d hdp hdk).2.1
+      rw [← e, hv] at this
+      cases this
+
+/-- Every public variable is defined by an `Input` instruction of the program — the
+shape of `pubVars` in a real `IrProgram` (public inputs are the observed wires). -/
+def PubAreInputs {F : Type} (pubVars : SsaVar → Bool) (prog : List (IRInst F)) : Prop :=
+  ∀ v, pubVars v = true → ∃ b, IRInst.input v b ∈ prog
+
+/-- Under SSA uniqueness a public (input-defined) variable is not the result of any
+non-`Input` instruction — in particular of nothing DCE may drop. -/
+theorem pubVars_result_false {F : Type} {pubVars : SsaVar → Bool} {prog : List (IRInst F)}
+    (huniq : UniqueDefs prog) (hpub : PubAreInputs pubVars prog) {d : IRInst F}
+    (hd : d ∈ prog) (hni : ∀ r b, d ≠ .input r b) : pubVars d.result = false := by
+  cases hp : pubVars d.result with
+  | false => rfl
+  | true =>
+    obtain ⟨b, hb⟩ := hpub _ hp
+    exact absurd d.result_mem_definedVars
+      (huniq.disjoint hb hd (fun e => hni _ _ e.symm) d.result
+        (by simp [IRInst.definedVars, IRInst.result]))
+
+/-- **DCE pre-pass (`dce.rs:26-63`).** Drop `AssertEq(x, x)` exactly when its result
+is read by no instruction of the program (`!used_taut.contains(result)`); a
+tautological assert whose result *is* referenced must stay
+(see `dce_drop_used_taut_assert_unsound_counterexample`). -/
+def dropUnusedTautAsserts {F : Type} (prog : List (IRInst F)) : List (IRInst F) :=
+  prog.filter (fun i => !(i.isTautAssert && !usedIn prog i.result))
+
+/-- One round of `fixpoint_dce` (`dce.rs:143-157`): collect the variables read by all
+retained instructions (self-references included, so `v = Add(v, v)` is kept), then
+retain every instruction that is not eliminable or whose result is used. -/
+def dceOneStep {F : Type} (prog : List (IRInst F)) : List (IRInst F) :=
+  prog.filter (fun i => !i.isDceEliminable || usedIn prog i.result)
+
+/-- `n` rounds of `fixpoint_dce`. Removing an instruction only ever *enables* further
+removals, so the use-count worklist cascade of `dce.rs:75-133` computes the same
+result as iterating the rounds to their fixpoint. -/
+def dceFixpoint {F : Type} : Nat → List (IRInst F) → List (IRInst F)
+  | 0, prog => prog
+  | n + 1, prog => dceFixpoint n (dceOneStep prog)
+
+/-- The DCE main loop run to its fixpoint: every productive round removes at least
+one instruction, so `prog.length` rounds suffice (`dcePass_fixpoint`). -/
+def dcePass {F : Type} (prog : List (IRInst F)) : List (IRInst F) :=
+  dceFixpoint prog.length prog
+
+/-- `dead_code_elimination`: the tautological-assert pre-pass, then the main loop. -/
+def dceFull {F : Type} (n : Nat) (prog : List (IRInst F)) : List (IRInst F) :=
+  dceFixpoint n (dropUnusedTautAsserts prog)
+
+/-- **Soundness of the pre-pass**, general form: `pubVars` is never true on the
+result of a dropped tautological assert. -/
+theorem dropUnusedTautAsserts_equisat' (pubVars : SsaVar → Bool)
+    {prog : List (IRInst (Fp p))} (huniq : UniqueDefs prog)
+    (hpub : ∀ i ∈ prog, i.isTautAssert = true → usedIn prog i.result = false →
+      pubVars i.result = false) :
+    EquisatIR pubVars prog (dropUnusedTautAsserts prog) := by
+  apply dropUnused_equisat pubVars _ huniq
+  intro d hd hk
+  simp only [Bool.not_eq_false', Bool.and_eq_true, Bool.not_eq_true'] at hk
+  exact ⟨Or.inr hk.1, hpub d hd hk.1 hk.2,
+    fun j hj => not_mem_operands_of_usedIn_false hk.2 hj⟩
+
+/-- **Soundness of the pre-pass** when the public variables are `Input`s. -/
+theorem dropUnusedTautAsserts_equisat (pubVars : SsaVar → Bool)
+    {prog : List (IRInst (Fp p))} (huniq : UniqueDefs prog)
+    (hpub : PubAreInputs pubVars prog) :
+    EquisatIR pubVars prog (dropUnusedTautAsserts prog) := by
+  apply dropUnusedTautAsserts_equisat' pubVars huniq
+  intro i hi ht _
+  apply pubVars_result_false huniq hpub hi
+  intro r b e
+  rw [e] at ht
+  cases ht
+
+/-- **Dropping one dead instruction.** An eliminable `i` whose result is read neither
+by the rest of the program nor by `i` itself, and is not public, can be removed. -/
+theorem dceDropOne_equisat (pubVars : SsaVar → Bool) (pre post : List (IRInst (Fp p)))
+    (i : IRInst (Fp p)) (helim : i.isDceEliminable = true)
+    (huniq : UniqueDefs (pre ++ i :: post))
+    (hunused : ∀ j ∈ pre ++ post, i.result ∉ j.operands)
+    (hself : i.result ∉ i.operands) (hpub : pubVars i.result = false) :
+    EquisatIR pubVars (pre ++ i :: post) (pre ++ post) := by
+  constructor
+  · intro env hs
+    refine ⟨env, fun j hj => hs j ?_, fun _ _ => rfl⟩
+    rcases List.mem_append.mp hj with h | h
+    · exact List.mem_append.mpr (Or.inl h)
+    · exact List.mem_append.mpr (Or.inr (List.mem_cons_of_mem _ h))
+  · intro env hs
+    obtain ⟨val, hval⟩ := isDceEliminable_exists i helim env hself
+    have hmem : ∀ j ∈ pre ++ post, j ∈ pre ++ i :: post := by
+      intro j hj
+      rcases List.mem_append.mp hj with h | h
+      · exact List.mem_append.mpr (Or.inl h)
+      · exact List.mem_append.mpr (Or.inr (List.mem_cons_of_mem _ h))
+    have hi : i ∈ pre ++ i :: post := List.mem_append.mpr (Or.inr (List.mem_cons_self))
+    have hnotin : i ∉ pre ++ post := by
+      intro hin
+      rw [List.mem_append] at hin
+      have hpw := List.pairwise_append.mp huniq
+      have hpc := List.pairwise_cons.mp hpw.2.1
+      rcases hin with h | h
+      · exact hpw.2.2 i h i (List.mem_cons_self) _ i.result_mem_definedVars
+          i.result_mem_definedVars
+      · exact hpc.1 i h _ i.result_mem_definedVars i.result_mem_definedVars
+    have hkeep : ∀ j ∈ pre ++ post, SatInst (updEnv env i.result val) j := by
+      intro j hj
+      have hne : i ≠ j := fun e => hnotin (e ▸ hj)
+      exact (satInst_updEnv_iff val j (hunused j hj)
+        (huniq.disjoint hi (hmem j hj) hne _ i.result_mem_definedVars)).mpr (hs j hj)
+    refine ⟨updEnv env i.result val, ?_, ?_⟩
+    · intro j hj
+      rcases List.mem_append.mp hj with h | h
+      · exact hkeep j (List.mem_append.mpr (Or.inl h))
+      · rcases List.mem_cons.mp h with rfl | h
+        · exact hval
+        · exact hkeep j (List.mem_append.mpr (Or.inr h))
+    · intro v hv
+      apply updEnv_of_ne
+      intro e
+      rw [e, hpub] at hv
+      cases hv
+
+/-- **One round of DCE**, general form (`pubVars` false on every dropped result). -/
+theorem dceOneStep_equisat' (pubVars : SsaVar → Bool) {prog : List (IRInst (Fp p))}
+    (huniq : UniqueDefs prog)
+    (hpub : ∀ i ∈ prog, i.isDceEliminable = true → pubVars i.result = false) :
+    EquisatIR pubVars prog (dceOneStep prog) := by
+  apply dropUnused_equisat pubVars _ huniq
+  intro d hd hk
+  simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hk
+  exact ⟨Or.inl hk.1, hpub d hd hk.1, fun j hj => not_mem_operands_of_usedIn_false hk.2 hj⟩
+
+theorem pubAreInputs_filter {F : Type} {pubVars : SsaVar → Bool} {prog : List (IRInst F)}
+    (hpub : PubAreInputs pubVars prog) (keep : IRInst F → Bool)
+    (hkeep : ∀ r b, keep (.input r b) = true) : PubAreInputs pubVars (prog.filter keep) := by
+  intro v hv
+  obtain ⟨b, hb⟩ := hpub v hv
+  exact ⟨b, List.mem_filter.mpr ⟨hb, hkeep v b⟩⟩
+
+theorem eliminable_result_not_pub {F : Type} {pubVars : SsaVar → Bool}
+    {prog : List (IRInst F)} (huniq : UniqueDefs prog) (hpub : PubAreInputs pubVars prog)
+    {i : IRInst F} (hi : i ∈ prog) (helim : i.isDceEliminable = true) :
+    pubVars i.result = false := by
+  apply pubVars_result_false huniq hpub hi
+  intro r b e
+  rw [e] at helim
+  cases helim
+
+/-- **One round of DCE** when the public variables are `Input`s. -/
+theorem dceOneStep_equisat (pubVars : SsaVar → Bool) {prog : List (IRInst (Fp p))}
+    (huniq : UniqueDefs prog) (hpub : PubAreInputs pubVars prog) :
+    EquisatIR pubVars prog (dceOneStep prog) :=
+  dceOneStep_equisat' pubVars huniq
+    (fun _ hi helim => eliminable_result_not_pub huniq hpub hi helim)
+
+/-- **Soundness of the DCE fixpoint for any fuel** (`fixpoint_dce`, `dce.rs:139-162`,
+equivalently the worklist cascade of `dce.rs:75-133`): every prefix of the iteration
+— hence its fixpoint — is equisatisfiable with the input program. -/
+theorem dceFixpoint_equisat (pubVars : SsaVar → Bool) :
+    ∀ (n : Nat) {prog : List (IRInst (Fp p))}, UniqueDefs prog → PubAreInputs pubVars prog →
+      EquisatIR pubVars prog (dceFixpoint n prog)
+  | 0, prog, _, _ => EquisatIR.refl pubVars prog
+  | n + 1, _, huniq, hpub =>
+    (dceOneStep_equisat pubVars huniq hpub).trans
+      (dceFixpoint_equisat pubVars n (huniq.filter _)
+        (pubAreInputs_filter hpub _ (fun _ _ => rfl)))
+
+/-- Soundness of the main loop run to its fixpoint. -/
+theorem dcePass_equisat (pubVars : SsaVar → Bool) {prog : List (IRInst (Fp p))}
+    (huniq : UniqueDefs prog) (hpub : PubAreInputs pubVars prog) :
+    EquisatIR pubVars prog (dcePass prog) :=
+  dceFixpoint_equisat pubVars prog.length huniq hpub
+
+/-- **Soundness of `dead_code_elimination`**: the tautological-assert pre-pass
+followed by the DCE fixpoint (any fuel) preserves satisfiability and every public
+input, in both directions. -/
+theorem dceFull_equisat (pubVars : SsaVar → Bool) (n : Nat) {prog : List (IRInst (Fp p))}
+    (huniq : UniqueDefs prog) (hpub : PubAreInputs pubVars prog) :
+    EquisatIR pubVars prog (dceFull n prog) :=
+  (dropUnusedTautAsserts_equisat pubVars huniq hpub).trans
+    (dceFixpoint_equisat pubVars n (huniq.filter _)
+      (pubAreInputs_filter hpub _ (fun _ _ => rfl)))
+
+/-! #### `dcePass` really is the fixpoint -/
+
+theorem dceFixpoint_of_fixed {F : Type} {prog : List (IRInst F)}
+    (h : dceOneStep prog = prog) : ∀ n, dceFixpoint n prog = prog
+  | 0 => rfl
+  | n + 1 => by
+    simp only [dceFixpoint]
+    rw [h]
+    exact dceFixpoint_of_fixed h n
+
+theorem dceOneStep_length_lt {F : Type} {prog : List (IRInst F)}
+    (h : dceOneStep prog ≠ prog) : (dceOneStep prog).length < prog.length := by
+  have hle : (dceOneStep prog).length ≤ prog.length := List.length_filter_le _ _
+  rcases Nat.lt_or_eq_of_le hle with hlt | heq
+  · exact hlt
+  · exact absurd (List.filter_sublist.eq_of_length heq) h
+
+theorem dceFixpoint_fixed_of_length_le {F : Type} :
+    ∀ (n : Nat) (prog : List (IRInst F)), prog.length ≤ n →
+      dceOneStep (dceFixpoint n prog) = dceFixpoint n prog
+  | 0, prog, h => by
+    have : prog = [] := List.length_eq_zero_iff.mp (Nat.le_zero.mp h)
+    subst this
+    rfl
+  | n + 1, prog, h => by
+    by_cases hfix : dceOneStep prog = prog
+    · rw [dceFixpoint_of_fixed hfix]; exact hfix
+    · have hlt := dceOneStep_length_lt hfix
+      exact dceFixpoint_fixed_of_length_le n (dceOneStep prog) (by omega)
+
+/-- `dcePass` reaches the fixpoint of `fixpoint_dce`: one more round changes nothing
+(the `program.len() == before` exit condition of `dce.rs:158`). -/
+theorem dcePass_fixpoint {F : Type} (prog : List (IRInst F)) :
+    dceOneStep (dcePass prog) = dcePass prog :=
+  dceFixpoint_fixed_of_length_le prog.length prog (Nat.le_refl _)
+
+/-! ### Mechanized counterexamples for the unsound DCE variants caught in round 2 -/
+
+/-- **Dropping an unused `Div` is unsound.** `Div` enforces `rhs ≠ 0`. With the public
+input `1` as divisor, `[Const 0 1, Input 1, Div 2 0 1]` rejects `env 1 = 0`, while the
+program with the "dead" `Div` removed accepts it: the two are not equisatisfiable. -/
+theorem dce_drop_div_unsound_counterexample :
+    ¬ EquisatIR (fun v => v == 1)
+      ([.const 0 1, .input 1 true, .div 2 0 1] : List (IRInst (Fp p)))
+      [.const 0 1, .input 1 true] := by
+  intro h
+  obtain ⟨env₁, hs, hag⟩ := h.2 (fun v => if v = 0 then 1 else 0) (by
+    intro i hi
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hi
+    rcases hi with rfl | rfl <;> simp [SatInst])
+  have hd := hs (.div 2 0 1) (by simp)
+  simp only [SatInst] at hd
+  have h1 := hag 1 (by simp)
+  simp at h1
+  exact hd.1 h1
+
+/-- **Dropping an unused `Mux` is unsound.** `Mux` enforces that its condition is
+boolean. With the public input `0` as condition, the original program rejects
+`env 0 = 2`, while the program without the "dead" `Mux` accepts it. -/
+theorem dce_drop_mux_unsound_counterexample (h2 : 2 < p) :
+    ¬ EquisatIR (fun v => v == 0)
+      ([.input 0 true, .input 1 false, .input 2 false, .mux 3 0 1 2] : List (IRInst (Fp p)))
+      [.input 0 true, .input 1 false, .input 2 false] := by
+  intro h
+  obtain ⟨env₁, hs, hag⟩ := h.2 (fun _ => Fp.ofNat p 2) (by
+    intro i hi
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hi
+    rcases hi with rfl | rfl | rfl <;> simp [SatInst])
+  have hm := hs (.mux 3 0 1 2) (by simp)
+  simp only [SatInst] at hm
+  have h0 : env₁ 0 = Fp.ofNat p 2 := hag 0 (by simp)
+  rw [h0] at hm
+  exact not_isBool_two h2 hm.1
+
+/-- **Dropping a tautological `AssertEq` whose result is read is unsound.**
+`AssertEq 1 0 0` also *defines* `1 := env 0`. In `[Const 0 0, AssertEq 1 0 0,
+Assert 2 1]` this forces `env 1 = 0`, contradicting `Assert 2 1` (`env 1 = 1`): the
+program is unsatisfiable. Dropping the assert leaves `1` dangling and unconstrained,
+and `[Const 0 0, Assert 2 1]` is satisfiable. Hence the two programs are not
+equisatisfiable for any choice of public variables — and the pre-pass, which checks
+`used_taut`, correctly keeps the assert. -/
+theorem dce_drop_used_taut_assert_unsound_counterexample :
+    (¬ ∃ env : SsaVar → Fp p, SatIR env [.const 0 0, .assertEq 1 0 0, .assert 2 1]) ∧
+      (∃ env : SsaVar → Fp p, SatIR env [.const 0 0, .assert 2 1]) ∧
+      (∀ pubVars : SsaVar → Bool, ¬ EquisatIR pubVars
+        ([.const 0 0, .assertEq 1 0 0, .assert 2 1] : List (IRInst (Fp p)))
+        [.const 0 0, .assert 2 1]) ∧
+      dropUnusedTautAsserts ([.const 0 0, .assertEq 1 0 0, .assert 2 1] : List (IRInst (Fp p)))
+        = [.const 0 0, .assertEq 1 0 0, .assert 2 1] := by
+  have hunsat : ¬ ∃ env : SsaVar → Fp p,
+      SatIR env [.const 0 0, .assertEq 1 0 0, .assert 2 1] := by
+    rintro ⟨env, hs⟩
+    have hc := hs (.const 0 0) (by simp)
+    have he := hs (.assertEq 1 0 0) (by simp)
+    have ha := hs (.assert 2 1) (by simp)
+    simp only [SatInst] at hc he ha
+    have : (0 : Fp p) = 1 := by rw [← hc, ← he.2, ha.1]
+    exact PrimeField.zero_ne_one this
+  have hsat : ∃ env : SsaVar → Fp p, SatIR env [.const 0 0, .assert 2 1] := by
+    refine ⟨fun v => if v = 0 then 0 else 1, ?_⟩
+    intro i hi
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at hi
+    rcases hi with rfl | rfl <;> simp [SatInst]
+  refine ⟨hunsat, hsat, ?_, ?_⟩
+  · intro pubVars h
+    obtain ⟨env, hs⟩ := hsat
+    obtain ⟨env₁, hs₁, -⟩ := h.2 env hs
+    exact hunsat ⟨env₁, hs₁⟩
+  · rfl
+
 end Achronyme.Optimize

@@ -126,11 +126,11 @@ for line in joined:
     if "error:" in line or "warning:" in line:
         bad.append(f"unexpected diagnostic: {line}")
         continue
-    m_none = re.match(r"^'([^']+)' does not depend on any axioms$", line)
+    m_none = re.match(r"^'(.+)' does not depend on any axioms$", line)
     if m_none:
         checked += 1
         continue
-    m_dep = re.match(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", line)
+    m_dep = re.match(r"^'(.+)' depends on axioms: \[([^\]]*)\]$", line)
     if m_dep:
         thm = m_dep.group(1)
         axioms = {a.strip() for a in m_dep.group(2).split(",") if a.strip()}
