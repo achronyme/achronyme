@@ -3,9 +3,7 @@
 //! `optimize_linear_clustered` driver; the algorithms and their
 //! ordering guarantees are documented per function.
 
-use std::collections::HashSet;
-
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use memory::{FieldBackend, FieldElement};
 
@@ -14,7 +12,7 @@ use super::picker::{solve_for_variable_with_picker, Picker};
 use crate::r1cs::{Constraint, LinearCombination, Variable};
 use crate::r1cs_optimize::predicates::{is_linear, VarFreq};
 use crate::r1cs_optimize::substitution::{apply_single_substitution_in_place, InvCache};
-use crate::r1cs_optimize::types::SubstitutionMap;
+use crate::r1cs_optimize::types::{SubstitutionMap, WireSet};
 use crate::r1cs_optimize::union_find::UnionFind;
 
 /// Cluster the linear constraints in `linear_constraints` by shared
@@ -39,9 +37,9 @@ use crate::r1cs_optimize::union_find::UnionFind;
 /// Constraints not classified as linear by `is_linear` produce
 /// singleton clusters (they cannot contribute to or be reduced by
 /// the Gauss step).
-pub(in crate::r1cs_optimize) fn build_clusters_by_signal<F: FieldBackend>(
+pub(in crate::r1cs_optimize) fn build_clusters_by_signal<F: FieldBackend, P: WireSet>(
     linear_constraints: &[Constraint<F>],
-    protected: &HashSet<usize>,
+    protected: &P,
 ) -> Vec<Vec<usize>> {
     let n = linear_constraints.len();
     if n == 0 {
@@ -139,9 +137,9 @@ pub(in crate::r1cs_optimize) fn build_clusters_by_signal<F: FieldBackend>(
 ///   constraints that could not be reduced (all-protected variables,
 ///   or non-linear constraints in the cluster). Residual constraints
 ///   are emitted in `1 * lc = 0` form mirroring the dense path.
-pub(in crate::r1cs_optimize) fn solve_cluster_linear<F: FieldBackend>(
+pub(in crate::r1cs_optimize) fn solve_cluster_linear<F: FieldBackend, P: WireSet>(
     cluster_constraints: &[Constraint<F>],
-    protected: &HashSet<usize>,
+    protected: &P,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> (SubstitutionMap<F>, Vec<Constraint<F>>) {
@@ -168,7 +166,7 @@ pub(in crate::r1cs_optimize) fn solve_cluster_linear<F: FieldBackend>(
     }
 
     let mut subs: SubstitutionMap<F> = FxHashMap::default();
-    let mut local_protected = HashSet::new();
+    let mut local_protected: FxHashSet<usize> = FxHashSet::default();
 
     loop {
         // Find the first row that admits a substitution.

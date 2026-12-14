@@ -28,14 +28,17 @@ mod parallel;
 mod picker;
 mod touch_profile;
 
+use super::flatten::SubKeyFilter;
 use super::linear::deduplicate_constraints;
 use super::predicates::{
     compute_variable_frequency, count_nonlinear_constraints, is_linear_shape,
     retain_nontrivial_constraints,
 };
-use super::substitution::{apply_substitution_in_place, apply_substitution_to_constraint_in_place};
+use super::substitution::{
+    apply_substitution_in_place_filtered, apply_substitution_to_constraint_in_place_filtered,
+};
 use super::timing::O1Timings;
-use super::types::{R1CSOptimizeResult, SubstitutionMap};
+use super::types::{ProtectedSet, R1CSOptimizeResult, SubstitutionMap};
 use crate::r1cs::{Constraint, LinearCombination};
 pub(super) use gauss::{build_clusters_by_signal, solve_cluster_linear};
 use parallel::{apply_substitutions_to_all_constraints, solve_clusters_ordered, ClusterInput};
@@ -113,29 +116,25 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
     let constraints_before = constraints.len();
 
-    // Protected: ONE (0) + public inputs (1..=num_pub_inputs) + extra.
-    let mut protected: HashSet<usize> = (0..=num_pub_inputs).collect();
-    protected.extend(extra_protected);
+    // Protected: ONE (0) + public inputs (1..=num_pub_inputs) + extra +
+    // everything substituted in earlier rounds. Maintained incrementally as a
+    // dense L3-resident bitset instead of rebuilding a multi-million-entry
+    // SipHash HashSet on every round.
+    let mut round_protected = ProtectedSet::new(num_pub_inputs, extra_protected);
 
     let mut all_subs: SubstitutionMap<F> = FxHashMap::default();
     let mut rounds = 0usize;
     let mut round_details: Vec<(usize, usize)> = Vec::new();
     let mut total_trivial_removed = 0usize;
     let mut timings = O1Timings::from_env();
+    let mut t_build_inputs = std::time::Duration::ZERO;
+    let mut t_merge_subs = std::time::Duration::ZERO;
+    let mut t_drop_round = std::time::Duration::ZERO;
+    let mut t_canonicalize = std::time::Duration::ZERO;
     loop {
         rounds += 1;
 
         let var_freq = timings.time(0, || compute_variable_frequency(constraints));
-
-        // Round-protected: original protected + everything substituted
-        // in earlier rounds. Once a variable has been substituted it
-        // must never be picked again -- doing so would create chains
-        // in the substitution map and break the acyclic invariant
-        // witness fixup relies on.
-        let mut round_protected = protected.clone();
-        for var_idx in all_subs.keys() {
-            round_protected.insert(*var_idx);
-        }
 
         // Partition constraints into linear (eligible for cluster
         // Gauss) and non-linear (passed through unchanged this round).
@@ -248,6 +247,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         // clusters that produce substitutions are freed inside the
         // solve as each cluster completes; rows of no-subs clusters
         // come back for the all-empty-round restore.
+        let t0 = timings.enabled().then(std::time::Instant::now);
         let linear_total = linear_constraints.len();
         let cluster_inputs: Vec<ClusterInput<F>> = {
             let mut slots: Vec<Option<Constraint<F>>> =
@@ -274,6 +274,9 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
                 })
                 .collect()
         };
+        if let Some(t) = t0 {
+            t_build_inputs += t.elapsed();
+        }
 
         let solved_clusters = timings.time(3, || {
             solve_clusters_ordered(cluster_inputs, &round_protected, &var_freq)
@@ -289,6 +292,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
                  fallback_cluster_round_scans={fallback_scans}"
             );
         }
+        let t0 = timings.enabled().then(std::time::Instant::now);
         let total_round_subs: usize = solved_clusters.iter().map(|s| s.subs.len()).sum();
         round_subs.reserve(total_round_subs);
         let mut unsolved_rows: Vec<(usize, ClusterInput<F>)> = Vec::new();
@@ -298,6 +302,9 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
             if let Some(rows) = solved.unsolved_rows {
                 unsolved_rows.push((cluster_idx, rows));
             }
+        }
+        if let Some(t) = t0 {
+            t_merge_subs += t.elapsed();
         }
 
         if round_subs.is_empty() {
@@ -345,9 +352,13 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         // the cluster index lists are dead from here (the surviving
         // rewrites are in `residuals`); free them before the
         // substitution pass allocates its fill-in.
+        let t0 = timings.enabled().then(std::time::Instant::now);
         drop(unsolved_rows);
         drop(var_freq);
         drop(clusters);
+        if let Some(t) = t0 {
+            t_drop_round += t.elapsed();
+        }
 
         // Build the next constraint set: the survivors (already
         // compacted at classify time) receive the round's
@@ -359,15 +370,30 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
             let no_mask = vec![false; constraints.len()];
             log_substitution_touch(rounds, constraints, &no_mask, &residuals, &round_subs);
         }
+        let round_filter = SubKeyFilter::from_subs(&round_subs);
         timings.time(4, || {
-            apply_substitutions_to_all_constraints(constraints, &round_subs);
+            apply_substitutions_to_all_constraints(constraints, &round_subs, &round_filter);
         });
 
         timings.time(5, || {
-            for mut r in residuals {
-                apply_substitution_to_constraint_in_place(&mut r, &round_subs);
-                constraints.push(r);
+            if residuals.len() >= 512 {
+                residuals.par_iter_mut().for_each(|r| {
+                    apply_substitution_to_constraint_in_place_filtered(
+                        r,
+                        &round_subs,
+                        &round_filter,
+                    );
+                });
+            } else {
+                for r in &mut residuals {
+                    apply_substitution_to_constraint_in_place_filtered(
+                        r,
+                        &round_subs,
+                        &round_filter,
+                    );
+                }
             }
+            constraints.extend(residuals);
         });
 
         // Sweep trivially-satisfied constraints (0*B=0, k*LC=k*LC, etc.).
@@ -389,13 +415,27 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
 
         round_details.push((linear_eliminated, newly_linear));
 
+        // Protect every wire solved this round so later rounds never re-pick it.
+        round_protected.extend_keys(&round_subs);
+
         // Compose with previous substitutions: apply new subs to old
         // expressions in place so the final map remains acyclic.
         timings.time(8, || {
-            for expr in all_subs.values_mut() {
-                apply_substitution_in_place(expr, &round_subs);
+            if all_subs.is_empty() {
+                all_subs = round_subs;
+            } else {
+                if all_subs.len() >= 4096 {
+                    all_subs.par_iter_mut().for_each(|(_, expr)| {
+                        apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
+                    });
+                } else {
+                    for expr in all_subs.values_mut() {
+                        apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
+                    }
+                }
+                all_subs.reserve(round_subs.len());
+                all_subs.extend(round_subs);
             }
-            all_subs.extend(round_subs);
         });
     }
 
@@ -407,7 +447,11 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     // deficiency exposes. The Gauss path is already eager-canonical, and
     // clusters partition variables, so the unioned map is acyclic outside
     // the greedy's contribution -- this only does real work there.
+    let t0 = timings.enabled().then(std::time::Instant::now);
     super::flatten::canonicalize_against_constraints(&mut all_subs, constraints);
+    if let Some(t) = t0 {
+        t_canonicalize += t.elapsed();
+    }
 
     // Post-processing identical to optimize_linear: dedup non-linear
     // constraints (after substitution different template instances can
@@ -444,6 +488,15 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
             "final trivial",
         ],
     );
+    if timings.enabled() {
+        eprintln!(
+            "[O1] extra   build_inputs={:.3}s merge_subs={:.3}s drop_round={:.3}s canonicalize={:.3}s",
+            t_build_inputs.as_secs_f64(),
+            t_merge_subs.as_secs_f64(),
+            t_drop_round.as_secs_f64(),
+            t_canonicalize.as_secs_f64(),
+        );
+    }
 
     (all_subs, result)
 }

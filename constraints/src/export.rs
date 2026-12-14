@@ -6,11 +6,19 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::r1cs::{ConstraintSystem, LinearCombination};
 use memory::field::PrimeId;
 use memory::{FieldBackend, FieldElement};
 
 const STREAM_BUF_CAPACITY: usize = 256 * 1024;
+const PARALLEL_R1CS_EXPORT_THRESHOLD: usize = 4096;
+const R1CS_EXPORT_CHUNK: usize = 4096;
+const R1CS_EXPORT_SUPER_BATCH: usize = 131_072;
+const PARALLEL_WTNS_EXPORT_THRESHOLD: usize = 16_384;
+const WTNS_EXPORT_CHUNK: usize = 8192;
+const WTNS_EXPORT_SUPER_BATCH: usize = 262_144;
 
 // ============================================================================
 // Helpers
@@ -193,18 +201,53 @@ pub fn write_r1cs_to_file<F: FieldBackend>(
     let sec2_len_pos = 12 + 12 + header_len + 4;
     w.write_all(&0u64.to_le_bytes())?;
     let mut sec2_bytes = 0u64;
-    for c in cs.constraints() {
-        sec2_bytes += write_lc_to(&mut w, &c.a)?;
-        sec2_bytes += write_lc_to(&mut w, &c.b)?;
-        sec2_bytes += write_lc_to(&mut w, &c.c)?;
+    let constraints = cs.constraints();
+    if constraints.len() >= PARALLEL_R1CS_EXPORT_THRESHOLD {
+        // Format constraints in bounded parallel super-batches so Montgomery
+        // reductions (`to_le_bytes`) scale across cores while keeping transient
+        // serialization memory small (~35 MiB instead of the full file size).
+        for batch in constraints.chunks(R1CS_EXPORT_SUPER_BATCH) {
+            let chunk_bufs: Vec<Vec<u8>> = batch
+                .par_chunks(R1CS_EXPORT_CHUNK)
+                .map(|chunk| {
+                    let est = chunk.len() * 256;
+                    let mut buf = Vec::with_capacity(est);
+                    for c in chunk {
+                        write_lc(&mut buf, &c.a);
+                        write_lc(&mut buf, &c.b);
+                        write_lc(&mut buf, &c.c);
+                    }
+                    buf
+                })
+                .collect();
+            for buf in chunk_bufs {
+                w.write_all(&buf)?;
+                sec2_bytes += buf.len() as u64;
+            }
+        }
+    } else {
+        for c in constraints {
+            sec2_bytes += write_lc_to(&mut w, &c.a)?;
+            sec2_bytes += write_lc_to(&mut w, &c.b)?;
+            sec2_bytes += write_lc_to(&mut w, &c.c)?;
+        }
     }
 
-    // Section 3: Wire2LabelId
+    // Section 3: Wire2LabelId (chunked write avoids millions of 8-byte write_all calls)
     let w2l_size = n_wires as u64 * 8;
     w.write_all(&3u32.to_le_bytes())?;
     w.write_all(&w2l_size.to_le_bytes())?;
-    for i in 0..n_wires {
-        w.write_all(&(i as u64).to_le_bytes())?;
+    const W2L_CHUNK: u32 = 32_768;
+    let mut w2l_buf = Vec::with_capacity((W2L_CHUNK.min(n_wires) as usize) * 8);
+    let mut start = 0u32;
+    while start < n_wires {
+        let end = start.saturating_add(W2L_CHUNK).min(n_wires);
+        w2l_buf.clear();
+        for i in start..end {
+            w2l_buf.extend_from_slice(&(i as u64).to_le_bytes());
+        }
+        w.write_all(&w2l_buf)?;
+        start = end;
     }
 
     // Flush buffer, patch Section 2 byte length, and flush again.
@@ -294,8 +337,28 @@ pub fn write_wtns_to_file<F: FieldBackend>(
 
     w.write_all(&2u32.to_le_bytes())?;
     w.write_all(&values_size.to_le_bytes())?;
-    for val in witness {
-        w.write_all(&val.to_le_bytes())?;
+    if witness.len() >= PARALLEL_WTNS_EXPORT_THRESHOLD {
+        // Bounded parallel super-batches (~8 MiB transient) parallelize
+        // Montgomery `to_le_bytes()` conversions across cores.
+        for batch in witness.chunks(WTNS_EXPORT_SUPER_BATCH) {
+            let chunk_bufs: Vec<Vec<u8>> = batch
+                .par_chunks(WTNS_EXPORT_CHUNK)
+                .map(|chunk| {
+                    let mut buf = Vec::with_capacity(chunk.len() * 32);
+                    for val in chunk {
+                        buf.extend_from_slice(&val.to_le_bytes());
+                    }
+                    buf
+                })
+                .collect();
+            for buf in chunk_bufs {
+                w.write_all(&buf)?;
+            }
+        }
+    } else {
+        for val in witness {
+            w.write_all(&val.to_le_bytes())?;
+        }
     }
     w.flush()?;
 
@@ -535,6 +598,47 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let r1cs_path = dir.join("test.r1cs");
         let wtns_path = dir.join("test.wtns");
+
+        let r1cs_mem = write_r1cs(&cs, PrimeId::Bn254);
+        let r1cs_len = write_r1cs_to_file(&cs, PrimeId::Bn254, &r1cs_path).unwrap();
+        let r1cs_disk = std::fs::read(&r1cs_path).unwrap();
+        assert_eq!(r1cs_len as usize, r1cs_mem.len());
+        assert_eq!(r1cs_disk, r1cs_mem);
+
+        let wtns_mem = write_wtns(&witness, PrimeId::Bn254);
+        let wtns_len = write_wtns_to_file(&witness, PrimeId::Bn254, &wtns_path).unwrap();
+        let wtns_disk = std::fs::read(&wtns_path).unwrap();
+        assert_eq!(wtns_len as usize, wtns_mem.len());
+        assert_eq!(wtns_disk, wtns_mem);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parallel_streaming_export_matches_in_memory_byte_for_byte() {
+        let mut cs: ConstraintSystem = ConstraintSystem::new();
+        let pub_out = cs.alloc_input();
+        let a = cs.alloc_witness();
+        let b = cs.alloc_witness();
+        for i in 0..(PARALLEL_R1CS_EXPORT_THRESHOLD + 73) {
+            let mut lc_a = LinearCombination::from_variable(a);
+            lc_a.add_term(b, FieldElement::from_u64((i as u64) + 1));
+            cs.enforce(
+                lc_a,
+                LinearCombination::from_variable(b),
+                LinearCombination::from_variable(pub_out),
+            );
+        }
+
+        let witness: Vec<FieldElement> = (0..(PARALLEL_WTNS_EXPORT_THRESHOLD + 123))
+            .map(|i| FieldElement::from_u64(i as u64))
+            .collect();
+
+        let dir =
+            std::env::temp_dir().join(format!("ach_export_par_stream_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r1cs_path = dir.join("par.r1cs");
+        let wtns_path = dir.join("par.wtns");
 
         let r1cs_mem = write_r1cs(&cs, PrimeId::Bn254);
         let r1cs_len = write_r1cs_to_file(&cs, PrimeId::Bn254, &r1cs_path).unwrap();

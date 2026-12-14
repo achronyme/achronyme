@@ -5,9 +5,11 @@ use constraints::r1cs::Variable;
 use constraints::r1cs_optimize::SubstitutionMap;
 use constraints::PoseidonParamsProvider;
 use memory::{Bn254Fr, FieldBackend, FieldElement};
+use rayon::prelude::*;
 
 use super::{
-    dispatch_artik_call, fill_poseidon_witness, int_divmod_field_pub, WitnessError, WitnessOp,
+    dispatch_artik_call_with_scratch, fill_poseidon_witness, int_divmod_field_pub, WitnessError,
+    WitnessOp,
 };
 
 // ============================================================================
@@ -126,8 +128,16 @@ impl<F: FieldBackend> WitnessGenerator<F> {
         }
 
         // Replay ops to compute all intermediate wires
+        let mut artik_signal_buf: Vec<FieldElement<F>> = Vec::new();
+        let mut artik_slot_buf: Vec<FieldElement<F>> = Vec::new();
         for op in &self.ops {
-            self.execute_op(op, &mut witness, memo.as_deref_mut())?;
+            self.execute_op(
+                op,
+                &mut witness,
+                memo.as_deref_mut(),
+                &mut artik_signal_buf,
+                &mut artik_slot_buf,
+            )?;
         }
 
         // Post-fixup: fill substituted-away wires from substitution map.
@@ -136,10 +146,25 @@ impl<F: FieldBackend> WitnessGenerator<F> {
         // value chains through another eliminated wire (the substitution map
         // is acyclic but not necessarily fully flattened).
         if let Some(subs) = &self.substitution_map {
-            for (var_idx, lc) in subs {
-                witness[*var_idx] = lc
-                    .evaluate(&witness)
-                    .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
+            const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
+            if subs.len() >= PARALLEL_FIXUP_THRESHOLD {
+                let updates: Vec<(usize, FieldElement<F>)> = subs
+                    .par_iter()
+                    .map(|(&var_idx, lc)| {
+                        lc.evaluate(&witness)
+                            .map(|val| (var_idx, val))
+                            .map_err(|e| WitnessError::MissingInput(e.to_string()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                for (var_idx, val) in updates {
+                    witness[var_idx] = val;
+                }
+            } else {
+                for (var_idx, lc) in subs {
+                    witness[*var_idx] = lc
+                        .evaluate(&witness)
+                        .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
+                }
             }
         }
 
@@ -152,6 +177,8 @@ impl<F: FieldBackend> WitnessGenerator<F> {
         op: &WitnessOp<F>,
         witness: &mut [FieldElement<F>],
         memo: Option<&mut artik::ArtikMemo<F>>,
+        artik_signal_buf: &mut Vec<FieldElement<F>>,
+        artik_slot_buf: &mut Vec<FieldElement<F>>,
     ) -> Result<(), WitnessError>
     where
         F: PoseidonParamsProvider,
@@ -244,7 +271,15 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                 inputs,
                 program_bytes,
             } => {
-                dispatch_artik_call::<F>(outputs, inputs, &program_bytes[..], witness, memo)?;
+                dispatch_artik_call_with_scratch::<F>(
+                    outputs,
+                    inputs,
+                    &program_bytes[..],
+                    witness,
+                    memo,
+                    artik_signal_buf,
+                    artik_slot_buf,
+                )?;
             }
         }
         Ok(())

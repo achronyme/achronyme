@@ -31,6 +31,7 @@ mod expr_helpers;
 mod template;
 
 use diagnostics::Diagnostic;
+use rayon::prelude::*;
 
 use crate::ast::Definition;
 use template::check_template;
@@ -45,17 +46,32 @@ pub struct ConstraintReport {
 }
 
 /// Analyze all templates in a program for under-constrained signals.
+///
+/// Runs template checks in parallel while preserving exact definition order.
 pub fn check_constraints(definitions: &[Definition]) -> Vec<ConstraintReport> {
-    let mut reports = Vec::new();
-    for def in definitions {
-        if let Definition::Template(template) = def {
-            let report = check_template(template);
-            if !report.diagnostics.is_empty() {
-                reports.push(report);
+    if definitions.len() < 8 {
+        let mut reports = Vec::new();
+        for def in definitions {
+            if let Definition::Template(template) = def {
+                let report = check_template(template);
+                if !report.diagnostics.is_empty() {
+                    reports.push(report);
+                }
             }
         }
+        return reports;
     }
-    reports
+
+    definitions
+        .par_iter()
+        .filter_map(|def| match def {
+            Definition::Template(template) => {
+                let report = check_template(template);
+                (!report.diagnostics.is_empty()).then_some(report)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

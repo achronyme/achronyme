@@ -13,15 +13,17 @@
 //! no knowledge of constraints' algebraic shape — that lives in
 //! `predicates`.
 
-use std::collections::HashSet;
-
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use memory::{FieldBackend, FieldElement};
 
+use super::flatten::SubKeyFilter;
 use super::predicates::VarFreq;
-use super::types::SubstitutionMap;
+use super::types::{SubstitutionMap, WireSet};
 use crate::r1cs::{Constraint, LinearCombination, Variable};
+
+const PARALLEL_COMPOSE_THRESHOLD: usize = 4096;
 
 /// Apply all substitutions in `subs` to a linear combination, in place.
 ///
@@ -69,6 +71,41 @@ pub(super) fn apply_substitution_in_place<F: FieldBackend>(
     // rest of the optimizer's lifetime (measured ~2.7x slack across the
     // surviving set). Only shrink on real waste so the common
     // no-expansion case stays allocation-free.
+    if lc.terms.capacity() > lc.terms.len().saturating_mul(2) {
+        lc.terms.shrink_to_fit();
+    }
+}
+
+/// Like [`apply_substitution_in_place`], using an L3-resident [`SubKeyFilter`]
+/// to skip `subs` hash probes for unmapped terms.
+pub(super) fn apply_substitution_in_place_filtered<F: FieldBackend>(
+    lc: &mut LinearCombination<F>,
+    subs: &SubstitutionMap<F>,
+    filter: &SubKeyFilter,
+) {
+    if subs.is_empty()
+        || !lc
+            .terms()
+            .iter()
+            .any(|(var, _)| filter.contains(subs, var.index()))
+    {
+        return;
+    }
+    let old_terms = std::mem::take(&mut lc.terms);
+    lc.terms.reserve(old_terms.len());
+    for (var, coeff) in old_terms {
+        let idx = var.index();
+        if filter.contains(subs, idx) {
+            if let Some(replacement) = subs.get(&idx) {
+                for (rep_var, rep_coeff) in replacement.terms() {
+                    lc.terms.push((*rep_var, coeff.mul(rep_coeff)));
+                }
+                continue;
+            }
+        }
+        lc.terms.push((var, coeff));
+    }
+    lc.simplify_in_place();
     if lc.terms.capacity() > lc.terms.len().saturating_mul(2) {
         lc.terms.shrink_to_fit();
     }
@@ -145,6 +182,29 @@ pub(super) fn apply_substitution_to_constraint_in_place<F: FieldBackend>(
     apply_substitution_in_place(&mut constraint.c, subs);
 }
 
+pub(super) fn apply_substitution_to_constraint_in_place_filtered<F: FieldBackend>(
+    constraint: &mut Constraint<F>,
+    subs: &SubstitutionMap<F>,
+    filter: &SubKeyFilter,
+) {
+    if subs.is_empty() {
+        return;
+    }
+    let touched = constraint
+        .a
+        .terms()
+        .iter()
+        .chain(constraint.b.terms().iter())
+        .chain(constraint.c.terms().iter())
+        .any(|(var, _)| filter.contains(subs, var.index()));
+    if !touched {
+        return;
+    }
+    apply_substitution_in_place_filtered(&mut constraint.a, subs, filter);
+    apply_substitution_in_place_filtered(&mut constraint.b, subs, filter);
+    apply_substitution_in_place_filtered(&mut constraint.c, subs, filter);
+}
+
 /// Memoized field inversion. The pivot denominator `target_coeff.neg()`
 /// repeats heavily across `solve_for_variable*` calls within one
 /// `optimize_linear*` invocation: empirically 99.98% duplicate rate on
@@ -189,9 +249,9 @@ pub(super) fn cached_inv<F: FieldBackend>(
 ///
 /// Prefers the variable that appears in the most constraints (maximizes
 /// propagation). Breaks ties by highest index (intermediate wires).
-pub(super) fn solve_for_variable<F: FieldBackend>(
+pub(super) fn solve_for_variable<F: FieldBackend, P: WireSet>(
     lc: LinearCombination<F>,
-    protected: &HashSet<usize>,
+    protected: &P,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> Option<(Variable, LinearCombination<F>)> {
@@ -200,19 +260,19 @@ pub(super) fn solve_for_variable<F: FieldBackend>(
 }
 
 /// Like [`solve_for_variable`], but the caller has already simplified `lc`.
-pub(super) fn solve_for_variable_simplified<F: FieldBackend>(
+pub(super) fn solve_for_variable_simplified<F: FieldBackend, P: WireSet>(
     simplified: &LinearCombination<F>,
-    protected: &HashSet<usize>,
+    protected: &P,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> Option<(Variable, LinearCombination<F>)> {
-    solve_for_variable_simplified_with_extra(simplified, protected, None, var_freq, inv_cache)
+    solve_for_variable_simplified_with_extra(simplified, protected, None::<&P>, var_freq, inv_cache)
 }
 
-pub(super) fn solve_for_variable_simplified_with_extra<F: FieldBackend>(
+pub(super) fn solve_for_variable_simplified_with_extra<F: FieldBackend, P: WireSet, E: WireSet>(
     simplified: &LinearCombination<F>,
-    protected: &HashSet<usize>,
-    extra_protected: Option<&HashSet<usize>>,
+    protected: &P,
+    extra_protected: Option<&E>,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> Option<(Variable, LinearCombination<F>)> {
@@ -222,13 +282,15 @@ pub(super) fn solve_for_variable_simplified_with_extra<F: FieldBackend>(
     Some((target_var, result))
 }
 
-pub(super) fn solve_for_variable_simplified_profiled<F: FieldBackend>(
+pub(super) fn solve_for_variable_simplified_profiled<F: FieldBackend, P: WireSet, E: WireSet>(
     simplified: &LinearCombination<F>,
-    protected: &HashSet<usize>,
+    protected: &P,
+    extra_protected: Option<&E>,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> Option<(Variable, LinearCombination<F>, SolveProfile)> {
-    let (target_var, target_coeff, _) = select_solve_target(simplified, protected, None, var_freq)?;
+    let (target_var, target_coeff, _) =
+        select_solve_target(simplified, protected, extra_protected, var_freq)?;
     let result = build_solve_result(simplified, target_var, target_coeff, inv_cache)?;
     let one = FieldElement::<F>::one();
     let profile = SolveProfile {
@@ -240,18 +302,18 @@ pub(super) fn solve_for_variable_simplified_profiled<F: FieldBackend>(
     Some((target_var, result, profile))
 }
 
-fn select_solve_target<F: FieldBackend>(
+fn select_solve_target<F: FieldBackend, P: WireSet, E: WireSet>(
     simplified: &LinearCombination<F>,
-    protected: &HashSet<usize>,
-    extra_protected: Option<&HashSet<usize>>,
+    protected: &P,
+    extra_protected: Option<&E>,
     var_freq: &VarFreq,
 ) -> Option<(Variable, FieldElement<F>, usize)> {
     let mut best: Option<(Variable, FieldElement<F>, usize)> = None;
     for (var, coeff) in simplified.terms() {
         let var_idx = var.index();
         if var_idx == 0
-            || protected.contains(&var_idx)
-            || extra_protected.is_some_and(|extra| extra.contains(&var_idx))
+            || protected.contains_wire(var_idx)
+            || extra_protected.is_some_and(|extra| extra.contains_wire(var_idx))
         {
             continue; // Never substitute Variable::ONE
         }
@@ -323,9 +385,19 @@ pub fn compose_substitution_maps<F: FieldBackend>(
     mut earlier: SubstitutionMap<F>,
     later: &SubstitutionMap<F>,
 ) -> SubstitutionMap<F> {
-    for lc in earlier.values_mut() {
-        apply_substitution_in_place(lc, later);
+    if !earlier.is_empty() && !later.is_empty() {
+        let filter = SubKeyFilter::from_subs(later);
+        if earlier.len() >= PARALLEL_COMPOSE_THRESHOLD {
+            earlier.par_iter_mut().for_each(|(_, lc)| {
+                apply_substitution_in_place_filtered(lc, later, &filter);
+            });
+        } else {
+            for lc in earlier.values_mut() {
+                apply_substitution_in_place_filtered(lc, later, &filter);
+            }
+        }
     }
+    earlier.reserve(later.len());
     for (var_idx, lc) in later {
         let prev = earlier.insert(*var_idx, lc.clone());
         assert!(

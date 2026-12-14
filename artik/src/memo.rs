@@ -50,9 +50,11 @@ pub fn execute_into<F: FieldBackend>(
     execute(&program, &mut ctx)
 }
 
-/// Cache key: a content-addressed program id paired with the ordered
-/// input field-values.
-type MemoKey<F> = (u32, Vec<FieldElement<F>>);
+/// Per-program memoization table: ordered input field elements -> output slots.
+///
+/// Storing `Box<[FieldElement<F>]>` keys enables zero-allocation slice lookups
+/// via `HashMap::get(inputs: &[FieldElement<F>])` (`Box<[T]>: Borrow<[T]>`).
+type ProgramMemoTable<F> = HashMap<Box<[FieldElement<F>]>, Box<[FieldElement<F>]>>;
 
 /// Content-addressed cache of Artik program executions, shared across the
 /// two witness passes of a single proof.
@@ -66,15 +68,16 @@ pub struct ArtikMemo<F: FieldBackend> {
     /// proof). `Box<[u8]>` keys compare by contents, so equal program
     /// bytes map to the same id regardless of which pass interned them.
     prog_ids: HashMap<Box<[u8]>, u32>,
-    /// Decoded (and validated) programs by id. `bytecode::decode` is a
-    /// pure function of the program bytes, so decoding once per distinct
-    /// program and re-executing the cached `Program` is byte-identical
-    /// to decoding per execution — only the wall-clock changes. A
-    /// program whose decode fails is never cached, so a bad program
-    /// re-errors on every attempt exactly as an uncached one would.
-    programs: HashMap<u32, crate::program::Program>,
-    /// `(program id, inputs) -> outputs`.
-    table: HashMap<MemoKey<F>, Vec<FieldElement<F>>>,
+    /// Decoded (and validated) programs indexed directly by `prog_id`.
+    /// `bytecode::decode` is a pure function of the program bytes, so
+    /// decoding once per distinct program and re-executing the cached
+    /// `Program` is byte-identical to decoding per execution — only the
+    /// wall-clock changes. A program whose decode fails is never cached,
+    /// so a bad program re-errors on every attempt exactly as an uncached
+    /// one would.
+    programs: Vec<Option<crate::program::Program>>,
+    /// Per-program `inputs -> outputs` tables indexed directly by `prog_id`.
+    tables: Vec<ProgramMemoTable<F>>,
     /// Cache hits — diagnostics only.
     pub hits: u64,
     /// Cache misses (executions) — diagnostics only.
@@ -92,8 +95,8 @@ impl<F: FieldBackend> ArtikMemo<F> {
     pub fn new() -> Self {
         Self {
             prog_ids: HashMap::new(),
-            programs: HashMap::new(),
-            table: HashMap::new(),
+            programs: Vec::new(),
+            tables: Vec::new(),
             hits: 0,
             misses: 0,
         }
@@ -106,12 +109,12 @@ impl<F: FieldBackend> ArtikMemo<F> {
 
     /// Number of programs decoded into the program cache — diagnostics.
     pub fn decoded_programs(&self) -> usize {
-        self.programs.len()
+        self.programs.iter().filter(|p| p.is_some()).count()
     }
 
     /// Number of cached `(program, inputs) -> outputs` entries — diagnostics.
     pub fn entries(&self) -> usize {
-        self.table.len()
+        self.tables.iter().map(HashMap::len).sum()
     }
 
     /// Content-addressed id for `program_bytes`, assigned on first sight.
@@ -121,6 +124,8 @@ impl<F: FieldBackend> ArtikMemo<F> {
         }
         let id = self.prog_ids.len() as u32;
         self.prog_ids.insert(program_bytes.into(), id);
+        self.programs.push(None);
+        self.tables.push(HashMap::new());
         id
     }
 
@@ -129,33 +134,30 @@ impl<F: FieldBackend> ArtikMemo<F> {
     /// seen before and executing (and caching) otherwise.
     ///
     /// The cache is checked before decoding, so a hit pays neither the
-    /// decode nor the execution.
+    /// decode nor the execution, and allocates zero heap memory.
     pub fn run(
         &mut self,
         program_bytes: &[u8],
         inputs: &[FieldElement<F>],
         slots: &mut [FieldElement<F>],
     ) -> Result<(), ArtikError> {
-        let id = self.prog_id(program_bytes);
-        let key = (id, inputs.to_vec());
-        if let Some(cached) = self.table.get(&key) {
+        let id = self.prog_id(program_bytes) as usize;
+        if let Some(cached) = self.tables[id].get(inputs) {
             if cached.len() == slots.len() {
                 slots.copy_from_slice(cached);
                 self.hits += 1;
                 return Ok(());
             }
         }
-        let program = match self.programs.entry(id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let family = family_for::<F>()
-                    .ok_or(ArtikError::BadHeader("unsupported field family for Artik"))?;
-                v.insert(bytecode::decode(program_bytes, Some(family))?)
-            }
-        };
+        if self.programs[id].is_none() {
+            let family = family_for::<F>()
+                .ok_or(ArtikError::BadHeader("unsupported field family for Artik"))?;
+            self.programs[id] = Some(bytecode::decode(program_bytes, Some(family))?);
+        }
+        let program = self.programs[id].as_ref().expect("decoded above");
         let mut ctx = ArtikContext::<F>::new(inputs, slots);
         execute(program, &mut ctx)?;
-        self.table.insert(key, slots.to_vec());
+        self.tables[id].insert(inputs.into(), slots.into());
         self.misses += 1;
         Ok(())
     }

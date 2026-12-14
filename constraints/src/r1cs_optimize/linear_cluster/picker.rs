@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use memory::{FieldBackend, FieldElement};
 
@@ -9,6 +9,7 @@ use crate::r1cs_optimize::predicates::VarFreq;
 use crate::r1cs_optimize::substitution::{
     cached_inv, solve_for_variable_simplified_with_extra, InvCache,
 };
+use crate::r1cs_optimize::types::WireSet;
 
 /// Pivot variable selection strategy used by the per-cluster Gaussian
 /// solver. Determined by cluster size: clusters in
@@ -47,10 +48,10 @@ impl Picker {
 /// is that substituting a rarely-occurring variable propagates the
 /// fewest changes, keeping subsequent rows shorter and reducing
 /// overall fill-in.
-pub(super) fn solve_for_variable_with_picker<F: FieldBackend>(
+pub(super) fn solve_for_variable_with_picker<F: FieldBackend, P: WireSet>(
     lc: &LinearCombination<F>,
-    protected: &HashSet<usize>,
-    local_protected: &HashSet<usize>,
+    protected: &P,
+    local_protected: &FxHashSet<usize>,
     var_freq: &VarFreq,
     picker: Picker,
     inv_cache: &mut InvCache<F>,
@@ -68,7 +69,7 @@ pub(super) fn solve_for_variable_with_picker<F: FieldBackend>(
             for (var, coeff) in lc.terms() {
                 let var_idx = var.index();
                 if var_idx == Variable::ONE.index()
-                    || protected.contains(&var_idx)
+                    || protected.contains_wire(var_idx)
                     || local_protected.contains(&var_idx)
                 {
                     continue;

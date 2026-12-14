@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 
 use ir_forge::types::{CircuitBinOp, ProveIR};
 use memory::{FieldBackend, FieldElement};
+use rustc_hash::FxHashMap;
 
 use super::error::WitnessError;
 use super::replay_eval::{eval, eval_u64};
@@ -32,9 +33,11 @@ use super::template::{compile_body, ExprId, HintTemplate, NameId, TExpr, TOp, TR
 pub(super) struct Cx<'t, 'm, F: FieldBackend> {
     pub env: SlotEnv<F>,
     pub captures: &'t HashMap<String, u64>,
-    pub templates: &'t HashMap<&'t str, HintTemplate>,
+    pub templates: &'t FxHashMap<&'t str, HintTemplate>,
     pub memo: Option<&'m mut artik::ArtikMemo<F>>,
     pub scratch: String,
+    pub signal_scratch: Vec<FieldElement<F>>,
+    pub slot_scratch: Vec<FieldElement<F>>,
 }
 
 /// One component instance: a template walked under a prefix.
@@ -54,7 +57,7 @@ pub(super) struct Instance<'t, 'p, F: FieldBackend> {
     pub template: &'t HintTemplate,
     /// NameId -> global slot, resolved lazily, at most once per name.
     pub resolve: RefCell<Vec<Option<u32>>>,
-    pub subs: HashMap<String, SubBinding<F>>,
+    pub subs: FxHashMap<String, SubBinding<F>>,
     pub parent: Option<&'p Instance<'t, 'p, F>>,
 }
 
@@ -69,7 +72,7 @@ impl<'t, 'p, F: FieldBackend> Instance<'t, 'p, F> {
     fn new(
         prefix: String,
         template: &'t HintTemplate,
-        subs: HashMap<String, SubBinding<F>>,
+        subs: FxHashMap<String, SubBinding<F>>,
         parent: Option<&'p Instance<'t, 'p, F>>,
     ) -> Self {
         Self {
@@ -121,8 +124,27 @@ pub(super) fn compute_via_templates<F: FieldBackend>(
     captures: &HashMap<String, u64>,
     memo: Option<&mut artik::ArtikMemo<F>>,
 ) -> Result<HashMap<String, FieldElement<F>>, WitnessError> {
+    compute_via_templates_env(prove_ir, inputs, captures, memo).map(SlotEnv::materialize)
+}
+
+/// Fast `FxHashMap` counterpart of [`compute_via_templates`].
+pub(super) fn compute_via_templates_fx<F: FieldBackend>(
+    prove_ir: &ProveIR,
+    inputs: &HashMap<String, FieldElement<F>>,
+    captures: &HashMap<String, u64>,
+    memo: Option<&mut artik::ArtikMemo<F>>,
+) -> Result<FxHashMap<String, FieldElement<F>>, WitnessError> {
+    compute_via_templates_env(prove_ir, inputs, captures, memo).map(SlotEnv::materialize_fx)
+}
+
+fn compute_via_templates_env<F: FieldBackend>(
+    prove_ir: &ProveIR,
+    inputs: &HashMap<String, FieldElement<F>>,
+    captures: &HashMap<String, u64>,
+    memo: Option<&mut artik::ArtikMemo<F>>,
+) -> Result<SlotEnv<F>, WitnessError> {
     let top = compile_body(&prove_ir.body);
-    let templates: HashMap<&str, HintTemplate> = prove_ir
+    let templates: FxHashMap<&str, HintTemplate> = prove_ir
         .component_bodies
         .iter()
         .map(|(key, body)| (key.as_str(), compile_body(body)))
@@ -147,10 +169,12 @@ pub(super) fn compute_via_templates<F: FieldBackend>(
         templates: &templates,
         memo,
         scratch: String::new(),
+        signal_scratch: Vec::new(),
+        slot_scratch: Vec::new(),
     };
-    let top_inst = Instance::new(String::new(), &top, HashMap::new(), None);
+    let top_inst = Instance::new(String::new(), &top, FxHashMap::default(), None);
     replay_ops(&top.ops, &top_inst, &mut cx)?;
-    Ok(cx.env.materialize())
+    Ok(cx.env)
 }
 
 pub(super) fn replay_ops<'t, F: FieldBackend>(
@@ -250,11 +274,11 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 // Resolve input signals in order; if any is not yet
                 // computed, skip this call permanently — exactly the
                 // reference walk's behavior.
-                let mut signal_vec: Vec<FieldElement<F>> = Vec::with_capacity(input_signals.len());
+                cx.signal_scratch.clear();
                 let mut all_resolved = true;
                 for expr in input_signals {
                     match eval(*expr, inst, cx) {
-                        Some(v) => signal_vec.push(v),
+                        Some(v) => cx.signal_scratch.push(v),
                         None => {
                             all_resolved = false;
                             break;
@@ -265,19 +289,23 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                     continue;
                 }
 
-                let mut slot_vec: Vec<FieldElement<F>> =
-                    vec![FieldElement::<F>::zero(); output_bindings.len()];
+                cx.slot_scratch.clear();
+                cx.slot_scratch
+                    .resize(output_bindings.len(), FieldElement::<F>::zero());
                 match cx.memo.as_deref_mut() {
-                    Some(m) => m.run(program_bytes, &signal_vec, &mut slot_vec),
-                    None => artik::execute_into(program_bytes, &signal_vec, &mut slot_vec),
+                    Some(m) => m.run(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch),
+                    None => {
+                        artik::execute_into(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch)
+                    }
                 }
                 .map_err(|e| WitnessError {
                     message: format!("Artik witness call failed: {e:?}"),
                 })?;
 
-                for (name, val) in output_bindings.iter().zip(slot_vec.iter()) {
+                for (i, name) in output_bindings.iter().enumerate() {
+                    let val = cx.slot_scratch[i];
                     let slot = resolve(*name, inst, cx);
-                    cx.env.set(slot, *val);
+                    cx.env.set(slot, val);
                 }
             }
             TOp::ComponentCall {
@@ -299,8 +327,8 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 let child_prefix = cx.scratch.clone();
                 // Last write wins on duplicate param names, matching
                 // the reference walk's HashMap collect.
-                let mut subs: HashMap<String, SubBinding<F>> =
-                    HashMap::with_capacity(param_subs.len());
+                let mut subs: FxHashMap<String, SubBinding<F>> =
+                    FxHashMap::with_capacity_and_hasher(param_subs.len(), Default::default());
                 for (param, expr) in param_subs {
                     let value = eval(*expr, inst, cx);
                     subs.insert(param.clone(), SubBinding { expr: *expr, value });

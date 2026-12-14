@@ -3,12 +3,15 @@
 //! over the field. Split out of the `flatten` driver; the entry point is
 //! [`resolve_cycles`].
 
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use memory::{FieldBackend, FieldElement};
 
 use crate::r1cs::{Constraint, LinearCombination, Variable};
 use crate::r1cs_optimize::types::SubstitutionMap;
+
+const PARALLEL_CYCLES_THRESHOLD: usize = 4096;
 
 /// Break every cycle in `subs`'s key-dependency graph, returning the
 /// leftover survivor rows that rank-deficient cycles expose. Acyclic keys
@@ -20,15 +23,15 @@ use crate::r1cs_optimize::types::SubstitutionMap;
 /// reconstructs each component's coupled system from its members' values,
 /// and a partially-composed value is no longer that system.
 /// Dense L3-resident bitset filter for `SubstitutionMap` keys when indices are
-/// compact, avoiding millions of L3-missing hash probes during cycle detection
-/// and survivor cleaning.
-pub(super) struct SubKeyFilter {
+/// compact, avoiding millions of L3-missing hash probes during cycle detection,
+/// substitution sweeps, and survivor cleaning.
+pub(in crate::r1cs_optimize) struct SubKeyFilter {
     words: Vec<u64>,
     dense: bool,
 }
 
 impl SubKeyFilter {
-    pub(super) fn from_subs<F: FieldBackend>(subs: &SubstitutionMap<F>) -> Self {
+    pub(in crate::r1cs_optimize) fn from_subs<F: FieldBackend>(subs: &SubstitutionMap<F>) -> Self {
         let len = subs.len();
         if len == 0 {
             return Self {
@@ -54,7 +57,11 @@ impl SubKeyFilter {
     }
 
     #[inline]
-    pub(super) fn contains<F: FieldBackend>(&self, subs: &SubstitutionMap<F>, key: usize) -> bool {
+    pub(in crate::r1cs_optimize) fn contains<F: FieldBackend>(
+        &self,
+        subs: &SubstitutionMap<F>,
+        key: usize,
+    ) -> bool {
         if self.dense {
             let word = key >> 6;
             self.words
@@ -75,41 +82,134 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
     let key_filter = SubKeyFilter::from_subs(all_subs);
 
     // Only wires that reference another key can sit in a cycle. Build the
-    // induced subgraph over those (and their targets) -- a small fraction of
-    // the map at scale -- so Tarjan never walks the millions of acyclic
-    // singletons. A wire that references itself (`subs[k]` contains `k`,
-    // which one-pass composition can manufacture by folding a 2-cycle into
-    // `k = c*k + rest`) is a 1-node cycle and must be resolved too, so it is
-    // tracked separately (the inter-node graph excludes the self-edge).
+    // induced subgraph over those -- a small fraction of the map at scale --
+    // so Tarjan never walks the millions of acyclic singletons. A wire that
+    // references itself (`subs[k]` contains `k`, which one-pass composition
+    // can manufacture by folding a 2-cycle into `k = c*k + rest`) is a 1-node
+    // cycle and must be resolved too, so it is tracked separately.
     let mut out_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-    let mut active: FxHashSet<usize> = FxHashSet::default();
     let mut self_looped: FxHashSet<usize> = FxHashSet::default();
-    for (&k, lc) in all_subs.iter() {
-        let mut targets: Vec<usize> = Vec::new();
-        for (var, _) in lc.terms() {
-            let j = var.index();
-            if j == k {
+    if all_subs.len() >= PARALLEL_CYCLES_THRESHOLD {
+        // Scan all_subs in parallel using the L3-resident SubKeyFilter.
+        // Keys with zero references into all_subs (the overwhelming majority)
+        // allocate nothing and emit no entries.
+        let hits: Vec<(usize, bool, Vec<usize>)> = all_subs
+            .par_iter()
+            .filter_map(|(&k, lc)| {
+                let mut self_loop = false;
+                let mut targets: Vec<usize> = Vec::new();
+                for (var, _) in lc.terms() {
+                    let j = var.index();
+                    if j == k {
+                        self_loop = true;
+                    } else if key_filter.contains(all_subs, j) && !targets.contains(&j) {
+                        targets.push(j);
+                    }
+                }
+                if self_loop || !targets.is_empty() {
+                    Some((k, self_loop, targets))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out_edges.reserve(hits.len());
+        for (k, self_loop, targets) in hits {
+            if self_loop {
                 self_looped.insert(k);
-            } else if key_filter.contains(all_subs, j) && !targets.contains(&j) {
-                targets.push(j);
+            }
+            if !targets.is_empty() {
+                out_edges.insert(k, targets);
             }
         }
-        if !targets.is_empty() {
-            active.insert(k);
-            for &t in &targets {
-                active.insert(t);
+    } else {
+        for (&k, lc) in all_subs.iter() {
+            let mut targets: Vec<usize> = Vec::new();
+            for (var, _) in lc.terms() {
+                let j = var.index();
+                if j == k {
+                    self_looped.insert(k);
+                } else if key_filter.contains(all_subs, j) && !targets.contains(&j) {
+                    targets.push(j);
+                }
             }
-            out_edges.insert(k, targets);
+            if !targets.is_empty() {
+                out_edges.insert(k, targets);
+            }
         }
     }
-    for &k in &self_looped {
-        active.insert(k);
+
+    // Out-degree-0 peeling: a vertex with no outgoing edge into the remaining
+    // vertex set cannot belong to any strongly connected component of size > 1.
+    // On an acyclic substitution map (such as the union of already-resolved
+    // clusters), this peels the entire graph to empty without building
+    // adjacency tables or running Tarjan SCC.
+    loop {
+        let before = out_edges.len();
+        if before == 0 {
+            break;
+        }
+        // Snapshot current vertex membership into a fast filter so we can
+        // mutate `out_edges` in place.
+        let alive_max = out_edges.keys().copied().max().unwrap_or(0);
+        let dense_alive = alive_max <= before.saturating_mul(16).max(65_536);
+        let mut alive_bits: Vec<u64> = if dense_alive {
+            let mut bits = vec![0u64; (alive_max >> 6) + 1];
+            for &k in out_edges.keys() {
+                bits[k >> 6] |= 1u64 << (k & 63);
+            }
+            bits
+        } else {
+            Vec::new()
+        };
+        if dense_alive {
+            out_edges.retain(|_, targets| {
+                targets.retain(|&t| {
+                    let w = t >> 6;
+                    w < alive_bits.len() && (alive_bits[w] & (1u64 << (t & 63))) != 0
+                });
+                !targets.is_empty()
+            });
+            // Keep `alive_bits` used without warnings if needed
+            alive_bits.clear();
+        } else {
+            let alive_set: FxHashSet<usize> = out_edges.keys().copied().collect();
+            out_edges.retain(|_, targets| {
+                targets.retain(|t| alive_set.contains(t));
+                !targets.is_empty()
+            });
+        }
+        if out_edges.len() == before {
+            break;
+        }
     }
-    if active.is_empty() {
+
+    if out_edges.is_empty() && self_looped.is_empty() {
         return Vec::new();
     }
 
-    let idx_to_key: Vec<usize> = active.into_iter().collect();
+    // Fast path: no multi-node cycles remain; resolve any 1-node self-loops
+    // in deterministic ascending key order.
+    if out_edges.is_empty() {
+        let mut loops: Vec<usize> = self_looped.into_iter().collect();
+        loops.sort_unstable();
+        let mut leftovers: Vec<Constraint<F>> = Vec::new();
+        for k in loops {
+            resolve_cycle(&[k], all_subs, &mut leftovers);
+        }
+        return leftovers;
+    }
+
+    let mut active: FxHashSet<usize> = out_edges.keys().copied().collect();
+    for &k in &self_looped {
+        active.insert(k);
+    }
+
+    // Sort nodes and adjacency lists so Tarjan SCC discovery order and
+    // per-component RREF pivot selection are 100% deterministic regardless
+    // of hash-table layout or parallel thread scheduling.
+    let mut idx_to_key: Vec<usize> = active.into_iter().collect();
+    idx_to_key.sort_unstable();
     let key_to_idx: FxHashMap<usize, usize> = idx_to_key
         .iter()
         .enumerate()
@@ -118,10 +218,12 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
     let adjacency: Vec<Vec<usize>> = idx_to_key
         .iter()
         .map(|k| {
-            out_edges
+            let mut nbrs: Vec<usize> = out_edges
                 .get(k)
                 .map(|ts| ts.iter().map(|t| key_to_idx[t]).collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            nbrs.sort_unstable();
+            nbrs
         })
         .collect();
 

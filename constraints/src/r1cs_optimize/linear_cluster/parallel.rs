@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -7,13 +5,14 @@ use memory::{FieldBackend, FieldElement};
 
 use super::{solve_cluster_linear, CLUSTER_FALLBACK_THRESHOLD};
 use crate::r1cs::{Constraint, LinearCombination, Variable};
-use crate::r1cs_optimize::linear::optimize_linear_with_protected;
+use crate::r1cs_optimize::flatten::SubKeyFilter;
+use crate::r1cs_optimize::linear::optimize_linear_with_protected_set;
 use crate::r1cs_optimize::linear_combine::linear_constraint_combined;
 use crate::r1cs_optimize::predicates::{is_linear, VarFreq};
 use crate::r1cs_optimize::substitution::{
-    apply_substitution_to_constraint_in_place, solve_for_variable_simplified, InvCache,
+    apply_substitution_to_constraint_in_place_filtered, solve_for_variable_simplified, InvCache,
 };
-use crate::r1cs_optimize::types::SubstitutionMap;
+use crate::r1cs_optimize::types::{SubstitutionMap, WireSet};
 
 const PARALLEL_SIGNAL_THRESHOLD: usize = 512;
 const PARALLEL_SUBSTITUTION_THRESHOLD: usize = 512;
@@ -74,22 +73,26 @@ pub(super) struct SolvedCluster<F: FieldBackend> {
 pub(super) fn apply_substitutions_to_all_constraints<F: FieldBackend>(
     constraints: &mut [Constraint<F>],
     subs: &SubstitutionMap<F>,
+    filter: &SubKeyFilter,
 ) {
+    if subs.is_empty() {
+        return;
+    }
     if constraints.len() < PARALLEL_SUBSTITUTION_THRESHOLD {
         for constraint in constraints.iter_mut() {
-            apply_substitution_to_constraint_in_place(constraint, subs);
+            apply_substitution_to_constraint_in_place_filtered(constraint, subs, filter);
         }
         return;
     }
 
     constraints.par_iter_mut().for_each(|constraint| {
-        apply_substitution_to_constraint_in_place(constraint, subs);
+        apply_substitution_to_constraint_in_place_filtered(constraint, subs, filter);
     });
 }
 
-pub(super) fn linear_signal_entries_ordered<F: FieldBackend>(
+pub(super) fn linear_signal_entries_ordered<F: FieldBackend, P: WireSet>(
     constraints: &[Constraint<F>],
-    protected: &HashSet<usize>,
+    protected: &P,
 ) -> Vec<(usize, Vec<usize>)> {
     if constraints.len() < PARALLEL_SIGNAL_THRESHOLD {
         return signal_entries_sequential(0, constraints, protected);
@@ -108,15 +111,18 @@ pub(super) fn linear_signal_entries_ordered<F: FieldBackend>(
         .collect()
 }
 
-fn collect_unprotected_signals<F: FieldBackend>(
+fn collect_unprotected_signals<F: FieldBackend, P: WireSet>(
     lc: &LinearCombination<F>,
-    protected: &HashSet<usize>,
+    protected: &P,
     signals: &mut Vec<usize>,
 ) {
     let push_terms = |terms: &[(Variable, memory::FieldElement<F>)], signals: &mut Vec<usize>| {
         for (var, _) in terms {
             let sig = var.index();
-            if sig == Variable::ONE.index() || protected.contains(&sig) || signals.contains(&sig) {
+            if sig == Variable::ONE.index()
+                || protected.contains_wire(sig)
+                || signals.contains(&sig)
+            {
                 continue;
             }
             signals.push(sig);
@@ -130,10 +136,10 @@ fn collect_unprotected_signals<F: FieldBackend>(
     }
 }
 
-fn signal_entries_sequential<F: FieldBackend>(
+fn signal_entries_sequential<F: FieldBackend, P: WireSet>(
     base: usize,
     constraints: &[Constraint<F>],
-    protected: &HashSet<usize>,
+    protected: &P,
 ) -> Vec<(usize, Vec<usize>)> {
     let mut entries = Vec::with_capacity(constraints.len());
     for (offset, constraint) in constraints.iter().enumerate() {
@@ -166,9 +172,9 @@ fn signal_entries_sequential<F: FieldBackend>(
     entries
 }
 
-pub(super) fn solve_clusters_ordered<F: FieldBackend>(
+pub(super) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
     cluster_inputs: Vec<ClusterInput<F>>,
-    round_protected: &HashSet<usize>,
+    round_protected: &P,
     var_freq: &VarFreq,
 ) -> Vec<SolvedCluster<F>> {
     if cluster_inputs.len() <= 1 {
@@ -187,9 +193,9 @@ pub(super) fn solve_clusters_ordered<F: FieldBackend>(
         .collect()
 }
 
-fn solve_singleton_cluster<F: FieldBackend>(
+fn solve_singleton_cluster<F: FieldBackend, P: WireSet>(
     row: Constraint<F>,
-    round_protected: &HashSet<usize>,
+    round_protected: &P,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> SolvedCluster<F> {
@@ -240,9 +246,9 @@ fn solve_singleton_cluster<F: FieldBackend>(
     }
 }
 
-fn solve_one_cluster<F: FieldBackend>(
+fn solve_one_cluster<F: FieldBackend, P: WireSet>(
     input: ClusterInput<F>,
-    round_protected: &HashSet<usize>,
+    round_protected: &P,
     var_freq: &VarFreq,
     inv_cache: &mut InvCache<F>,
 ) -> SolvedCluster<F> {
@@ -260,7 +266,7 @@ fn solve_one_cluster<F: FieldBackend>(
         // and freed right here otherwise.
         let mut subset = rows.clone();
         let input_len = subset.len();
-        let (subs, stats) = optimize_linear_with_protected(&mut subset, 0, round_protected);
+        let (subs, stats) = optimize_linear_with_protected_set(&mut subset, 0, round_protected);
         let unsolved_rows = if subs.is_empty() {
             Some(ClusterInput::Multi(rows))
         } else {
@@ -308,6 +314,7 @@ mod tests {
     use crate::r1cs_optimize::predicates::compute_variable_frequency;
     use crate::r1cs_optimize::tests::make_lc_var;
     use memory::Bn254Fr;
+    use std::collections::HashSet;
 
     #[test]
     fn solve_clusters_preserves_cluster_order() {
@@ -388,7 +395,8 @@ mod tests {
             LinearCombination::from_constant(FieldElement::from_u64(7)),
         );
 
-        apply_substitutions_to_all_constraints(&mut constraints, &subs);
+        let filter = SubKeyFilter::from_subs(&subs);
+        apply_substitutions_to_all_constraints(&mut constraints, &subs, &filter);
 
         for constraint in &constraints {
             assert!(
@@ -425,7 +433,8 @@ mod tests {
             LinearCombination::from_constant(FieldElement::from_u64(7)),
         );
 
-        apply_substitutions_to_all_constraints(&mut constraints, &subs);
+        let filter = SubKeyFilter::from_subs(&subs);
+        apply_substitutions_to_all_constraints(&mut constraints, &subs, &filter);
 
         let touched_has_constant = constraints[0]
             .a

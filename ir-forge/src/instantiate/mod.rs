@@ -36,7 +36,7 @@ mod utils;
 
 use diagnostics::SpanRange;
 use memory::{FieldBackend, FieldElement};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ir_core::{IrType, SsaVar};
 
@@ -117,13 +117,20 @@ pub(super) struct Instantiator<'a, F: FieldBackend> {
     /// `Mul(Const, Const) → Const(fold)`). Populated alongside
     /// [`const_cache`] in [`emit_const`].
     pub(super) const_values: FxHashMap<SsaVar, FieldElement<F>>,
-    /// Shared, unmangled template bodies (from `ProveIR`), cloned once
-    /// at construction. A [`CircuitNode::ComponentCall`] resolves its
-    /// `body_key` here, mangles the body with the instance prefix, and
-    /// emits it transiently — so peak memory is one mangled body, not
-    /// one inlined copy per instance. Keyed by body key; only bodies
-    /// actually referenced by a `ComponentCall` are present.
-    pub(super) component_bodies: FxHashMap<String, Vec<CircuitNode>>,
+    /// SSA variables proven to be in `{0, 1}` by emitted instructions
+    /// (`Const(0|1)`, `IsEq`/`IsLt`, `RangeCheck(_, 1)`, `Decompose` bits,
+    /// or prior `enforce_bool`). Used by `emit_unary(Not)` and `emit_boolop`
+    /// so desugaring to `Sub`/`Mul`/`Add` never omits boolean enforcement on
+    /// unconstrained field witnesses while remaining zero-cost on already-
+    /// boolean operands.
+    pub(super) proven_bool: FxHashSet<SsaVar>,
+    /// Shared, unmangled template bodies borrowed directly from `ProveIR`.
+    /// A [`CircuitNode::ComponentCall`] resolves its `body_key` here, mangles
+    /// the body with the instance prefix, and emits it transiently — so peak
+    /// memory is one mangled body, not one inlined copy per instance. Keyed
+    /// by body key; only bodies actually referenced by a `ComponentCall` are
+    /// present.
+    pub(super) component_bodies: &'a std::collections::HashMap<String, Vec<CircuitNode>>,
 }
 
 // ---------------------------------------------------------------------------

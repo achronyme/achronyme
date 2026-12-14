@@ -50,14 +50,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use memory::{FieldBackend, FieldElement};
 
-use super::substitution::apply_substitution_to_constraint_in_place;
+use super::substitution::apply_substitution_to_constraint_in_place_filtered;
 use super::types::SubstitutionMap;
 use crate::r1cs::{Constraint, LinearCombination, Variable};
 
 mod cycles;
 
-pub(super) use cycles::resolve_cycles;
-use cycles::SubKeyFilter;
+pub(super) use cycles::{resolve_cycles, SubKeyFilter};
 
 const PARALLEL_CLEAN_THRESHOLD: usize = 512;
 
@@ -89,9 +88,22 @@ pub(super) fn canonicalize_against_constraints<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
 ) {
+    let prof = super::timing::O1Timings::from_env().enabled();
+    let t0 = prof.then(std::time::Instant::now);
     let leftovers = resolve_cycles(all_subs);
+    let dt_cycles = t0.map(|t| t.elapsed());
     constraints.extend(leftovers);
+    let t1 = prof.then(std::time::Instant::now);
     clean_constraints(all_subs, constraints);
+    if prof {
+        eprintln!(
+            "[O1] canonicalize detail: resolve_cycles={:.3}s clean_constraints={:.3}s (subs={} constraints={})",
+            dt_cycles.unwrap_or_default().as_secs_f64(),
+            t1.map(|t| t.elapsed()).unwrap_or_default().as_secs_f64(),
+            all_subs.len(),
+            constraints.len(),
+        );
+    }
 
     debug_assert!(
         constraints
@@ -126,6 +138,8 @@ fn clean_constraints<F: FieldBackend>(
     if all_subs.is_empty() || constraints.is_empty() {
         return;
     }
+    let prof = super::timing::O1Timings::from_env().enabled();
+    let t_uses = prof.then(std::time::Instant::now);
     let key_filter = SubKeyFilter::from_subs(all_subs);
     let mut uses: FxHashMap<usize, usize> = if constraints.len() >= PARALLEL_CLEAN_THRESHOLD {
         constraints
@@ -172,15 +186,20 @@ fn clean_constraints<F: FieldBackend>(
         }
         local
     };
+    let dt_uses = t_uses.map(|t| t.elapsed());
     if uses.is_empty() {
         return;
     }
     let referenced: FxHashSet<usize> = uses.keys().copied().collect();
 
-    let no_terminals = FxHashSet::default();
-    let (flat, consumed) = flatten_referenced(&referenced, all_subs, &key_filter, &no_terminals);
-    for (k, n) in consumed {
-        *uses.entry(k).or_insert(0) += n;
+    let t_flat1 = prof.then(std::time::Instant::now);
+    let dag = ReachableDag::build(&referenced, all_subs, &key_filter);
+    let mut flat = dag.flatten_all(all_subs, &key_filter, None);
+    let dt_flat1 = t_flat1.map(|t| t.elapsed());
+    for (id, &n) in dag.consumed.iter().enumerate() {
+        if n > 0 {
+            *uses.entry(dag.id_to_key[id]).or_insert(0) += n;
+        }
     }
 
     // The flattened forms serve ONLY the apply pass and stay local.
@@ -189,42 +208,56 @@ fn clean_constraints<F: FieldBackend>(
     // witness fixup evaluates the map in arbitrary order over a
     // witness the op replay already filled with honest values, so a
     // chained (unflattened) entry reconstructs the same value.
-    let mass: usize = flat
+    let mass: usize = dag
+        .id_to_key
         .iter()
-        .map(|(k, lc)| uses.get(k).copied().unwrap_or(0) * lc.terms().len())
+        .enumerate()
+        .map(|(id, k)| uses.get(k).copied().unwrap_or(0) * flat[id].terms().len())
         .sum();
     let mut revert: Vec<usize> = if mass >= REVERT_ACTIVATION_MASS {
-        flat.iter()
-            .filter_map(|(k, lc)| {
+        dag.id_to_key
+            .iter()
+            .enumerate()
+            .filter_map(|(id, k)| {
                 let u = uses.get(k).copied().unwrap_or(0);
-                (u > 1 && (u - 1) * lc.terms().len() >= REVERT_SCORE_THRESHOLD).then_some(*k)
+                (u > 1 && (u - 1) * flat[id].terms().len() >= REVERT_SCORE_THRESHOLD).then_some(*k)
             })
             .collect()
     } else {
         Vec::new()
     };
 
-    let apply_map = if revert.is_empty() {
-        flat
+    let t_flat2 = prof.then(std::time::Instant::now);
+    let apply_map: FxHashMap<usize, LinearCombination<F>> = if revert.is_empty() {
+        let mut map = FxHashMap::with_capacity_and_hasher(referenced.len(), Default::default());
+        for &k in &referenced {
+            if let Some(id) = dag.get_id(k) {
+                map.insert(k, std::mem::take(&mut flat[id]));
+            }
+        }
+        map
     } else {
-        // Re-flatten with the reverted pivots as terminals: a consumer
-        // keeps the pivot as a single term (it is a survivor now), and
-        // the pivots' own values are flattened for their re-emitted
-        // rows. Decisions are not revisited against the shrunken
-        // second-pass sizes -- an over-revert costs one extra row,
-        // never soundness.
-        drop(flat);
-        let terminals: FxHashSet<usize> = revert.iter().copied().collect();
-        let mut seeds: FxHashSet<usize> = referenced;
-        seeds.extend(terminals.iter().copied());
-        let (mut flat2, _) = flatten_referenced(&seeds, all_subs, &key_filter, &terminals);
+        // Re-flatten ONLY the dirty cone above reverted pivots: every node
+        // with no terminal strict descendant already holds its exact final
+        // flattened LC in `flat`. Reverted pivots become terminals so
+        // consumers keep them as single survivor terms, while each reverted
+        // pivot's own entry in `flat` holds its flattened defining row.
+        let num_nodes = dag.id_to_key.len();
+        let mut is_terminal = vec![false; num_nodes];
+        for &k in &revert {
+            let id = dag.get_id(k).expect("reverted pivot is in reachable DAG");
+            is_terminal[id] = true;
+        }
+        let dirty_count = dag.reflattened_dirty(all_subs, &key_filter, &is_terminal, &mut flat);
 
         // Deterministic emission order; the rows reference only
         // survivors (and other reverted pivots, survivors themselves).
         revert.sort_unstable();
         for &k in &revert {
-            let value = flat2.remove(&k).expect("reverted pivot was flattened");
+            let id = dag.get_id(k).expect("reverted pivot is in reachable DAG");
+            let value = std::mem::take(&mut flat[id]);
             let mut row = LinearCombination::zero();
+            row.terms.reserve(value.terms().len() + 1);
             row.add_term(Variable(k), FieldElement::<F>::one());
             for (var, coeff) in value.terms() {
                 row.add_term(*var, coeff.neg());
@@ -237,87 +270,427 @@ fn clean_constraints<F: FieldBackend>(
             });
             all_subs.remove(&k);
         }
-        flat2
+        let mut map = FxHashMap::with_capacity_and_hasher(referenced.len(), Default::default());
+        for &k in &referenced {
+            if let Some(id) = dag.get_id(k) {
+                if !is_terminal[id] {
+                    map.insert(k, std::mem::take(&mut flat[id]));
+                }
+            }
+        }
+        if prof {
+            eprintln!(
+                "[O1] clean detail: nodes={} dirty={} reverted={} referenced={}",
+                num_nodes,
+                dirty_count,
+                revert.len(),
+                referenced.len(),
+            );
+        }
+        map
     };
+    let dt_flat2 = t_flat2.map(|t| t.elapsed());
 
+    let t_apply = prof.then(std::time::Instant::now);
+    let apply_filter = SubKeyFilter::from_subs(&apply_map);
     if constraints.len() < PARALLEL_CLEAN_THRESHOLD {
         for c in constraints.iter_mut() {
-            apply_substitution_to_constraint_in_place(c, &apply_map);
+            apply_substitution_to_constraint_in_place_filtered(c, &apply_map, &apply_filter);
         }
     } else {
         constraints.par_iter_mut().for_each(|c| {
-            apply_substitution_to_constraint_in_place(c, &apply_map);
+            apply_substitution_to_constraint_in_place_filtered(c, &apply_map, &apply_filter);
         });
+    }
+    if prof {
+        eprintln!(
+            "[O1] clean timings: uses={:.3}s flat1={:.3}s flat2={:.3}s apply={:.3}s",
+            dt_uses.unwrap_or_default().as_secs_f64(),
+            dt_flat1.unwrap_or_default().as_secs_f64(),
+            dt_flat2.unwrap_or_default().as_secs_f64(),
+            t_apply
+                .map(|t| t.elapsed())
+                .unwrap_or_default()
+                .as_secs_f64(),
+        );
     }
 }
 
-/// Survivor-only flattening of every seed key and the acyclic closure it
-/// reaches. Iterative post-order DFS (an explicit stack, not recursion, so
-/// arbitrarily deep chains cannot overflow): a key stays on the stack while
-/// its child keys resolve, so a value is built only once all the keys it
-/// references are already flattened -- correct even when several keys share
-/// a child. Keys in `terminals` are treated as survivors by consuming
-/// builds (they contribute themselves as a single term), while still being
-/// flattened in their own right when seeded.
-///
-/// Returns the `key -> survivor-only LC` map plus, per key, how many
-/// builds consumed its flattened form (the expansion fan-in the density
-/// budget scores).
-fn flatten_referenced<F: FieldBackend>(
-    seeds: &FxHashSet<usize>,
-    all_subs: &SubstitutionMap<F>,
-    key_filter: &SubKeyFilter,
-    terminals: &FxHashSet<usize>,
-) -> (
-    FxHashMap<usize, LinearCombination<F>>,
-    FxHashMap<usize, usize>,
-) {
-    let mut flat: FxHashMap<usize, LinearCombination<F>> = FxHashMap::default();
-    let mut consumed: FxHashMap<usize, usize> = FxHashMap::default();
-    let mut expanded: FxHashSet<usize> = FxHashSet::default();
-    let mut work: Vec<usize> = seeds.iter().copied().collect();
-    while let Some(&k) = work.last() {
-        if flat.contains_key(&k) {
-            work.pop();
-            continue;
+const PARALLEL_FLATTEN_LAYER_THRESHOLD: usize = 64;
+const NO_NODE_ID: u32 = u32::MAX;
+
+/// Key -> compact node ID map: dense `Vec<u32>` when wire indices are compact
+/// (zero hashing during DAG build & parallel flatten), falling back to
+/// `FxHashMap` for synthetic sparse wire indices.
+enum KeyToId {
+    Dense(Vec<u32>),
+    Sparse(FxHashMap<usize, u32>),
+}
+
+impl KeyToId {
+    fn new<F: FieldBackend>(all_subs: &SubstitutionMap<F>, est_nodes: usize) -> Self {
+        let max_key = all_subs.keys().copied().max().unwrap_or(0);
+        if max_key <= all_subs.len().saturating_mul(16).max(65_536)
+            && all_subs.len() < (NO_NODE_ID as usize)
+        {
+            Self::Dense(vec![NO_NODE_ID; max_key + 1])
+        } else {
+            Self::Sparse(FxHashMap::with_capacity_and_hasher(
+                est_nodes,
+                Default::default(),
+            ))
         }
-        if expanded.insert(k) {
-            // First visit: queue the child keys above this key. Terminal
-            // children stay plain terms, so their forms are not needed
-            // here (they are seeded separately for their own rows).
-            if let Some(raw) = all_subs.get(&k) {
-                for (var, _) in raw.terms() {
-                    let j = var.index();
-                    if key_filter.contains(all_subs, j)
-                        && !terminals.contains(&j)
-                        && !flat.contains_key(&j)
-                    {
-                        work.push(j);
-                    }
-                }
-            }
-            continue;
-        }
-        // Second visit: every child key is flattened, build this key.
-        work.pop();
-        let mut out = LinearCombination::zero();
-        if let Some(raw) = all_subs.get(&k) {
-            for (var, coeff) in raw.terms() {
-                let idx = var.index();
-                if key_filter.contains(all_subs, idx) && !terminals.contains(&idx) {
-                    if let Some(child) = flat.get(&idx) {
-                        *consumed.entry(idx).or_insert(0) += 1;
-                        for (sv, sc) in child.terms() {
-                            out.add_term(*sv, coeff.mul(sc));
-                        }
-                        continue;
-                    }
-                }
-                out.add_term(*var, *coeff);
-            }
-        }
-        out.simplify_in_place();
-        flat.insert(k, out);
     }
-    (flat, consumed)
+
+    #[inline]
+    fn get(&self, key: usize) -> Option<usize> {
+        match self {
+            Self::Dense(v) => v
+                .get(key)
+                .copied()
+                .filter(|&id| id != NO_NODE_ID)
+                .map(|id| id as usize),
+            Self::Sparse(m) => m.get(&key).map(|&id| id as usize),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: usize, id: u32) {
+        match self {
+            Self::Dense(v) => v[key] = id,
+            Self::Sparse(m) => {
+                m.insert(key, id);
+            }
+        }
+    }
+}
+
+/// Compact CSR + topological-layer representation of the acyclic substitution
+/// closure reachable from `seeds`.
+struct ReachableDag {
+    id_to_key: Vec<usize>,
+    key_to_id: KeyToId,
+    /// Per-node slice `(start, len)` into `child_ids` (flat CSR avoids
+    /// allocating millions of tiny `Vec<usize>` buffers).
+    child_span: Vec<(u32, u32)>,
+    child_ids: Vec<u32>,
+    consumed: Vec<usize>,
+    layers: Vec<Vec<u32>>,
+}
+
+impl ReachableDag {
+    #[inline]
+    fn get_id(&self, key: usize) -> Option<usize> {
+        self.key_to_id.get(key)
+    }
+
+    fn build<F: FieldBackend>(
+        seeds: &FxHashSet<usize>,
+        all_subs: &SubstitutionMap<F>,
+        key_filter: &SubKeyFilter,
+    ) -> Self {
+        let cap = seeds.len();
+        let mut key_to_id = KeyToId::new(all_subs, cap);
+        let mut id_to_key: Vec<usize> = Vec::with_capacity(cap);
+        let mut child_span: Vec<(u32, u32)> = Vec::with_capacity(cap);
+        let mut child_ids: Vec<u32> = Vec::with_capacity(cap * 2);
+        let mut level: Vec<u32> = Vec::with_capacity(cap);
+        let mut state: Vec<u8> = Vec::with_capacity(cap); // 0=unvisited, 1=expanded, 2=done
+
+        let intern = |k: usize,
+                      key_to_id: &mut KeyToId,
+                      id_to_key: &mut Vec<usize>,
+                      child_span: &mut Vec<(u32, u32)>,
+                      level: &mut Vec<u32>,
+                      state: &mut Vec<u8>|
+         -> u32 {
+            if let Some(id) = key_to_id.get(k) {
+                return id as u32;
+            }
+            let id = id_to_key.len() as u32;
+            key_to_id.insert(k, id);
+            id_to_key.push(k);
+            child_span.push((0, 0));
+            level.push(0);
+            state.push(0);
+            id
+        };
+
+        let mut work: Vec<u32> = Vec::with_capacity(cap);
+        for &k in seeds {
+            let id = intern(
+                k,
+                &mut key_to_id,
+                &mut id_to_key,
+                &mut child_span,
+                &mut level,
+                &mut state,
+            );
+            work.push(id);
+        }
+
+        while let Some(&u_u32) = work.last() {
+            let u = u_u32 as usize;
+            match state[u] {
+                2 => {
+                    work.pop();
+                }
+                0 => {
+                    state[u] = 1;
+                    let k = id_to_key[u];
+                    if let Some(raw) = all_subs.get(&k) {
+                        let start = child_ids.len() as u32;
+                        for (var, _) in raw.terms() {
+                            let j = var.index();
+                            if key_filter.contains(all_subs, j) {
+                                let cid = intern(
+                                    j,
+                                    &mut key_to_id,
+                                    &mut id_to_key,
+                                    &mut child_span,
+                                    &mut level,
+                                    &mut state,
+                                );
+                                child_ids.push(cid);
+                                if state[cid as usize] == 0 {
+                                    work.push(cid);
+                                }
+                            }
+                        }
+                        let len = (child_ids.len() as u32) - start;
+                        child_span[u] = (start, len);
+                    }
+                }
+                _ => {
+                    work.pop();
+                    let (start, len) = child_span[u];
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    let mut lv = 0u32;
+                    for &cid in &child_ids[s..e] {
+                        let next = level[cid as usize] + 1;
+                        if next > lv {
+                            lv = next;
+                        }
+                    }
+                    level[u] = lv;
+                    state[u] = 2;
+                }
+            }
+        }
+
+        let num_nodes = id_to_key.len();
+        let mut consumed = vec![0usize; num_nodes];
+        let mut max_level = 0usize;
+        for &lv in &level {
+            if (lv as usize) > max_level {
+                max_level = lv as usize;
+            }
+        }
+        for &cid in &child_ids {
+            consumed[cid as usize] += 1;
+        }
+
+        let mut layer_counts = vec![0usize; max_level + 1];
+        for &lv in &level {
+            layer_counts[lv as usize] += 1;
+        }
+        let mut layers: Vec<Vec<u32>> = layer_counts.into_iter().map(Vec::with_capacity).collect();
+        for (u, &lv) in level.iter().enumerate() {
+            layers[lv as usize].push(u as u32);
+        }
+
+        Self {
+            id_to_key,
+            key_to_id,
+            child_span,
+            child_ids,
+            consumed,
+            layers,
+        }
+    }
+
+    fn build_one<F: FieldBackend>(
+        &self,
+        u: usize,
+        all_subs: &SubstitutionMap<F>,
+        key_filter: &SubKeyFilter,
+        is_terminal: Option<&[bool]>,
+        flat_read: &[LinearCombination<F>],
+    ) -> LinearCombination<F> {
+        let k = self.id_to_key[u];
+        let Some(raw) = all_subs.get(&k) else {
+            return LinearCombination::zero();
+        };
+        let raw_terms = raw.terms();
+
+        let is_expandable = |idx: usize| -> Option<usize> {
+            if !key_filter.contains(all_subs, idx) {
+                return None;
+            }
+            let cid = self.key_to_id.get(idx)?;
+            if is_terminal.is_some_and(|t| t[cid]) {
+                return None;
+            }
+            Some(cid)
+        };
+
+        let mut cap = 0usize;
+        let mut has_child = false;
+        for (var, _) in raw_terms {
+            if let Some(cid) = is_expandable(var.index()) {
+                cap += flat_read[cid].terms().len();
+                has_child = true;
+            } else {
+                cap += 1;
+            }
+        }
+        if !has_child {
+            let mut out = raw.clone();
+            if !out.is_simplified() {
+                out.simplify_in_place();
+            }
+            return out;
+        }
+
+        let one = FieldElement::<F>::one();
+        let neg_one = one.neg();
+
+        // Fast path: single-term LC referencing one already-simplified non-terminal child
+        // (`raw = coeff * child`) preserves sortedness and non-zero terms.
+        if raw_terms.len() == 1 {
+            let (var, coeff) = raw_terms[0];
+            if !coeff.is_zero() {
+                if let Some(cid) = is_expandable(var.index()) {
+                    let child = &flat_read[cid];
+                    if coeff == one {
+                        return child.clone();
+                    }
+                    let mut terms = Vec::with_capacity(child.terms().len());
+                    if coeff == neg_one {
+                        for &(sv, sc) in child.terms() {
+                            terms.push((sv, sc.neg()));
+                        }
+                    } else {
+                        for &(sv, sc) in child.terms() {
+                            terms.push((sv, coeff.mul(&sc)));
+                        }
+                    }
+                    return LinearCombination { terms };
+                }
+            }
+        }
+
+        let mut terms = Vec::with_capacity(cap);
+        for &(var, coeff) in raw_terms {
+            if let Some(cid) = is_expandable(var.index()) {
+                let child_terms = flat_read[cid].terms();
+                if coeff == one {
+                    terms.extend_from_slice(child_terms);
+                } else if coeff == neg_one {
+                    for &(sv, sc) in child_terms {
+                        terms.push((sv, sc.neg()));
+                    }
+                } else {
+                    for &(sv, sc) in child_terms {
+                        terms.push((sv, coeff.mul(&sc)));
+                    }
+                }
+                continue;
+            }
+            terms.push((var, coeff));
+        }
+        let mut out = LinearCombination { terms };
+        out.simplify_in_place();
+        out
+    }
+
+    fn flatten_all<F: FieldBackend>(
+        &self,
+        all_subs: &SubstitutionMap<F>,
+        key_filter: &SubKeyFilter,
+        is_terminal: Option<&[bool]>,
+    ) -> Vec<LinearCombination<F>> {
+        let mut flat: Vec<LinearCombination<F>> =
+            vec![LinearCombination::zero(); self.id_to_key.len()];
+
+        for layer in &self.layers {
+            if layer.len() >= PARALLEL_FLATTEN_LAYER_THRESHOLD {
+                let built: Vec<(usize, LinearCombination<F>)> = layer
+                    .par_iter()
+                    .map(|&u| {
+                        let uid = u as usize;
+                        (
+                            uid,
+                            self.build_one(uid, all_subs, key_filter, is_terminal, &flat),
+                        )
+                    })
+                    .collect();
+                for (uid, lc) in built {
+                    flat[uid] = lc;
+                }
+            } else {
+                for &u in layer {
+                    let uid = u as usize;
+                    flat[uid] = self.build_one(uid, all_subs, key_filter, is_terminal, &flat);
+                }
+            }
+        }
+        flat
+    }
+
+    /// Incrementally re-flatten ONLY nodes that have at least one terminal
+    /// strict descendant, preserving all untouched nodes from Pass 1 in place.
+    fn reflattened_dirty<F: FieldBackend>(
+        &self,
+        all_subs: &SubstitutionMap<F>,
+        key_filter: &SubKeyFilter,
+        is_terminal: &[bool],
+        flat: &mut [LinearCombination<F>],
+    ) -> usize {
+        let num_nodes = self.id_to_key.len();
+        let mut dirty = vec![false; num_nodes];
+        let mut dirty_total = 0usize;
+
+        for layer in &self.layers {
+            let mut dirty_in_layer: Vec<usize> = Vec::new();
+            for &u_u32 in layer {
+                let u = u_u32 as usize;
+                let (start, len) = self.child_span[u];
+                let s = start as usize;
+                let e = s + len as usize;
+                if self.child_ids[s..e]
+                    .iter()
+                    .any(|&cid| is_terminal[cid as usize] || dirty[cid as usize])
+                {
+                    dirty[u] = true;
+                    dirty_in_layer.push(u);
+                }
+            }
+            if dirty_in_layer.is_empty() {
+                continue;
+            }
+            dirty_total += dirty_in_layer.len();
+            if dirty_in_layer.len() >= PARALLEL_FLATTEN_LAYER_THRESHOLD {
+                let flat_read: &[LinearCombination<F>] = flat;
+                let built: Vec<(usize, LinearCombination<F>)> = dirty_in_layer
+                    .par_iter()
+                    .map(|&uid| {
+                        (
+                            uid,
+                            self.build_one(uid, all_subs, key_filter, Some(is_terminal), flat_read),
+                        )
+                    })
+                    .collect();
+                for (uid, lc) in built {
+                    flat[uid] = lc;
+                }
+            } else {
+                for uid in dirty_in_layer {
+                    flat[uid] = self.build_one(uid, all_subs, key_filter, Some(is_terminal), flat);
+                }
+            }
+        }
+        dirty_total
+    }
 }

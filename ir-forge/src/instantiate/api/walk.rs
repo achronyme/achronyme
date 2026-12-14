@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use memory::{FieldBackend, FieldElement};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ir_core::{IrProgram, SsaVar, Visibility};
 
@@ -17,7 +17,7 @@ use crate::types::ProveIR;
 /// borrowed program (or body+metadata pair) is once again
 /// exclusively borrowed for assembly into the return value.
 pub(super) fn run_walk<'a, F: FieldBackend>(
-    prove_ir: &ProveIR,
+    prove_ir: &'a ProveIR,
     captures: &HashMap<String, FieldElement<F>>,
     sink: Box<dyn InstrSink<F> + 'a>,
     output_names: Option<&HashSet<String>>,
@@ -33,11 +33,8 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
         output_pub_vars: FxHashMap::default(),
         const_cache: FxHashMap::default(),
         const_values: FxHashMap::default(),
-        component_bodies: prove_ir
-            .component_bodies
-            .iter()
-            .map(|(key, body)| (key.clone(), body.clone()))
-            .collect(),
+        proven_bool: FxHashSet::default(),
+        component_bodies: &prove_ir.component_bodies,
     };
 
     // 1. Validate all required captures are provided

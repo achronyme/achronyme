@@ -237,6 +237,10 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         );
     }
 
+    let stage_prof = std::env::var("ACH_STAGE_PROFILE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let t_stage = std::time::Instant::now();
     // 1. Compile .circom to ProveIR via Circom frontend (with include resolution).
     let lib_paths: Vec<std::path::PathBuf> =
         lib_dirs.iter().map(std::path::PathBuf::from).collect();
@@ -249,6 +253,12 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         }
         anyhow::anyhow!("circom compilation failed with {} error(s)", diags.len())
     })?;
+    if stage_prof {
+        eprintln!(
+            "[STAGE] circom::compile_file: {:.3}s",
+            t_stage.elapsed().as_secs_f64()
+        );
+    }
 
     // Render warnings with the same diagnostic renderer used for the rest of Achronyme
     for warning in &compile_result.warnings {
@@ -281,17 +291,27 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     // big-integer programs: identical (program, inputs) pairs become
     // content-addressed hits.
     let user_inputs: HashMap<String, FieldElement<F>> = resolved_inputs.take().unwrap_or_default();
-    let walk_hints = |memo: &mut artik::ArtikMemo<F>| -> Result<HashMap<String, FieldElement<F>>> {
-        let witness_values = circom::witness::compute_witness_hints_with_captures_memo::<F>(
+    let walk_hints_fx = |memo: &mut artik::ArtikMemo<F>| {
+        circom::witness::compute_witness_hints_with_captures_memo_fx::<F>(
             &prove_ir,
             &user_inputs,
             &capture_values,
             memo,
         )
-        .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))?;
-        let mut all_inputs = user_inputs.clone();
-        all_inputs.extend(witness_values);
-        Ok(all_inputs)
+        .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))
+    };
+    let walk_hints = |memo: &mut artik::ArtikMemo<F>| -> Result<HashMap<String, FieldElement<F>>> {
+        // `compute_witness_hints_with_captures_memo` seeds `SlotEnv` with
+        // `user_inputs` first, so the returned map already contains all user
+        // inputs plus every computed hint value (no second multi-million-entry
+        // rehash needed).
+        circom::witness::compute_witness_hints_with_captures_memo::<F>(
+            &prove_ir,
+            &user_inputs,
+            &capture_values,
+            memo,
+        )
+        .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))
     };
 
     // Instantiate ProveIR → SSA IR with captures from main component args
@@ -307,7 +327,8 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         .collect();
     let lean_r1cs =
         backend == "r1cs" && (prove || low_memory) && !no_optimize && !dump_ir && !circuit_stats;
-    let (mut program, fused_stats) = if lean_r1cs {
+    let t_inst = std::time::Instant::now();
+    let (mut program, fused_stats, fused_proven_dense) = if lean_r1cs {
         // Fused pipeline: the pass pipeline runs against the
         // interner's emission events and the program materializes
         // once, already optimized — the unoptimized instruction Vec
@@ -316,13 +337,30 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         let bundle = prove_ir
             .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &output_names)
             .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
+        if stage_prof {
+            eprintln!(
+                "[STAGE] instantiate_lysis_lean: {:.3}s",
+                t_inst.elapsed().as_secs_f64()
+            );
+        }
+        let t_fused = std::time::Instant::now();
         let outcome = ir::passes::fused::optimize_lean_sink(bundle);
-        (outcome.program, Some(outcome.stats))
+        if stage_prof {
+            eprintln!(
+                "[STAGE] fused::optimize_lean_sink: {:.3}s",
+                t_fused.elapsed().as_secs_f64()
+            );
+        }
+        (
+            outcome.program,
+            Some(outcome.stats),
+            outcome.proven_booleans,
+        )
     } else {
         let program = prove_ir
             .instantiate_lysis_with_outputs(&fe_captures, &output_names)
             .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
-        (program, None)
+        (program, None, None)
     };
 
     if verbose {
@@ -423,7 +461,14 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     }
 
     // 5. Analyze for under-constrained inputs
+    let t_taint = std::time::Instant::now();
     let warnings = ir::passes::analyze(&program);
+    if stage_prof {
+        eprintln!(
+            "[STAGE] ir::passes::analyze: {:.3}s",
+            t_taint.elapsed().as_secs_f64()
+        );
+    }
     for w in &warnings {
         let span = w
             .span()
@@ -435,8 +480,12 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
 
     // Bool propagation (dense bitset avoids inflating a multi-million-entry
     // HashSet<SsaVar> on large circuits; only materialize the HashSet when
-    // `--circuit-stats` or the Plonkish backend needs it).
-    let proven_dense = ir::passes::bool_prop::compute_proven_boolean_dense(&program);
+    // `--circuit-stats` or the Plonkish backend needs it). When the fused
+    // optimizer already computed the exact post-DCE proven-boolean bitset,
+    // reuse it directly instead of rebuilding DefIndex + ConstIndex over the
+    // full materialized IR.
+    let proven_dense = fused_proven_dense
+        .unwrap_or_else(|| ir::passes::bool_prop::compute_proven_boolean_dense(&program));
     if verbose && !proven_dense.is_empty() {
         eprintln!(
             "    {}: {} proven",
@@ -467,7 +516,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                 program,
                 r1cs_path,
                 wtns_path,
-                walk_hints,
+                walk_hints_fx,
                 prime_id,
                 prove,
                 solidity_path,
@@ -493,7 +542,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                         .to_string();
                     let user_inputs = parse_inputs_toml::<F>(toml_path)?;
                     let mut memo = artik::ArtikMemo::<F>::new();
-                    let witness_values = circom::witness::compute_witness_hints_with_captures_memo(
+                    let all_inputs = circom::witness::compute_witness_hints_with_captures_memo(
                         &prove_ir,
                         &user_inputs,
                         &capture_values,
@@ -502,8 +551,6 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                     .map_err(|e| {
                         anyhow::anyhow!("witness computation failed for `{label}`: {e}")
                     })?;
-                    let mut all_inputs = user_inputs;
-                    all_inputs.extend(witness_values);
                     run_r1cs_repeat(
                         &prover,
                         &all_inputs,
