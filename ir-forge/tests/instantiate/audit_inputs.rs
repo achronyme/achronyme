@@ -58,19 +58,41 @@ fn audit_bool_array_input_gets_range_checks() {
 // E1: PoseidonMany with 2 args
 #[test]
 fn audit_type_propagation() {
-    let ir = compile_and_instantiate("public a\npublic b\nlet sum = a + b\nassert(a == b)");
-    // sum (Add result) should have type Field
-    // a == b (IsEq result) should have type Bool
-    let has_field = ir
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Instruction::Add { result, .. } if ir.get_type(*result) == Some(IrType::Field)));
-    let has_bool = ir
-        .instructions
-        .iter()
-        .any(|i| matches!(i, Instruction::IsEq { result, .. } if ir.get_type(*result) == Some(IrType::Bool)));
-    assert!(has_field, "Add result should have IrType::Field");
-    assert!(has_bool, "IsEq result should have IrType::Bool");
+    let prove_ir = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+        "circuit test(a: Public, b: Public) { let sum = a + b\nassert(a == b) }",
+        None,
+    )
+    .unwrap();
+    // Pre-Lysis ExtendedIrProgram carries accurate var_types in its own SSA space.
+    let ext = prove_ir
+        .instantiate_extended::<Bn254Fr>(&HashMap::new())
+        .unwrap();
+    let has_field = ext.body.iter().any(|i| {
+        matches!(
+            i,
+            ir_forge::ExtendedInstruction::Plain(Instruction::Add { result, .. })
+                if ext.var_types.get(result) == Some(&IrType::Field)
+        )
+    });
+    let has_bool = ext.body.iter().any(|i| {
+        matches!(
+            i,
+            ir_forge::ExtendedInstruction::Plain(Instruction::IsEq { result, .. })
+                if ext.var_types.get(result) == Some(&IrType::Bool)
+        )
+    });
+    assert!(has_field, "Add result should have IrType::Field pre-Lysis");
+    assert!(has_bool, "IsEq result should have IrType::Bool pre-Lysis");
+
+    // Post-Lysis IrProgram has renumbered SSA vars, so stale pre-Lysis
+    // var_types MUST NOT be attached.
+    let ir = prove_ir
+        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .unwrap();
+    assert!(
+        ir.var_types.is_empty(),
+        "post-Lysis IrProgram must not carry unremapped var_types"
+    );
 }
 
 // ===================================================================

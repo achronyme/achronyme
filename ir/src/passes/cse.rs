@@ -118,6 +118,15 @@ pub fn common_subexpression_elimination<F: FieldBackend>(program: &mut IrProgram
         rewrite_operands(inst, &replacements);
     }
 
+    // Remove exact duplicate instructions that carry implicit backend
+    // constraints (e.g., duplicate `Mux`, `Div`, `IsLt`, `IntDiv`, `IntMod`):
+    // DCE intentionally refuses to drop unused constraint-bearing ops, so CSE
+    // must drop their proven-redundant duplicates here (the first occurrence
+    // already emitted the identical constraints on the identical operands).
+    program.retain_instructions(|inst| {
+        inst.is_dce_eliminable() || !replacements.contains_key(&inst.result_var())
+    });
+
     eliminated
 }
 

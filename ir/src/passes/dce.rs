@@ -23,14 +23,46 @@ const NO_DEF: usize = usize::MAX;
 /// tautological `AssertEq(x, x)` which carry zero information and are
 /// always safe to remove.
 pub fn dead_code_elimination<F: FieldBackend>(program: &mut IrProgram<F>) {
-    // Pre-pass: eliminate tautological AssertEq(x, x).
-    // These arise during Circom component inlining when an output signal
-    // is wired to an input that already refers to the same SSA variable.
-    // Use counts are taken AFTER this retain so the tautological asserts'
-    // operands don't keep their producers alive.
-    program.retain_instructions(
-        |inst| !matches!(inst, Instruction::AssertEq { lhs, rhs, .. } if lhs == rhs),
-    );
+    // Pre-pass: eliminate tautological AssertEq(x, x) whose result is never
+    // read downstream. These arise during Circom component inlining when an
+    // output signal is wired to an input that already refers to the same SSA
+    // variable. Keeping tautological asserts whose result IS referenced
+    // prevents dangling SsaVar references in downstream instructions.
+    // Use counts for the worklist are taken AFTER this retain so dropped
+    // tautological asserts' operands don't keep their producers alive.
+    let mut taut_results: Vec<SsaVar> = Vec::new();
+    for inst in &program.instructions {
+        if let Instruction::AssertEq {
+            result, lhs, rhs, ..
+        } = inst
+        {
+            if lhs == rhs {
+                taut_results.push(*result);
+            }
+        }
+    }
+    if !taut_results.is_empty() {
+        let mut used_taut = rustc_hash::FxHashSet::default();
+        let taut_set: rustc_hash::FxHashSet<SsaVar> = taut_results.into_iter().collect();
+        for inst in &program.instructions {
+            inst.for_each_operand(|v| {
+                if taut_set.contains(&v) {
+                    used_taut.insert(v);
+                }
+            });
+        }
+        program.retain_instructions(|inst| {
+            !matches!(
+                inst,
+                Instruction::AssertEq {
+                    result,
+                    lhs,
+                    rhs,
+                    ..
+                } if lhs == rhs && !used_taut.contains(result)
+            )
+        });
+    }
 
     let n = program.len();
 
@@ -63,11 +95,11 @@ pub fn dead_code_elimination<F: FieldBackend>(program: &mut IrProgram<F>) {
         counts.resize(def.len(), 0);
     }
 
-    // Seed: pure instructions whose result no retained instruction reads.
+    // Seed: constraint-free instructions whose result no retained instruction reads.
     let mut dead = vec![false; n];
     let mut work: Vec<usize> = Vec::new();
     for (i, inst) in program.instructions.iter().enumerate() {
-        if !inst.has_side_effects() && counts[inst.result_var().0 as usize] == 0 {
+        if inst.is_dce_eliminable() && counts[inst.result_var().0 as usize] == 0 {
             dead[i] = true;
             work.push(i);
         }
@@ -83,7 +115,7 @@ pub fn dead_code_elimination<F: FieldBackend>(program: &mut IrProgram<F>) {
             *c -= 1;
             if *c == 0 {
                 let j = def[v.0 as usize];
-                if j != NO_DEF && !dead[j] && !program.instructions[j].has_side_effects() {
+                if j != NO_DEF && !dead[j] && program.instructions[j].is_dce_eliminable() {
                     dead[j] = true;
                     work.push(j);
                 }
@@ -117,7 +149,7 @@ fn fixpoint_dce<F: FieldBackend>(program: &mut IrProgram<F>) {
         }
 
         program.retain_instructions(|inst| {
-            if inst.has_side_effects() {
+            if !inst.is_dce_eliminable() {
                 return true;
             }
             used.contains(&inst.result_var())

@@ -43,6 +43,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         let var = self.fresh_var();
         self.push_inst(Instruction::Const { result: var, value });
         self.set_type(var, IrType::Field);
+        if value.is_zero() || value == FieldElement::<F>::one() {
+            self.proven_bool.insert(var);
+        }
         self.const_cache.insert(key, var);
         self.const_values.insert(var, value);
         var
@@ -70,7 +73,28 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             rhs: operand,
         });
         self.set_type(v, IrType::Bool);
+        if self.proven_bool.contains(&operand) {
+            self.proven_bool.insert(v);
+        }
         v
+    }
+
+    /// Ensure `var` is constrained to `{0, 1}` before lowering a logical
+    /// operator (`Not`, `And`, `Or`) to field arithmetic. Emits a 1-bit
+    /// `RangeCheck` only when `var` is not already proven boolean.
+    pub(super) fn enforce_bool(&mut self, var: SsaVar) {
+        if self.proven_bool.contains(&var) {
+            return;
+        }
+        let enforced = self.fresh_var();
+        self.push_inst(Instruction::RangeCheck {
+            result: enforced,
+            operand: var,
+            bits: 1,
+        });
+        self.set_type(enforced, IrType::Bool);
+        self.proven_bool.insert(var);
+        self.proven_bool.insert(enforced);
     }
 
     // -------------------------------------------------------------------
@@ -154,6 +178,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 bits: 1,
             });
             self.set_type(enforced, IrType::Bool);
+            self.proven_bool.insert(v);
+            self.proven_bool.insert(enforced);
             enforced
         } else {
             v

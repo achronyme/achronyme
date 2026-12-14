@@ -43,7 +43,12 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         input_spans,
     } = extended;
     let (var_names, var_types, var_spans, input_spans) = if keep_metadata {
-        (var_names, var_types, var_spans, input_spans)
+        // Post-Lysis SSA vars are renumbered by the interner, so pre-interner
+        // `var_types` keys never match post-interner `SsaVar` IDs. Always drop
+        // `var_types` at the Lysis boundary to prevent stale type tags from
+        // colliding with unrelated post-interner wires.
+        drop(var_types);
+        (var_names, HashMap::new(), var_spans, input_spans)
     } else {
         drop(var_names);
         drop(var_types);
@@ -179,7 +184,7 @@ fn lower_extended_through_lysis_with<F: FieldBackend>(
     out.set_instructions(instructions);
     out.set_next_var(final_next_var);
     out.var_names = bundle.var_names;
-    out.var_types = bundle.var_types;
+    out.var_types = HashMap::new();
     out.var_spans = bundle.var_spans;
     out.input_spans = bundle.input_spans;
     Ok(out)

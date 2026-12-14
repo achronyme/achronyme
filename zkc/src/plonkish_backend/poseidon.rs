@@ -68,10 +68,10 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
             // S-box
             if r < half_f || r >= half_f + params.r_p {
                 for i in 0..params.t {
-                    state[i] = self.emit_sbox(state[i]);
+                    state[i] = self.emit_sbox(state[i], params.alpha)?;
                 }
             } else {
-                state[0] = self.emit_sbox(state[0]);
+                state[0] = self.emit_sbox(state[0], params.alpha)?;
             }
 
             // MDS
@@ -152,9 +152,22 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         Ok(state[0])
     }
 
-    fn emit_sbox(&mut self, x: CellRef) -> CellRef {
-        let x2 = self.emit_arith_row(x, x, None);
-        let x4 = self.emit_arith_row(x2, x2, None);
-        self.emit_arith_row(x4, x, None)
+    fn emit_sbox(&mut self, x: CellRef, alpha: u32) -> Result<CellRef, PlonkishError> {
+        match alpha {
+            5 => {
+                let x2 = self.emit_arith_row(x, x, None);
+                let x4 = self.emit_arith_row(x2, x2, None);
+                Ok(self.emit_arith_row(x4, x, None))
+            }
+            7 => {
+                let x2 = self.emit_arith_row(x, x, None);
+                let x3 = self.emit_arith_row(x2, x, None);
+                let x6 = self.emit_arith_row(x3, x3, None);
+                Ok(self.emit_arith_row(x6, x, None))
+            }
+            other => Err(PlonkishError::MissingInput(format!(
+                "unsupported Poseidon S-box exponent alpha={other} in Plonkish backend"
+            ))),
+        }
     }
 }

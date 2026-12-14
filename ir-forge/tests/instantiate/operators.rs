@@ -206,3 +206,35 @@ fn audit_comparison_ge_lowers_to_islt_plus_sub() {
         .iter()
         .any(|i| matches!(i, Instruction::Sub { .. })));
 }
+
+#[test]
+fn comparison_does_not_range_check_operands_to_bool() {
+    // Field comparisons (`<`, `>=`, `==`) accept arbitrary field elements and
+    // must NEVER constrain their operands with `RangeCheck(_, 1)`.
+    for src in [
+        "public a\npublic b\nassert(a < b)",
+        "public a\npublic b\nassert(a >= b)",
+        "public a\npublic b\nassert(a == b)",
+    ] {
+        let ir = compile_and_instantiate(src);
+        assert!(
+            !ir.instructions
+                .iter()
+                .any(|i| matches!(i, Instruction::RangeCheck { bits: 1, .. })),
+            "comparison must not emit 1-bit RangeCheck on field operands for: {src}"
+        );
+    }
+
+    // By contrast, logical `!a`, `a && b`, `a || b` on untyped inputs MUST
+    // emit 1-bit RangeCheck on their operands before desugaring.
+    let ir_and = compile_and_instantiate("public a\npublic b\nassert(a && b)");
+    let rc_count = ir_and
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, Instruction::RangeCheck { bits: 1, .. }))
+        .count();
+    assert_eq!(
+        rc_count, 2,
+        "logical && on untyped field inputs must emit 1-bit RangeCheck on both operands"
+    );
+}

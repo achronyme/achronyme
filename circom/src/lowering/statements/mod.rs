@@ -167,13 +167,13 @@ fn lower_stmt<'a>(
                 let lowered_value = lower_expr(value, env, ctx)?;
                 let sr = Some(SpanRange::from_span(span));
 
-                // Track constant signal values for intra-template propagation
-                if let Some(fc) = super::const_fold::try_fold_const(&lowered_value) {
-                    env.known_constants.insert(decl.name.clone(), fc);
-                }
-
                 match op {
                     AssignOp::ConstraintAssign => {
+                        // Track constant signal values for intra-template propagation
+                        // ONLY for constrained `<==` assignments (never `<--` hints).
+                        if let Some(fc) = super::const_fold::try_fold_const(&lowered_value) {
+                            env.known_constants.insert(decl.name.clone(), fc);
+                        }
                         // `signal c <== expr` → Let only. The expression's Mul
                         // instructions produce R1CS constraints; no separate
                         // AssertEq needed (see substitution.rs for rationale).
@@ -184,7 +184,9 @@ fn lower_stmt<'a>(
                         });
                     }
                     AssignOp::SignalAssign => {
-                        // `signal c <-- expr` → WitnessHint (zero constraints)
+                        // `signal c <-- expr` → WitnessHint (zero constraints).
+                        // Must NOT enter `env.known_constants`: an unconstrained
+                        // prover can assign any witness value.
                         nodes.push(CircuitNode::WitnessHint {
                             name: decl.name.clone(),
                             hint: lowered_value,
@@ -292,12 +294,21 @@ fn lower_stmt<'a>(
             }
             let l = lower_expr(lhs, env, ctx)?;
             let r = lower_expr(rhs, env, ctx)?;
-            // Skip trivially-satisfied constraints where both sides are
-            // compile-time constants (e.g., `Const(fc) * Const(k) === Const(m)`).
-            // These arise from constant-propagated Montgomery/Edwards operations.
-            let l_const = super::const_fold::try_fold_const(&l).is_some();
-            let r_const = super::const_fold::try_fold_const(&r).is_some();
-            if !(l_const && r_const) {
+            // Skip trivially-satisfied constraints where both sides fold to
+            // the SAME compile-time constant (e.g., `Const(k) === Const(k)`).
+            // Never drop mismatched constant constraints (e.g., `1 === 0`),
+            // which must stay UNSAT.
+            let l_const = super::const_fold::try_fold_const(&l);
+            let r_const = super::const_fold::try_fold_const(&r);
+            if !(l_const.is_some() && l_const == r_const) {
+                // Sound constant propagation: if this emitted constraint
+                // uniquely determines a signal (e.g., `out_0 * k === b` with
+                // `k != 0`, as in Edwards2Montgomery / MontgomeryDouble),
+                // record the proven constant ONLY from the constraint itself
+                // (never from unconstrained `<--` hints).
+                if let Some((name, fc)) = super::const_fold::try_extract_linear_const_eq(&l, &r) {
+                    env.known_constants.insert(name, fc);
+                }
                 nodes.push(CircuitNode::AssertEq {
                     lhs: l,
                     rhs: r,
@@ -358,6 +369,12 @@ fn lower_stmt<'a>(
             let rhs = lower_expr(value, env, ctx)?;
             let bin_op = substitution::compound_to_binop(*op, &current, rhs, span)?;
 
+            // Evict any stale compile-time value for `name` before/after
+            // compound reassignment so later expressions don't fold to the
+            // pre-mutation value.
+            ctx.param_values.remove(&name);
+            env.known_constants.remove(&name);
+            env.bound_const_vars.remove(&name);
             // In circuit context, variables are SSA-like. We create a new
             // binding with the same name (shadowing).
             nodes.push(CircuitNode::Let {

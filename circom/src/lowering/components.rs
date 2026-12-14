@@ -294,6 +294,15 @@ fn inline_component_body_impl<'a>(
         }
     }
 
+    // Remove reassigned vars from `ctx.param_values` before body lowering so
+    // accumulators / mutated vars never read a stale precomputed constant
+    // (strides and array sizes above already resolved using precomputed dims).
+    for name in &reassigned {
+        if !param_values.contains_key(name) {
+            ctx.param_values.remove(name);
+        }
+    }
+
     // Lower template body with original names
     let nodes = lower_stmts(&template.body.stmts, &mut env, ctx)?;
 

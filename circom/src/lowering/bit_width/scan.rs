@@ -54,11 +54,21 @@ pub(super) fn scan_node(node: &ir_forge::types::CircuitNode, widths: &mut Signal
             else_body,
             ..
         } => {
+            // Only keep boolean constraints proven in BOTH branches; a
+            // constraint inside only one branch does not hold if the other
+            // branch is selected.
+            let mut then_widths = SignalWidths::new();
             for n in then_body {
-                scan_node(n, widths);
+                scan_node(n, &mut then_widths);
             }
+            let mut else_widths = SignalWidths::new();
             for n in else_body {
-                scan_node(n, widths);
+                scan_node(n, &mut else_widths);
+            }
+            for (name, w) in then_widths {
+                if else_widths.contains_key(&name) {
+                    widths.insert(name, w);
+                }
             }
         }
         _ => {}

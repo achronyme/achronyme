@@ -64,17 +64,35 @@ pub(super) fn lower_if_else<'a>(
         }
     } else {
         // Condition not resolvable — lower both branches as CircuitNode::If
+        // with isolated compile-time state so mutations in one branch cannot
+        // leak into the sibling branch or past the `if`.
         let cond = lower_expr(condition, env, ctx)?;
-        let then_nodes = lower_stmts(&then_body.stmts, env, ctx)?;
+        let saved_env = env.clone();
+        let saved_params = ctx.param_values.clone();
+        let mut then_env = saved_env.clone();
+        let then_nodes = lower_stmts(&then_body.stmts, &mut then_env, ctx)?;
+        ctx.param_values = saved_params.clone();
+        let mut else_env = saved_env;
         let else_nodes = match else_body {
-            Some(ElseBranch::Block(block)) => lower_stmts(&block.stmts, env, ctx)?,
+            Some(ElseBranch::Block(block)) => lower_stmts(&block.stmts, &mut else_env, ctx)?,
             Some(ElseBranch::IfElse(if_stmt)) => {
-                let mut sub = Vec::new();
-                lower_stmt(if_stmt, env, &mut sub, ctx, pending)?;
-                sub
+                lower_stmts(std::slice::from_ref(if_stmt.as_ref()), &mut else_env, ctx)?
             }
             None => Vec::new(),
         };
+        ctx.param_values = saved_params;
+        for (k, v) in &then_env.known_constants {
+            if else_env.known_constants.get(k) != Some(v) {
+                env.known_constants.remove(k);
+                ctx.param_values.remove(k);
+            }
+        }
+        for k in else_env.known_constants.keys() {
+            if !then_env.known_constants.contains_key(k) {
+                env.known_constants.remove(k);
+                ctx.param_values.remove(k);
+            }
+        }
         nodes.push(CircuitNode::If {
             cond,
             then_body: then_nodes,

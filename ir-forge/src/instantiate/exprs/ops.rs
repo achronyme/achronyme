@@ -107,11 +107,17 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         if let Some(a) = self.const_value_of(inner) {
             let folded = match op {
                 CircuitUnaryOp::Neg => Some(a.neg()),
-                CircuitUnaryOp::Not => Some(if a.is_zero() {
-                    FieldElement::<F>::one()
-                } else {
-                    FieldElement::<F>::zero()
-                }),
+                CircuitUnaryOp::Not => {
+                    if a.is_zero() {
+                        Some(FieldElement::<F>::one())
+                    } else if a == FieldElement::<F>::one() {
+                        Some(FieldElement::<F>::zero())
+                    } else {
+                        // Non-boolean constant: do NOT fold `!c` to 0 — fall
+                        // through to runtime boolean enforcement so it is UNSAT.
+                        None
+                    }
+                }
             };
             if let Some(fe) = folded {
                 return Ok(self.emit_const(fe));
@@ -135,7 +141,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 self.set_type(v, IrType::Field);
                 Ok(v)
             }
-            CircuitUnaryOp::Not => Ok(self.lower_not(inner)),
+            CircuitUnaryOp::Not => {
+                self.enforce_bool(inner);
+                Ok(self.lower_not(inner))
+            }
         }
     }
 
@@ -186,6 +195,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     rhs: r,
                 });
                 self.set_type(eq, IrType::Bool);
+                self.proven_bool.insert(eq);
                 self.lower_not(eq)
             }
             CircuitCmpOp::Le => {
@@ -197,6 +207,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     rhs: l,
                 });
                 self.set_type(lt, IrType::Bool);
+                self.proven_bool.insert(lt);
                 self.lower_not(lt)
             }
             CircuitCmpOp::Ge => {
@@ -208,10 +219,12 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     rhs: r,
                 });
                 self.set_type(lt, IrType::Bool);
+                self.proven_bool.insert(lt);
                 self.lower_not(lt)
             }
         };
         self.set_type(v, IrType::Bool);
+        self.proven_bool.insert(v);
         Ok(v)
     }
 
@@ -223,6 +236,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     ) -> Result<SsaVar, ProveIrError> {
         let l = self.emit_expr(lhs)?;
         let r = self.emit_expr(rhs)?;
+        // Enforce boolean operands before desugaring to field Mul / Add-Mul.
+        self.enforce_bool(l);
+        self.enforce_bool(r);
         // See "lower at emission time" note in UnaryOp branch.
         let v = match op {
             CircuitBoolOp::And => {
@@ -259,6 +275,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             }
         };
         self.set_type(v, IrType::Bool);
+        self.proven_bool.insert(v);
         Ok(v)
     }
 
@@ -283,6 +300,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             if tt == ft {
                 self.set_type(v, tt);
             }
+        }
+        if self.proven_bool.contains(&t) && self.proven_bool.contains(&f) {
+            self.proven_bool.insert(v);
         }
         Ok(v)
     }

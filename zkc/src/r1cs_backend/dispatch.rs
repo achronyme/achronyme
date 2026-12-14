@@ -179,7 +179,8 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                         LinearCombination::zero(),
                     );
                 }
-                // result = 1 - op
+                // result = 1 - op (guaranteed boolean since operand is boolean)
+                self.bool_enforced.insert(*result);
                 self.cache_lc(*result, one - op_lc);
             }
             IrInstruction::And { result, lhs, rhs } => {
@@ -199,8 +200,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.cs
                         .enforce(b.clone(), one - b.clone(), LinearCombination::zero());
                 }
-                // result = a * b
+                // result = a * b (guaranteed boolean since operands are boolean)
                 let out = self.multiply_lcs(&a, &b);
+                self.bool_enforced.insert(*result);
                 self.cache_lc(*result, out);
             }
             IrInstruction::Or { result, lhs, rhs } => {
@@ -220,8 +222,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.cs
                         .enforce(b.clone(), one - b.clone(), LinearCombination::zero());
                 }
-                // result = a + b - a*b
+                // result = a + b - a*b (guaranteed boolean since operands are boolean)
                 let product = self.multiply_lcs(&a, &b);
+                self.bool_enforced.insert(*result);
                 self.cache_lc(*result, a + b - product);
             }
             IrInstruction::IsEq { result, lhs, rhs } => {

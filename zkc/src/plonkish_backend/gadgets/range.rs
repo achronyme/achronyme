@@ -10,8 +10,8 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
     /// Decomposes into `num_bits` boolean-enforced bits and checks sum == cell.
     pub(super) fn enforce_n_range(&mut self, cell: CellRef, num_bits: u32) {
         if num_bits == 0 {
-            // [0, 2^0) = {0}: the only valid value is zero.
-            self.constrain_zero(cell);
+            // [0, 2^0) = {0}: constrain existing cell == 0 without clobbering its witness value.
+            self.enforce_cell_is_zero(cell);
             return;
         }
 
@@ -307,8 +307,8 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         if let Some(sum_cell) = running_sum {
             self.system.add_copy(sum_cell, operand);
         } else {
-            // 0-bit decompose: operand must be zero
-            self.constrain_zero(operand);
+            // 0-bit decompose: operand must be zero (preserve witness value for verification)
+            self.enforce_cell_is_zero(operand);
         }
         Ok(bit_cells)
     }

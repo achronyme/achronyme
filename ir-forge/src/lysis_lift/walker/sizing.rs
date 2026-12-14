@@ -159,17 +159,41 @@ pub(super) fn placeholder_opcodes<F: FieldBackend>(
         }),
 
         // ---------- desugarings ----------
-        Instruction::Not { .. } => bin(Opcode::EmitSub {
-            dst: 0,
-            lhs: 0,
-            rhs: 0,
-        }),
-        Instruction::And { .. } => bin(Opcode::EmitMul {
-            dst: 0,
-            lhs: 0,
-            rhs: 0,
-        }),
+        Instruction::Not { .. } => vec![
+            Opcode::EmitRangeCheck {
+                var: 0,
+                max_bits: 1,
+            },
+            Opcode::EmitSub {
+                dst: 0,
+                lhs: 0,
+                rhs: 0,
+            },
+        ],
+        Instruction::And { .. } => vec![
+            Opcode::EmitRangeCheck {
+                var: 0,
+                max_bits: 1,
+            },
+            Opcode::EmitRangeCheck {
+                var: 0,
+                max_bits: 1,
+            },
+            Opcode::EmitMul {
+                dst: 0,
+                lhs: 0,
+                rhs: 0,
+            },
+        ],
         Instruction::Or { .. } => vec![
+            Opcode::EmitRangeCheck {
+                var: 0,
+                max_bits: 1,
+            },
+            Opcode::EmitRangeCheck {
+                var: 0,
+                max_bits: 1,
+            },
             Opcode::EmitAdd {
                 dst: 0,
                 lhs: 0,

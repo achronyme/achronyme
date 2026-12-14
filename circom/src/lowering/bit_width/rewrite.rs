@@ -109,32 +109,49 @@ pub fn rewrite_num_bits_in_expr(expr: &mut CircuitExpr, ctx: &InferenceCtx<'_>) 
             let r = infer_expr(rhs, ctx);
             tighten(num_bits, max_width(l, r).to_num_bits());
         }
-        CircuitExpr::BitNot { operand, num_bits } => {
-            let w = infer_expr(operand, ctx);
-            tighten(num_bits, w.to_num_bits());
+        CircuitExpr::BitNot { .. } => {
+            // Do NOT tighten `BitNot { num_bits }` from the operand's width:
+            // bitwise complement computes `(2^num_bits - 1) - operand`, so
+            // shrinking `num_bits` changes the mathematical result (e.g.,
+            // `~0` over 32 bits is `0xFFFF_FFFF`, not `0`).
         }
         CircuitExpr::ShiftR {
             operand, num_bits, ..
-        }
-        | CircuitExpr::ShiftL {
-            operand, num_bits, ..
         } => {
-            // Decompose+recompose width is the OPERAND's bit-width.
-            // Even if the result is narrower (right shift), the
-            // decomposition itself is over the operand. Tightening
-            // here drops `num_bits=254` to e.g. `num_bits=32` for
-            // SHA-256-shaped circuits.
+            // Right shift decomposes the operand into `num_bits` bits and
+            // drops the low `shift` bits, so the operand's width suffices.
             let w = infer_expr(operand, ctx);
             tighten(num_bits, w.to_num_bits());
+        }
+        CircuitExpr::ShiftL {
+            operand,
+            shift,
+            num_bits,
+        } => {
+            // Left shift decomposes into `num_bits` bits and truncates the
+            // shifted output to `num_bits` (returning 0 if `shift >= num_bits`).
+            // Tightening must preserve at least `w(operand) + shift`, never
+            // just `w(operand)`.
+            let result_w = infer_expr(
+                &CircuitExpr::ShiftL {
+                    operand: operand.clone(),
+                    shift: shift.clone(),
+                    num_bits: *num_bits,
+                },
+                ctx,
+            );
+            tighten(num_bits, result_w.to_num_bits());
         }
         CircuitExpr::RangeCheck { value, bits } => {
             let w = infer_expr(value, ctx);
             tighten(bits, w.to_num_bits());
         }
-        CircuitExpr::IntDiv { lhs, max_bits, .. } | CircuitExpr::IntMod { lhs, max_bits, .. } => {
-            // `max_bits` bounds the LHS for IntDiv/Mod's gadget.
-            let w = infer_expr(lhs, ctx);
-            tighten(max_bits, w.to_num_bits());
+        CircuitExpr::IntDiv { lhs, rhs, max_bits } | CircuitExpr::IntMod { lhs, rhs, max_bits } => {
+            // `max_bits` bounds BOTH `lhs` and `rhs` (as well as `rhs - r - 1`)
+            // in the IntDiv/IntMod gadget.
+            let l = infer_expr(lhs, ctx);
+            let r = infer_expr(rhs, ctx);
+            tighten(max_bits, max_width(l, r).to_num_bits());
         }
         // Variants without a `num_bits` field — nothing to tighten.
         _ => {}

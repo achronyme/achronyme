@@ -37,6 +37,9 @@ pub(super) enum ScanPoison {
     Decompose,
     /// Stream too large for the u32 event indices.
     TooManyEvents,
+    /// A tautological `AssertEq(x, x)` has its result SSA variable read by
+    /// another instruction; hand off to the reference pass so it stays live.
+    UsedTautAssert,
 }
 
 /// A surviving `IsLt`/`IsLe` candidate for bound inference, in
@@ -380,6 +383,7 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
     // post-fold const-def view in `facts.rs` must NOT report).
     let mut constants: FxHashMap<u64, FieldElement<F>> = FxHashMap::default();
     let mut uncond_bool = DenseVarSet::new();
+    let mut taut_results: Vec<u64> = Vec::new();
     let one = FieldElement::<F>::one();
     let is_bool_fe = |v: FieldElement<F>| v.is_zero() || v == one;
     let max_range_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(1);
@@ -462,10 +466,13 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                         // accounting, mirroring the reference retain —
                         // but the SSA watermark is taken on the
                         // UNOPTIMIZED stream, so the result still
-                        // raises it.
+                        // raises it. Track `result` so we poison if any
+                        // instruction actually reads it downstream.
                         out.taut[e] = true;
                         out.taut_count += 1;
-                        out.bump_watermark(idx(*result));
+                        let r = idx(*result);
+                        out.bump_watermark(r);
+                        taut_results.push(r);
                     } else {
                         out.define(idx(*result), e32)?;
                         out.count_use(idx(*lhs));
@@ -530,6 +537,11 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
             },
         }
         out.event_count = e + 1;
+    }
+    for r in taut_results {
+        if out.counts.get(r as usize).copied().unwrap_or(0) > 0 {
+            return Err(ScanPoison::UsedTautAssert);
+        }
     }
     Ok(out)
 }

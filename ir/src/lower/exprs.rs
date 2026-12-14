@@ -365,15 +365,19 @@ impl<F: FieldBackend> IrLowering<F> {
         operand: &Expr,
         _span: &Span,
     ) -> Result<SsaVar, IrError> {
-        // Double negation / double NOT cancellation: --x → x, !!x → x
-        if let Expr::UnaryOp {
-            op: inner_op,
-            operand: inner_operand,
-            ..
-        } = operand
-        {
-            if inner_op == op {
-                return self.lower_expr(inner_operand);
+        // Double negation cancellation: --x → x.
+        // Do NOT cancel !!x → x: `!x` constrains x ∈ {0, 1} in circuits,
+        // so collapsing `!!x` would silently drop boolean enforcement on `x`.
+        if matches!(op, UnaryOp::Neg) {
+            if let Expr::UnaryOp {
+                op: inner_op,
+                operand: inner_operand,
+                ..
+            } = operand
+            {
+                if inner_op == op {
+                    return self.lower_expr(inner_operand);
+                }
             }
         }
         let inner = self.lower_expr(operand)?;

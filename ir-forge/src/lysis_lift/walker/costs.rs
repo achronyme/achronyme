@@ -257,6 +257,31 @@ pub(super) fn cold_load_cost<F: FieldBackend>(
     if let ExtendedInstruction::Plain(inst) = inst {
         return cold_load_cost_instruction(inst, ssa_to_heap, ssa_to_reg);
     }
+    // SymbolicArrayRead / SymbolicIndexedEffect resolve at most ONE element
+    // from `array_slots` (plus `value_var` for `Let`). Scanning all slots
+    // would drastically over-estimate when a large array's lazy slots are
+    // spilled to the heap.
+    match inst {
+        ExtendedInstruction::SymbolicArrayRead { array_slots, .. } => {
+            let slot_cold = array_slots
+                .iter()
+                .any(|v| ssa_to_heap.contains_key(v) && !ssa_to_reg.contains_key(v));
+            return u32::from(slot_cold);
+        }
+        ExtendedInstruction::SymbolicIndexedEffect {
+            array_slots,
+            value_var,
+            ..
+        } => {
+            let slot_cold = array_slots
+                .iter()
+                .any(|v| ssa_to_heap.contains_key(v) && !ssa_to_reg.contains_key(v));
+            let val_cold = value_var
+                .is_some_and(|v| ssa_to_heap.contains_key(&v) && !ssa_to_reg.contains_key(&v));
+            return u32::from(slot_cold) + u32::from(val_cold);
+        }
+        _ => {}
+    }
     let mut refs = HashSet::default();
     collect_in_extinst(inst, &mut refs);
     refs.iter()

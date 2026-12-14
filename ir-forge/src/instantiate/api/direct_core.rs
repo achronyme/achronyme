@@ -181,12 +181,18 @@ impl DirectInternState {
                 });
                 self.bind(result, id);
             }
-            // Walker desugar: Not(x) = Sub(one, x); `one` interns first.
+            // Walker desugar: Not(x) = RangeCheck(x, 1); Sub(one, x); `one` interns first.
             Instruction::Not { result, operand } => {
                 let one = self.one_id(sink);
                 let Some(x) = self.resolve(operand) else {
                     return;
                 };
+                let rc = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: rc,
+                    operand: x,
+                    bits: 1,
+                });
                 let id = sink.intern_pure(InstructionKind::Sub {
                     result: NodeId::PLACEHOLDER,
                     lhs: one,
@@ -194,19 +200,47 @@ impl DirectInternState {
                 });
                 self.bind(result, id);
             }
-            // Walker desugar: And(x, y) = Mul(x, y) (boolean operands).
+            // Walker desugar: And(x, y) = RangeCheck(x, 1); RangeCheck(y, 1); Mul(x, y).
             Instruction::And { result, lhs, rhs } => {
-                self.pure_bin(sink, result, lhs, rhs, |l, r| InstructionKind::Mul {
+                let (Some(l), Some(r)) = (self.resolve(lhs), self.resolve(rhs)) else {
+                    return;
+                };
+                let rc_l = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: rc_l,
+                    operand: l,
+                    bits: 1,
+                });
+                let rc_r = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: rc_r,
+                    operand: r,
+                    bits: 1,
+                });
+                let id = sink.intern_pure(InstructionKind::Mul {
                     result: NodeId::PLACEHOLDER,
                     lhs: l,
                     rhs: r,
                 });
+                self.bind(result, id);
             }
-            // Walker desugar: Or(x, y) = x + y - x*y, in Add, Mul, Sub order.
+            // Walker desugar: Or(x, y) = RangeCheck(x, 1); RangeCheck(y, 1); x + y - x*y.
             Instruction::Or { result, lhs, rhs } => {
                 let (Some(l), Some(r)) = (self.resolve(lhs), self.resolve(rhs)) else {
                     return;
                 };
+                let rc_l = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: rc_l,
+                    operand: l,
+                    bits: 1,
+                });
+                let rc_r = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: rc_r,
+                    operand: r,
+                    bits: 1,
+                });
                 let sum = sink.intern_pure(InstructionKind::Add {
                     result: NodeId::PLACEHOLDER,
                     lhs: l,

@@ -21,12 +21,13 @@ use rustc_hash::FxHashMap;
 
 use crate::passes::bound_inference::BoundInferenceResult;
 use crate::passes::dense::DenseVarSet;
-use crate::types::{IrType, SsaVar};
+use crate::types::SsaVar;
 
 use super::scan::{Scan, NO_EVENT};
 
 /// Outputs of the fused analyses.
 pub(super) struct Facts {
+    pub booleans: DenseVarSet,
     pub booleans_detected: usize,
     pub bit_bounds: usize,
     /// event index → bitwidth for the `IsLt`/`IsLe` → bounded rewrite.
@@ -227,23 +228,14 @@ fn is_power_of_two<F: FieldBackend>(val: &FieldElement<F>) -> Option<u32> {
 }
 
 /// Run the bool_prop → bit_pattern → bound_inference mirror chain.
-/// `var_types` is the (lean: empty) type-annotation map the reference
-/// seeds proven booleans from.
-pub(super) fn analyze<F: FieldBackend>(
-    interner: &NodeInterner<F>,
-    scan: &Scan<F>,
-    var_types: &HashMap<SsaVar, IrType>,
-) -> Facts {
+/// Derives proven booleans strictly from emitted IR constraints (never
+/// from unverified metadata maps), mirroring `bool_prop::proven_boolean_dense`.
+pub(super) fn analyze<F: FieldBackend>(interner: &NodeInterner<F>, scan: &Scan<F>) -> Facts {
     let r = Resolver { interner, scan };
     let one = FieldElement::<F>::one();
 
     // ---- bool_prop mirror (proven_boolean_dense) ----
     let mut booleans = DenseVarSet::with_capacity(scan.watermark as usize);
-    for (var, ty) in var_types {
-        if *ty == IrType::Bool {
-            booleans.insert(*var);
-        }
-    }
     let events = interner
         .emission_events()
         .expect("analyze is only called on eager interners");
@@ -295,8 +287,13 @@ pub(super) fn analyze<F: FieldBackend>(
                 }
             }
             EmissionEventRef::Effect(eff) => match eff {
-                SideEffect::RangeCheck { result, bits, .. } => {
+                SideEffect::RangeCheck {
+                    result,
+                    operand,
+                    bits,
+                } => {
                     if *bits == 1 {
+                        booleans.insert(SsaVar(operand.index() as u64));
                         booleans.insert(SsaVar(result.index() as u64));
                     }
                 }
@@ -391,6 +388,7 @@ pub(super) fn analyze<F: FieldBackend>(
     }
 
     Facts {
+        booleans,
         booleans_detected,
         bit_bounds: bit_bounds.len(),
         rewrites,

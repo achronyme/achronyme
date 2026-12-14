@@ -59,6 +59,11 @@ impl<F: FieldBackend> Walker<F> {
                     vis: lysis::Visibility::Witness,
                 });
                 self.bind(slot_var, reg);
+                // Persist the synthesized wire in the program-global heap so
+                // per-iter `ssa_to_reg` rollback in `emit_loop_unroll_per_iter`
+                // cannot wipe it and mint a second independent witness wire for
+                // the same logical array slot in a subsequent iteration.
+                self.spill_cold_var(slot_var);
                 reg
             }
             Err(e) => return Err(e),
@@ -389,6 +394,10 @@ impl<F: FieldBackend> Walker<F> {
                     vis: lysis::Visibility::Witness,
                 });
                 self.bind(target_var, reg);
+                // Persist the synthesized wire in the program-global heap so
+                // per-iter `ssa_to_reg` rollback never mints a duplicate
+                // unconstrained witness wire for the same slot.
+                self.spill_cold_var(target_var);
                 reg
             }
             Err(e) => return Err(e),
