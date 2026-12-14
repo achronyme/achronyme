@@ -124,6 +124,16 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         }
     }
 
+    /// Mutable access to stored constraints + variable count for in-place
+    /// wire compaction (`compact_referenced_in_place`).
+    pub(super) fn compaction_parts_mut(&mut self) -> (&mut usize, usize, &mut [Constraint<F>]) {
+        (
+            &mut self.num_variables,
+            self.num_pub_inputs,
+            &mut self.constraints,
+        )
+    }
+
     /// Enable incremental linear collapse: subsequent [`enforce`] calls fold
     /// linear constraints into a substitution map at emission time instead of
     /// storing them, so `constraints` only ever holds post-elimination
@@ -321,6 +331,37 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         }
         self.constraints.shrink_to_fit();
         result
+    }
+
+    /// Run O1 linear-constraint elimination and immediately compact referenced
+    /// wires in place, dropping the eliminated-wire substitution map BEFORE
+    /// the flattening apply pass expands surviving constraints and BEFORE
+    /// deduplication / compaction.
+    ///
+    /// Returns `(gather, stats)` where `gather[new_idx]` is the pre-compaction
+    /// wire index. Because every eliminated wire is absent from `gather`
+    /// (`NoDangling`), surviving constraints and compacted witnesses are
+    /// bit-identical to `optimize_linear` followed by `compact_referenced`.
+    pub fn optimize_linear_and_compact_in_place(
+        &mut self,
+    ) -> (Vec<usize>, crate::r1cs_optimize::R1CSOptimizeResult) {
+        assert!(
+            self.retain_constraints,
+            "cannot optimize constraints after row retention has been disabled"
+        );
+        let stats = crate::r1cs_optimize::optimize_linear_drop_subs(
+            &mut self.constraints,
+            self.num_pub_inputs,
+        );
+        self.constraint_count = self.constraints.len();
+        for c in &mut self.constraints {
+            c.a.shrink_to_fit();
+            c.b.shrink_to_fit();
+            c.c.shrink_to_fit();
+        }
+        self.constraints.shrink_to_fit();
+        let gather = self.compact_referenced_in_place();
+        (gather, stats)
     }
 
     /// Run O2 constraint simplification on this constraint system.

@@ -38,6 +38,9 @@ pub struct WitnessGenerator<F: FieldBackend = Bn254Fr> {
     poseidon_params: Option<PoseidonParams<F>>,
     /// Substitution map from R1CS optimization (if optimize_r1cs was called).
     substitution_map: Option<SubstitutionMap<F>>,
+    /// Optional strictly-ascending gather map when the accompanying
+    /// `ConstraintSystem` has been wire-compacted.
+    wire_gather: Option<Vec<usize>>,
 }
 
 impl<F: FieldBackend> WitnessGenerator<F> {
@@ -46,17 +49,39 @@ impl<F: FieldBackend> WitnessGenerator<F> {
     /// Must be called after `compile_ir()` — captures the ops trace,
     /// variable layout, and (if used) Poseidon parameters.
     pub fn from_compiler(compiler: &crate::r1cs_backend::R1CSCompiler<F>) -> Self {
-        let public_inputs: Vec<(String, Variable)> = compiler
-            .public_inputs
-            .iter()
-            .map(|name| (name.clone(), compiler.bindings[name]))
-            .collect();
+        let (public_inputs, witnesses) = if compiler.uses_compact_input_bindings() {
+            let mut pubs = Vec::new();
+            let mut wits = Vec::new();
+            let mut start = 0usize;
+            for &(end_u32, packed_var) in &compiler.compact_input_records {
+                let end = end_u32 as usize;
+                let name = std::str::from_utf8(&compiler.compact_input_names[start..end])
+                    .expect("compact input names are valid UTF-8")
+                    .to_string();
+                let is_pub = (packed_var & (1u32 << 31)) != 0;
+                let var = Variable((packed_var & !(1u32 << 31)) as usize);
+                if is_pub {
+                    pubs.push((name, var));
+                } else {
+                    wits.push((name, var));
+                }
+                start = end;
+            }
+            (pubs, wits)
+        } else {
+            let pubs: Vec<(String, Variable)> = compiler
+                .public_inputs
+                .iter()
+                .map(|name| (name.clone(), compiler.bindings[name]))
+                .collect();
 
-        let witnesses: Vec<(String, Variable)> = compiler
-            .witnesses
-            .iter()
-            .map(|name| (name.clone(), compiler.bindings[name]))
-            .collect();
+            let wits: Vec<(String, Variable)> = compiler
+                .witnesses
+                .iter()
+                .map(|name| (name.clone(), compiler.bindings[name]))
+                .collect();
+            (pubs, wits)
+        };
 
         Self {
             ops: compiler.witness_ops.clone(),
@@ -65,7 +90,23 @@ impl<F: FieldBackend> WitnessGenerator<F> {
             witnesses,
             poseidon_params: compiler.poseidon_params.clone(),
             substitution_map: compiler.substitution_map.clone(),
+            wire_gather: None,
         }
+    }
+
+    /// Build a `WitnessGenerator` when the accompanying `ConstraintSystem`
+    /// has been wire-compacted in place (`full_num_vars` is the pre-compaction
+    /// wire width required by `witness_ops`, and `wire_gather` projects the
+    /// replayed witness onto the compacted wire layout).
+    pub fn from_compiler_compacted(
+        compiler: &crate::r1cs_backend::R1CSCompiler<F>,
+        full_num_vars: usize,
+        wire_gather: Option<Vec<usize>>,
+    ) -> Self {
+        let mut gen = Self::from_compiler(compiler);
+        gen.num_variables = full_num_vars;
+        gen.wire_gather = wire_gather;
+        gen
     }
 
     /// Generate the complete witness vector from input values.
@@ -168,6 +209,14 @@ impl<F: FieldBackend> WitnessGenerator<F> {
             }
         }
 
+        if let Some(gather) = &self.wire_gather {
+            for (new_idx, &old_idx) in gather.iter().enumerate() {
+                witness[new_idx] = witness[old_idx];
+            }
+            witness.truncate(gather.len());
+            witness.shrink_to_fit();
+        }
+
         Ok(witness)
     }
 
@@ -189,14 +238,17 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                     .evaluate(witness)
                     .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
             }
-            WitnessOp::Multiply { target, a, b } => {
-                let a_val = a
-                    .evaluate(witness)
-                    .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
-                let b_val = b
-                    .evaluate(witness)
-                    .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
-                witness[target.index()] = a_val.mul(&b_val);
+            WitnessOp::MulVars { target, a, b } => {
+                witness[target.index()] = witness[a.index()].mul(&witness[b.index()]);
+            }
+            WitnessOp::Multiply(op) => {
+                let a_val =
+                    op.a.evaluate(witness)
+                        .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
+                let b_val =
+                    op.b.evaluate(witness)
+                        .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
+                witness[op.target.index()] = a_val.mul(&b_val);
             }
             WitnessOp::Inverse { target, operand } => {
                 let val = operand
@@ -207,15 +259,12 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                 })?;
                 witness[target.index()] = inv;
             }
-            WitnessOp::BitExtract {
+            WitnessOp::BitExtractVar {
                 target,
                 source,
                 bit_index,
             } => {
-                let val = source
-                    .evaluate(witness)
-                    .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
-                let limbs = val.to_canonical();
+                let limbs = witness[source.index()].to_canonical();
                 let limb_idx = (*bit_index / 64) as usize;
                 let bit_pos = *bit_index % 64;
                 let bit = if limb_idx < 4 {
@@ -225,24 +274,36 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                 };
                 witness[target.index()] = FieldElement::<F>::from_u64(bit);
             }
-            WitnessOp::IsZero {
-                diff,
-                target_inv,
-                target_result,
-            } => {
-                let diff_val = diff
+            WitnessOp::BitExtract(op) => {
+                let val = op
+                    .source
+                    .evaluate(witness)
+                    .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
+                let limbs = val.to_canonical();
+                let limb_idx = (op.bit_index / 64) as usize;
+                let bit_pos = op.bit_index % 64;
+                let bit = if limb_idx < 4 {
+                    (limbs[limb_idx] >> bit_pos) & 1
+                } else {
+                    0
+                };
+                witness[op.target.index()] = FieldElement::<F>::from_u64(bit);
+            }
+            WitnessOp::IsZero(op) => {
+                let diff_val = op
+                    .diff
                     .evaluate(witness)
                     .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
                 if diff_val.is_zero() {
-                    witness[target_inv.index()] = FieldElement::<F>::zero();
-                    witness[target_result.index()] = FieldElement::<F>::one();
+                    witness[op.target_inv.index()] = FieldElement::<F>::zero();
+                    witness[op.target_result.index()] = FieldElement::<F>::one();
                 } else {
                     // Safe: diff_val is non-zero, so inv() always returns Some
                     let inv = diff_val.inv().ok_or(WitnessError::DivisionByZero {
-                        variable_index: target_inv.index(),
+                        variable_index: op.target_inv.index(),
                     })?;
-                    witness[target_inv.index()] = inv;
-                    witness[target_result.index()] = FieldElement::<F>::zero();
+                    witness[op.target_inv.index()] = inv;
+                    witness[op.target_result.index()] = FieldElement::<F>::zero();
                 }
             }
             WitnessOp::IntDivMod { q, r, lhs, rhs } => {
@@ -257,24 +318,20 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                 witness[q.index()] = q_val;
                 witness[r.index()] = r_val;
             }
-            WitnessOp::PoseidonHash {
-                left,
-                right,
-                output: _,
-                internal_start,
-                internal_count,
-            } => {
-                self.fill_poseidon(witness, *left, *right, *internal_start, *internal_count)?;
+            WitnessOp::PoseidonHash(op) => {
+                self.fill_poseidon(
+                    witness,
+                    op.left,
+                    op.right,
+                    op.internal_start,
+                    op.internal_count,
+                )?;
             }
-            WitnessOp::ArtikCall {
-                outputs,
-                inputs,
-                program_bytes,
-            } => {
+            WitnessOp::ArtikCall(op) => {
                 dispatch_artik_call_with_scratch::<F>(
-                    outputs,
-                    inputs,
-                    &program_bytes[..],
+                    &op.outputs,
+                    &op.inputs,
+                    &op.program_bytes[..],
                     witness,
                     memo,
                     artik_signal_buf,

@@ -59,6 +59,16 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     pub public_inputs: Vec<String>,
     /// Names of variables declared as private witnesses (in declaration order).
     pub witnesses: Vec<String>,
+    /// Opt-in compact input-binding arena used on proving paths (`cli`) to avoid
+    /// cloning millions of witness `String`s into both `bindings` and `witnesses`.
+    compact_input_bindings: bool,
+    /// Contiguous UTF-8 arena storing declared input names in declaration order.
+    pub(crate) compact_input_names: Vec<u8>,
+    /// Packed `(name_end_byte_offset, wire_index_with_pub_bit)` records.
+    /// Top bit (`1u32 << 31`) is set for public inputs and clear for private witnesses.
+    pub(crate) compact_input_records: Vec<(u32, u32)>,
+    compact_pub_count: usize,
+    compact_wit_count: usize,
     /// Cached Poseidon parameters. Initialized on first `poseidon()` call.
     pub(crate) poseidon_params: Option<PoseidonParams<F>>,
     /// Witness generation trace: records each intermediate variable allocation.

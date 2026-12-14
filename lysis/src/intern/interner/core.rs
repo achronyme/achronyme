@@ -11,36 +11,28 @@ impl<F: FieldBackend> NodeInterner<F> {
     /// pure inserts would leave gaps in the latter.
     pub fn intern_pure(&mut self, key: NodeKey<F>, span: SpanRange) -> NodeId {
         if self.window_size.is_none() {
-            // Eager fast path: `nodes` never evicts, so single-probe `entry`
-            // handles both hit and miss without secondary eternal-tier tables
-            // or double hashing.
+            // Eager fast path: `nodes` never evicts, so single-probe lookup-or-insert
+            // handles both hit and miss without secondary eternal-tier tables or
+            // double hashing.
             let next_id = self.next_node_id;
-            match self.nodes.entry(key) {
-                indexmap::map::Entry::Occupied(occ) => {
-                    let id = occ.get().id;
-                    if self.record_spans {
-                        let insertion_idx = occ.index();
-                        if let Some(list) = self.node_spans.get_mut(insertion_idx) {
-                            list.push_capped(span);
-                        }
+            let (insertion_idx, id, inserted) = self.nodes.intern_or_get(key, next_id);
+            if !inserted {
+                if self.record_spans {
+                    if let Some(list) = self.node_spans.get_mut(insertion_idx) {
+                        list.push_capped(span);
                     }
-                    return id;
                 }
-                indexmap::map::Entry::Vacant(vac) => {
-                    let id = NodeId::from_zero_based(next_id as usize);
-                    let insertion_idx = vac.index();
-                    vac.insert(NodeMeta { id });
-                    self.next_node_id = next_id
-                        .checked_add(1)
-                        .expect("NodeId counter overflows u64");
-                    if self.record_spans {
-                        debug_assert_eq!(self.node_spans.len(), insertion_idx);
-                        self.node_spans.push(SpanList::with_span(span));
-                    }
-                    self.timeline.push(Emission::Pure(insertion_idx));
-                    return id;
-                }
+                return id;
             }
+            self.next_node_id = next_id
+                .checked_add(1)
+                .expect("NodeId counter overflows u64");
+            if self.record_spans {
+                debug_assert_eq!(self.node_spans.len(), insertion_idx);
+                self.node_spans.push(SpanList::with_span(span));
+            }
+            self.timeline.push_pure();
+            return id;
         }
 
         // Streaming path (windowed FIFO eviction with eternal Const & Mul(Const, Const) tiers).
@@ -154,7 +146,7 @@ impl<F: FieldBackend> NodeInterner<F> {
             if self.record_spans {
                 self.effect_spans.push(SpanList::with_span(span));
             }
-            self.timeline.push(Emission::Effect(eff_idx));
+            self.timeline.push_effect();
         }
         eff_id
     }

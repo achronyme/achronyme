@@ -592,18 +592,13 @@ fn artik_intern_shares_arc_for_identical_payloads() {
     let artik_ops: Vec<&WitnessOp<_>> = c
         .witness_ops
         .iter()
-        .filter(|op| matches!(op, WitnessOp::ArtikCall { .. }))
+        .filter(|op| matches!(op, WitnessOp::ArtikCall(_)))
         .collect();
     assert_eq!(artik_ops.len(), 2, "expected two ArtikCall entries");
     let (a, b) = match (&artik_ops[0], &artik_ops[1]) {
-        (
-            WitnessOp::ArtikCall {
-                program_bytes: pa, ..
-            },
-            WitnessOp::ArtikCall {
-                program_bytes: pb, ..
-            },
-        ) => (pa, pb),
+        (WitnessOp::ArtikCall(op_a), WitnessOp::ArtikCall(op_b)) => {
+            (&op_a.program_bytes, &op_b.program_bytes)
+        }
         _ => unreachable!(),
     };
     assert!(
@@ -667,18 +662,13 @@ fn artik_intern_survives_across_streaming_batches() {
     let artik_ops: Vec<&WitnessOp<_>> = c
         .witness_ops
         .iter()
-        .filter(|op| matches!(op, WitnessOp::ArtikCall { .. }))
+        .filter(|op| matches!(op, WitnessOp::ArtikCall(_)))
         .collect();
     assert_eq!(artik_ops.len(), 2);
     let (a, b) = match (&artik_ops[0], &artik_ops[1]) {
-        (
-            WitnessOp::ArtikCall {
-                program_bytes: pa, ..
-            },
-            WitnessOp::ArtikCall {
-                program_bytes: pb, ..
-            },
-        ) => (pa, pb),
+        (WitnessOp::ArtikCall(op_a), WitnessOp::ArtikCall(op_b)) => {
+            (&op_a.program_bytes, &op_b.program_bytes)
+        }
         _ => unreachable!(),
     };
     assert!(
@@ -707,17 +697,12 @@ fn artik_intern_keeps_distinct_arcs_for_different_payloads() {
     let artik_ops: Vec<&WitnessOp<_>> = c
         .witness_ops
         .iter()
-        .filter(|op| matches!(op, WitnessOp::ArtikCall { .. }))
+        .filter(|op| matches!(op, WitnessOp::ArtikCall(_)))
         .collect();
     let (a, b) = match (&artik_ops[0], &artik_ops[1]) {
-        (
-            WitnessOp::ArtikCall {
-                program_bytes: pa, ..
-            },
-            WitnessOp::ArtikCall {
-                program_bytes: pb, ..
-            },
-        ) => (pa, pb),
+        (WitnessOp::ArtikCall(op_a), WitnessOp::ArtikCall(op_b)) => {
+            (&op_a.program_bytes, &op_b.program_bytes)
+        }
         _ => unreachable!(),
     };
     assert!(

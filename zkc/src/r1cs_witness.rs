@@ -90,26 +90,77 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Lookup-closure counterpart of [`Self::fill_witness`] that avoids
     /// materializing an intermediate `HashMap<String, FieldElement<F>>` when
     /// the caller already holds a slot-indexed environment (`SlotEnv`).
-    pub fn fill_witness_with<L>(&mut self, mut lookup: L) -> Result<Vec<FieldElement<F>>, R1CSError>
+    pub fn fill_witness_with<L>(&mut self, lookup: L) -> Result<Vec<FieldElement<F>>, R1CSError>
     where
         F: PoseidonParamsProvider,
         L: FnMut(&str) -> Option<FieldElement<F>>,
     {
-        // 3. Allocate the witness vector.
-        let mut witness = vec![FieldElement::<F>::zero(); self.cs.num_variables()];
+        let full_num_vars = self.cs.num_variables();
+        self.fill_witness_seeded_and_compacted(full_num_vars, None, false, lookup, || {})
+    }
+
+    /// Low-memory witness fill supporting:
+    /// - `full_num_vars`: pre-compaction wire count needed during `witness_ops` replay
+    ///   when `self.cs` has already been compacted via `compact_referenced_in_place`;
+    /// - `wire_gather`: optional strictly-ascending gather map to compact the witness
+    ///   vector in place after replay (`new_idx <= gather[new_idx]`);
+    /// - `release_bindings`: when `true` (single-shot runs), clears and shrinks
+    ///   `bindings`, `public_inputs`, and `witnesses` right after Step 3a;
+    /// - `on_inputs_loaded`: invoked immediately after Step 3a (before Step 3b replay)
+    ///   so the caller can drop its `SlotEnv` and purge allocator arenas before replay.
+    pub fn fill_witness_seeded_and_compacted<L, FDrop>(
+        &mut self,
+        full_num_vars: usize,
+        wire_gather: Option<&[usize]>,
+        release_bindings: bool,
+        mut lookup: L,
+        on_inputs_loaded: FDrop,
+    ) -> Result<Vec<FieldElement<F>>, R1CSError>
+    where
+        F: PoseidonParamsProvider,
+        L: FnMut(&str) -> Option<FieldElement<F>>,
+        FDrop: FnOnce(),
+    {
+        // 3. Allocate the witness vector at the pre-compaction wire width
+        //    expected by `witness_ops`.
+        let mut witness = vec![FieldElement::<F>::zero(); full_num_vars];
         witness[0] = FieldElement::<F>::one();
 
         // 3a. Fill inputs. With early validation skipped, a missing input or
         //     unbound signal must surface as an error here, not an index panic.
-        for name in self.public_inputs.iter().chain(self.witnesses.iter()) {
-            let var = self
-                .bindings
-                .get(name)
-                .ok_or_else(|| R1CSError::EvalError(format!("unbound input signal `{name}`")))?;
-            let val = lookup(name)
-                .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
-            witness[var.index()] = val;
+        if self.uses_compact_input_bindings() {
+            let mut start = 0usize;
+            for &(end_u32, packed_var) in &self.compact_input_records {
+                let end = end_u32 as usize;
+                let name = std::str::from_utf8(&self.compact_input_names[start..end])
+                    .expect("compact input names are valid UTF-8");
+                let var_idx = (packed_var & !(1u32 << 31)) as usize;
+                let val = lookup(name)
+                    .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
+                witness[var_idx] = val;
+                start = end;
+            }
+            if release_bindings {
+                self.compact_input_names = Vec::new();
+                self.compact_input_records = Vec::new();
+            }
+        } else {
+            for name in self.public_inputs.iter().chain(self.witnesses.iter()) {
+                let var = self.bindings.get(name).ok_or_else(|| {
+                    R1CSError::EvalError(format!("unbound input signal `{name}`"))
+                })?;
+                let val = lookup(name)
+                    .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
+                witness[var.index()] = val;
+            }
+            if release_bindings {
+                self.bindings = HashMap::new();
+                self.public_inputs = Vec::new();
+                self.witnesses = Vec::new();
+            }
         }
+        // Release the caller's multi-million-entry `SlotEnv` BEFORE replaying ops.
+        on_inputs_loaded();
 
         // 3b. Replay witness ops (which may have been filtered by optimize_r1cs).
         // Take the Artik cache out for the duration of the replay so each
@@ -125,14 +176,17 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                         .evaluate(&witness)
                         .map_err(|e| R1CSError::EvalError(e.to_string()))?;
                 }
-                WitnessOp::Multiply { target, a, b } => {
-                    let a_val = a
-                        .evaluate(&witness)
-                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
-                    let b_val = b
-                        .evaluate(&witness)
-                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
-                    witness[target.index()] = a_val.mul(&b_val);
+                WitnessOp::MulVars { target, a, b } => {
+                    witness[target.index()] = witness[a.index()].mul(&witness[b.index()]);
+                }
+                WitnessOp::Multiply(op) => {
+                    let a_val =
+                        op.a.evaluate(&witness)
+                            .map_err(|e| R1CSError::EvalError(e.to_string()))?;
+                    let b_val =
+                        op.b.evaluate(&witness)
+                            .map_err(|e| R1CSError::EvalError(e.to_string()))?;
+                    witness[op.target.index()] = a_val.mul(&b_val);
                 }
                 WitnessOp::Inverse { target, operand } => {
                     let val = operand
@@ -142,36 +196,41 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                         R1CSError::EvalError(format!("division by zero at wire {}", target.index()))
                     })?;
                 }
-                WitnessOp::BitExtract {
+                WitnessOp::BitExtractVar {
                     target,
                     source,
                     bit_index,
                 } => {
-                    let val = source
-                        .evaluate(&witness)
-                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
-                    let limbs = val.to_canonical();
+                    let limbs = witness[source.index()].to_canonical();
                     let li = (*bit_index / 64) as usize;
                     let bp = *bit_index % 64;
                     let bit = if li < 4 { (limbs[li] >> bp) & 1 } else { 0 };
                     witness[target.index()] = FieldElement::<F>::from_u64(bit);
                 }
-                WitnessOp::IsZero {
-                    diff,
-                    target_inv,
-                    target_result,
-                } => {
-                    let d = diff
+                WitnessOp::BitExtract(op) => {
+                    let val = op
+                        .source
+                        .evaluate(&witness)
+                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
+                    let limbs = val.to_canonical();
+                    let li = (op.bit_index / 64) as usize;
+                    let bp = op.bit_index % 64;
+                    let bit = if li < 4 { (limbs[li] >> bp) & 1 } else { 0 };
+                    witness[op.target.index()] = FieldElement::<F>::from_u64(bit);
+                }
+                WitnessOp::IsZero(op) => {
+                    let d = op
+                        .diff
                         .evaluate(&witness)
                         .map_err(|e| R1CSError::EvalError(e.to_string()))?;
                     if d.is_zero() {
-                        witness[target_inv.index()] = FieldElement::<F>::zero();
-                        witness[target_result.index()] = FieldElement::<F>::one();
+                        witness[op.target_inv.index()] = FieldElement::<F>::zero();
+                        witness[op.target_result.index()] = FieldElement::<F>::one();
                     } else {
-                        witness[target_inv.index()] = d
+                        witness[op.target_inv.index()] = d
                             .inv()
                             .ok_or_else(|| R1CSError::EvalError("IsZero inverse failed".into()))?;
-                        witness[target_result.index()] = FieldElement::<F>::zero();
+                        witness[op.target_result.index()] = FieldElement::<F>::zero();
                     }
                 }
                 WitnessOp::IntDivMod { q, r, lhs, rhs } => {
@@ -183,35 +242,25 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                     witness[q.index()] = q_val;
                     witness[r.index()] = r_val;
                 }
-                WitnessOp::PoseidonHash {
-                    left,
-                    right,
-                    internal_start,
-                    internal_count,
-                    ..
-                } => {
+                WitnessOp::PoseidonHash(op) => {
                     let params = self.poseidon_params.as_ref().ok_or_else(|| {
                         R1CSError::EvalError("poseidon params not initialized".into())
                     })?;
                     fill_poseidon_witness(
                         &mut witness,
                         params,
-                        *left,
-                        *right,
-                        *internal_start,
-                        *internal_count,
+                        op.left,
+                        op.right,
+                        op.internal_start,
+                        op.internal_count,
                     )
                     .map_err(|e| R1CSError::EvalError(format!("{e}")))?;
                 }
-                WitnessOp::ArtikCall {
-                    outputs,
-                    inputs,
-                    program_bytes,
-                } => {
+                WitnessOp::ArtikCall(op) => {
                     crate::witness::dispatch_artik_call_with_scratch::<F>(
-                        outputs,
-                        inputs,
-                        program_bytes,
+                        &op.outputs,
+                        &op.inputs,
+                        &op.program_bytes,
                         &mut witness,
                         artik_memo.as_mut(),
                         &mut artik_signal_buf,
@@ -254,6 +303,16 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                         .map_err(|e| R1CSError::EvalError(e.to_string()))?;
                 }
             }
+        }
+
+        if let Some(gather) = wire_gather {
+            // `gather` is strictly ascending (`new_idx <= old_idx`), so in-place
+            // compaction never overwrites an unread element.
+            for (new_idx, &old_idx) in gather.iter().enumerate() {
+                witness[new_idx] = witness[old_idx];
+            }
+            witness.truncate(gather.len());
+            witness.shrink_to_fit();
         }
 
         Ok(witness)

@@ -989,6 +989,7 @@ dependencies = [
  "prove-engine",
  "proving",
  "rand 0.8.5",
+ "rayon",
  "resolve",
  "serde",
  "serde_json",
@@ -1844,6 +1845,7 @@ version = "0.1.2"
 dependencies = [
  "artik",
  "criterion",
+ "hashbrown 0.16.1",
  "indexmap 2.13.0",
  "lysis-types",
  "memory",

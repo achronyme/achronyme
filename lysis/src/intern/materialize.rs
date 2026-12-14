@@ -20,7 +20,7 @@
 use memory::field::FieldBackend;
 
 use crate::intern::effect::SideEffect;
-use crate::intern::interner::{Emission, NodeInterner};
+use crate::intern::interner::NodeInterner;
 use crate::intern::InstructionKind;
 
 impl<F: FieldBackend> NodeInterner<F> {
@@ -136,31 +136,22 @@ impl<F: FieldBackend> NodeInterner<F> {
         let estimated = timeline.len();
         let mut out: Vec<InstructionKind<F>> = Vec::with_capacity(estimated);
 
-        // Project into vectors we can index by insertion position.
-        // `into_iter` drops each element as we consume it, so peak
-        // overlap stays bounded.
-        let pure_nodes: Vec<InstructionKind<F>> = nodes
-            .into_iter()
-            .map(|(key, meta)| key.into_instruction(meta.id))
-            .collect();
-        let mut effect_nodes: Vec<Option<SideEffect>> = effects.into_iter().map(Some).collect();
+        // Lockstep chunked drain: drops the node hash table up front and frees
+        // each 262K chunk of `nodes` and `effects` incrementally as `out` fills.
+        let mut pure_iter = nodes.into_chunked_iter();
+        let mut eff_iter = effects.into_chunked_iter();
 
-        for event in timeline {
-            match event {
-                Emission::Pure(idx) => {
-                    let inst = pure_nodes
-                        .get(idx)
-                        .cloned()
-                        .expect("timeline Pure index always in-bounds");
-                    out.push(inst);
-                }
-                Emission::Effect(idx) => {
-                    let eff = effect_nodes
-                        .get_mut(idx)
-                        .and_then(Option::take)
-                        .expect("timeline Effect index visited exactly once");
-                    out.push(SideEffect::into_instruction::<F>(eff));
-                }
+        for is_effect in timeline.into_bit_iter() {
+            if !is_effect {
+                let (key, meta) = pure_iter
+                    .next()
+                    .expect("timeline Pure count equals node count");
+                out.push(key.into_instruction(meta.id));
+            } else {
+                let eff = eff_iter
+                    .next()
+                    .expect("timeline Effect count equals effect count");
+                out.push(SideEffect::into_instruction::<F>(eff));
             }
         }
 

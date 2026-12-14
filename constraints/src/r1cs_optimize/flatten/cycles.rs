@@ -105,6 +105,15 @@ impl SubKeyFilter {
     }
 
     #[inline]
+    pub(in crate::r1cs_optimize) fn dense_range(&self) -> Option<(usize, usize)> {
+        if self.dense && !self.words.is_empty() {
+            Some((self.min_key, self.words.len() * 64))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub(in crate::r1cs_optimize) fn contains<F: FieldBackend>(
         &self,
         subs: &SubstitutionMap<F>,
