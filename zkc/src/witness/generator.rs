@@ -147,7 +147,7 @@ impl<F: FieldBackend> WitnessGenerator<F> {
         // is acyclic but not necessarily fully flattened).
         if let Some(subs) = &self.substitution_map {
             const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
-            if subs.len() >= PARALLEL_FIXUP_THRESHOLD {
+            if subs.len() >= PARALLEL_FIXUP_THRESHOLD && rayon::current_num_threads() > 1 {
                 let updates: Vec<(usize, FieldElement<F>)> = subs
                     .par_iter()
                     .map(|(&var_idx, lc)| {

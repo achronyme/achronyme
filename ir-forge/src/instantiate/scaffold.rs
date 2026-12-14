@@ -7,6 +7,8 @@
 //! [`super::api`] (entry points) and [`super::stmts`] / [`super::exprs`]
 //! / [`super::bits`] (body emission) can use them.
 
+use std::borrow::Cow;
+
 use memory::{FieldBackend, FieldElement};
 
 use super::utils::fe_to_usize;
@@ -36,8 +38,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     /// built them (e.g., `FieldElement::from_u64(0)` vs
     /// `FieldElement::zero()`).
     pub(super) fn emit_const(&mut self, value: FieldElement<F>) -> SsaVar {
-        let key = fe_canonical_bytes(&value);
-        if let Some(&var) = self.const_cache.get(&key) {
+        if let Some(&var) = self.const_cache.get(&value) {
             return var;
         }
         let var = self.fresh_var();
@@ -46,7 +47,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         if value.is_zero() || value == FieldElement::<F>::one() {
             self.proven_bool.insert(var);
         }
-        self.const_cache.insert(key, var);
+        self.const_cache.insert(value, var);
         self.const_values.insert(var, value);
         var
     }
@@ -134,15 +135,19 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 for i in 0..size {
                     let elem_name = format!("{}_{i}", decl.name);
                     let v = self.emit_input(&elem_name, visibility, ir_type);
-                    self.env.insert(elem_name, InstEnvValue::Scalar(v));
+                    self.env
+                        .insert(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
                     elem_vars.push(v);
                 }
-                self.env
-                    .insert(decl.name.clone(), InstEnvValue::Array(elem_vars));
+                self.env.insert(
+                    Cow::Owned(decl.name.clone()),
+                    InstEnvValue::Array(elem_vars),
+                );
             }
             None => {
                 let v = self.emit_input(&decl.name, visibility, ir_type);
-                self.env.insert(decl.name.clone(), InstEnvValue::Scalar(v));
+                self.env
+                    .insert(Cow::Owned(decl.name.clone()), InstEnvValue::Scalar(v));
             }
         }
         Ok(())
@@ -210,7 +215,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     self.set_name(v, cap.name.clone());
                 }
                 self.set_type(v, IrType::Field);
-                self.env.insert(cap.name.clone(), InstEnvValue::Scalar(v));
+                self.env
+                    .insert(Cow::Owned(cap.name.clone()), InstEnvValue::Scalar(v));
 
                 // For `Both` captures: the value is used structurally (loop bounds,
                 // array sizes) AND in constraints. We emit an AssertEq to enforce
@@ -235,7 +241,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 if self.keeps_metadata() {
                     self.set_name(v, cap.name.clone());
                 }
-                self.env.insert(cap.name.clone(), InstEnvValue::Scalar(v));
+                self.env
+                    .insert(Cow::Owned(cap.name.clone()), InstEnvValue::Scalar(v));
             }
         }
         Ok(())
@@ -246,27 +253,23 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         match size {
             ArraySize::Literal(n) => Ok(*n),
             ArraySize::Capture(name) => {
-                let fe =
-                    self.captures
-                        .get(name)
-                        .ok_or_else(|| ProveIrError::UnsupportedOperation {
-                            description: format!("missing capture value for array size `{name}`"),
-                            span: None,
-                        })?;
+                if let Some((parent_depth, sub_expr)) =
+                    self.lookup_param_sub_at(self.active_depth, name)
+                {
+                    let fe = self.eval_const_expr_at(parent_depth, sub_expr)?;
+                    return fe_to_usize(&fe, name);
+                }
+                let full = self.qualify_full_name(name);
+                let fe = self
+                    .captures
+                    .get(&full)
+                    .or_else(|| self.captures.get(name))
+                    .ok_or_else(|| ProveIrError::UnsupportedOperation {
+                        description: format!("missing capture value for array size `{name}`"),
+                        span: None,
+                    })?;
                 fe_to_usize(fe, name)
             }
         }
     }
-}
-
-/// Pack a field element's canonical 4-limb representation into a
-/// 32-byte key suitable for hashing. Identical values produce
-/// identical keys regardless of the backend's internal form.
-fn fe_canonical_bytes<F: FieldBackend>(fe: &FieldElement<F>) -> [u8; 32] {
-    let limbs = fe.to_canonical();
-    let mut bytes = [0u8; 32];
-    for (i, l) in limbs.iter().enumerate() {
-        bytes[i * 8..(i + 1) * 8].copy_from_slice(&l.to_le_bytes());
-    }
-    bytes
 }

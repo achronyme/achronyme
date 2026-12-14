@@ -34,13 +34,15 @@ mod sink;
 mod stmts;
 mod utils;
 
+use std::borrow::Cow;
+
 use diagnostics::SpanRange;
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use ir_core::{IrType, SsaVar};
 
-use crate::types::CircuitNode;
+use crate::types::{CircuitExpr, CircuitNode};
 
 pub use api::{LysisInstantiateError, LysisSinkBundle};
 pub(super) use sink::{ExtendedSink, InstrSink};
@@ -84,12 +86,35 @@ pub(super) enum InstEnvValue {
 /// today — it keeps the door open for swapping in a fuzz-only sink
 /// or alternate emission target without re-monomorphising
 /// `Instantiator`.
+/// Active component-call frame for zero-clone `ComponentCall` traversal.
+///
+/// Replaces eager `mangle_nodes` cloning on `ComponentCall`: walks the
+/// shared `&'a [CircuitNode]` body directly by reference, keeping local
+/// bindings in a small frame-local map (borrowed `&'a str` keys) and
+/// discarding grandchild bindings as soon as this component returns.
+pub(super) struct CompFrame<'a> {
+    pub(super) comp_name: &'a str,
+    pub(super) full_prefix: String,
+    pub(super) param_subs: &'a [(String, CircuitExpr)],
+    pub(super) locals: FxHashMap<Cow<'a, str>, InstEnvValue>,
+    pub(super) children: FxHashMap<&'a str, FxHashMap<Cow<'a, str>, InstEnvValue>>,
+}
+
 pub(super) struct Instantiator<'a, F: FieldBackend> {
     /// The emission target. Constructed by [`super::api`] and
     /// borrowed for the whole instantiation. Sink-internal state
     /// lives behind the `&mut`.
     pub(super) sink: Box<dyn InstrSink<F> + 'a>,
-    pub(super) env: FxHashMap<String, InstEnvValue>,
+    pub(super) env: FxHashMap<Cow<'a, str>, InstEnvValue>,
+    /// Direct component children of root (`main`), storing each child's
+    /// exported `locals` for parent-side `comp.out` reads.
+    pub(super) root_children: FxHashMap<&'a str, FxHashMap<Cow<'a, str>, InstEnvValue>>,
+    /// Active stack of deferred `ComponentCall` frames.
+    pub(super) comp_stack: Vec<CompFrame<'a>>,
+    /// Active evaluation depth (`0` = root, `k` = `comp_stack[k - 1]`).
+    /// Temporarily stepped down to `k - 1` when evaluating a `param_subs`
+    /// argument expression in its caller's scope.
+    pub(super) active_depth: usize,
     /// Concrete capture values (provided by caller).
     pub(super) captures: FxHashMap<String, FieldElement<F>>,
     /// Current source span context — set when entering a CircuitNode,
@@ -100,6 +125,9 @@ pub(super) struct Instantiator<'a, F: FieldBackend> {
     /// Used to intercept body nodes (WitnessHint, Let) that would create
     /// duplicate wires for output signals.
     pub(super) output_pub_vars: FxHashMap<String, SsaVar>,
+    /// True iff any key in `output_pub_vars` contains `.` (never true for
+    /// standard Circom `main` outputs, allowing O(1) skip inside components).
+    pub(super) has_dotted_output_pub: bool,
     /// Dedup cache for `Instruction::Const`. Maps the field value's
     /// canonical 32-byte representation to the SSA var of a previously
     /// emitted Const with that value. Repeated emissions of the same
@@ -110,7 +138,7 @@ pub(super) struct Instantiator<'a, F: FieldBackend> {
     /// const-fold in `emit_expr` reads it synchronously between
     /// operand resolution and the next push — moving it onto the
     /// sink would force re-entrant `&mut self` borrow patterns.
-    pub(super) const_cache: FxHashMap<[u8; 32], SsaVar>,
+    pub(super) const_cache: FxHashMap<FieldElement<F>, SsaVar>,
     /// Reverse lookup: SSA var → field value, for every var known to
     /// be a compile-time constant. Enables peephole const-fold in
     /// `emit_expr` for `BinOp`/`UnaryOp` (e.g., `Add(x, Const(0)) → x`,
@@ -158,6 +186,135 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
 
     pub(super) fn keeps_metadata(&self) -> bool {
         self.sink.keeps_metadata()
+    }
+
+    /// Look up `name` in the scoped environment at `depth`.
+    pub(super) fn env_get_at(&self, depth: usize, name: &str) -> Option<&InstEnvValue> {
+        let (locals, children) = if depth == 0 {
+            (&self.env, &self.root_children)
+        } else {
+            let f = &self.comp_stack[depth - 1];
+            (&f.locals, &f.children)
+        };
+        if !children.is_empty() && name.contains('.') {
+            for (dot, _) in name.match_indices('.') {
+                if let Some(child_locals) = children.get(&name[..dot]) {
+                    if let Some(v) = child_locals.get(&name[dot + 1..]) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        if let Some(v) = locals.get(name) {
+            return Some(v);
+        }
+        if depth > 0 {
+            let comp_name = self.comp_stack[depth - 1].comp_name;
+            let mut qualified = String::with_capacity(comp_name.len() + 1 + name.len());
+            qualified.push_str(comp_name);
+            qualified.push('.');
+            qualified.push_str(name);
+            return self.env_get_at(depth - 1, &qualified);
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn env_get(&self, name: &str) -> Option<&InstEnvValue> {
+        self.env_get_at(self.active_depth, name)
+    }
+
+    /// Insert a binding into the current active frame's locals.
+    pub(super) fn env_insert_local(&mut self, name: Cow<'a, str>, val: InstEnvValue) {
+        let (locals, children) = if self.active_depth == 0 {
+            (&mut self.env, &mut self.root_children)
+        } else {
+            let f = &mut self.comp_stack[self.active_depth - 1];
+            (&mut f.locals, &mut f.children)
+        };
+        if !children.is_empty() && name.contains('.') {
+            for (dot, _) in name.match_indices('.') {
+                if let Some(child_locals) = children.get_mut(&name[..dot]) {
+                    child_locals.remove(&name[dot + 1..]);
+                }
+            }
+        }
+        locals.insert(name, val);
+    }
+
+    /// Remove a binding from the current active frame's locals.
+    pub(super) fn env_remove_local(&mut self, name: &str) -> Option<InstEnvValue> {
+        let locals = if self.active_depth == 0 {
+            &mut self.env
+        } else {
+            &mut self.comp_stack[self.active_depth - 1].locals
+        };
+        locals.remove(name)
+    }
+
+    /// Get a binding from ONLY the current active frame's locals (for loop save/restore).
+    pub(super) fn env_get_local(&self, name: &str) -> Option<&InstEnvValue> {
+        let locals = if self.active_depth == 0 {
+            &self.env
+        } else {
+            &self.comp_stack[self.active_depth - 1].locals
+        };
+        locals.get(name)
+    }
+
+    /// Format the fully-qualified mangled name (`full_prefix.name` inside a
+    /// component, or `name` at root) for witness `Input` names and metadata.
+    pub(super) fn qualify_full_name_at(&self, depth: usize, name: &str) -> String {
+        if depth == 0 {
+            name.to_string()
+        } else {
+            let prefix = &self.comp_stack[depth - 1].full_prefix;
+            let mut s = String::with_capacity(prefix.len() + 1 + name.len());
+            s.push_str(prefix);
+            s.push('.');
+            s.push_str(name);
+            s
+        }
+    }
+
+    #[inline]
+    pub(super) fn qualify_full_name(&self, name: &str) -> String {
+        self.qualify_full_name_at(self.active_depth, name)
+    }
+
+    /// Check whether `name` (qualified by active component prefix) maps to a
+    /// pre-allocated public output wire in `output_pub_vars`.
+    #[inline]
+    pub(super) fn output_pub_var(&self, name: &str) -> Option<SsaVar> {
+        if self.output_pub_vars.is_empty() {
+            return None;
+        }
+        if self.active_depth == 0 {
+            self.output_pub_vars.get(name).copied()
+        } else if self.has_dotted_output_pub {
+            let full = self.qualify_full_name(name);
+            self.output_pub_vars.get(&full).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Look up a `CircuitExpr::Capture(name)` parameter substitution in `depth`.
+    #[inline]
+    pub(super) fn lookup_param_sub_at(
+        &self,
+        depth: usize,
+        name: &str,
+    ) -> Option<(usize, &'a CircuitExpr)> {
+        if depth == 0 {
+            return None;
+        }
+        let frame = &self.comp_stack[depth - 1];
+        frame
+            .param_subs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| (depth - 1, v))
     }
 
     // `set_input_span` and `next_var` are exposed on `InstrSink` for

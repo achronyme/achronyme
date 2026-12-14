@@ -61,6 +61,13 @@ pub(crate) trait InstrSink<F: FieldBackend> {
     /// Whether this sink retains source-name/span side channels.
     fn keeps_metadata(&self) -> bool;
 
+    /// Whether this sink has aborted (e.g. a direct-intern sink hit a
+    /// symbolic construct and needs fallback to the extended cable).
+    /// Callers short-circuit traversal as soon as this returns `true`.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
     /// Bind an IR type to an SSA var. Read by downstream passes
     /// (`bool_prop`, R1CS) to reason about boolean vs field-typed
     /// wires.

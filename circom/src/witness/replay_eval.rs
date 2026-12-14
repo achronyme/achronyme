@@ -13,7 +13,7 @@ use memory::{FieldBackend, FieldElement};
 
 use super::limbs::{bit_mask_limbs, shift_left_limbs, shift_right_limbs};
 use super::profile;
-use super::replay::{resolve, Cx, Instance};
+use super::replay::{push_underscore_u64, resolve, Cx, Instance};
 use super::template::{ExprId, TExpr};
 
 /// Evaluate an expression and extract a u64 index value.
@@ -49,7 +49,7 @@ pub(super) fn eval<F: FieldBackend>(
             // at instance creation); an unsubstituted capture reads
             // the env under its qualified name, exactly like a Var.
             let name = &inst.template.names[*nid as usize];
-            match inst.subs.get(name.as_str()) {
+            match inst.lookup_sub(name.as_str()) {
                 Some(binding) => binding.value,
                 None => {
                     let slot = resolve(*nid, inst, cx);
@@ -253,8 +253,7 @@ pub(super) fn eval<F: FieldBackend>(
                 cx.scratch.push('.');
             }
             cx.scratch.push_str(array_name);
-            use std::fmt::Write as _;
-            let _ = write!(cx.scratch, "_{idx}");
+            push_underscore_u64(&mut cx.scratch, idx);
             cx.env.lookup(&cx.scratch)
         }
 

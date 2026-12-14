@@ -727,3 +727,104 @@ fn artik_intern_keeps_distinct_arcs_for_different_payloads() {
     assert_eq!(a.as_ref(), &[0xAA, 0xBB][..]);
     assert_eq!(b.as_ref(), &[0xAA, 0xCC][..]);
 }
+
+#[test]
+fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witness() {
+    use std::collections::HashMap;
+
+    // Regression: `new_incremental()` sets `track_input_metadata = true` and
+    // `forward_assert_eq_collapse = true`. Named `Input(Witness)` wires must
+    // NOT be added to `fresh_unconstrained_ssa`; otherwise `forward_assert_eq_collapse`
+    // would swallow `AssertEq(x, out)` before `cs.enforce_equal` ever sees it,
+    // leaving `x_wire` absent from both `cs.constraints()` and the collapse
+    // substitution map (silently detaching the named binding).
+    let mut prog: IrProgram = IrProgram::new();
+    let out = prog.fresh_var();
+    prog.push(Instruction::Input {
+        result: out,
+        name: "out".into(),
+        visibility: IrVisibility::Public,
+    });
+    let x = prog.fresh_var();
+    prog.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: IrVisibility::Witness,
+    });
+    let eq = prog.fresh_var();
+    prog.push(Instruction::AssertEq {
+        result: eq,
+        lhs: x,
+        rhs: out,
+        message: None,
+    });
+
+    let mut compiler = R1CSCompiler::<Bn254Fr>::new_incremental();
+    compiler.compile_ir(&prog).expect("compile_ir");
+    let x_wire = compiler.bindings["x"].index();
+    compiler.optimize_r1cs();
+    assert!(
+        compiler
+            .substitution_map
+            .as_ref()
+            .is_some_and(|subs| subs.contains_key(&x_wire)),
+        "named Input(Witness) wire must reach ConstraintSystem/IncrementalCollapse, \
+         not be silently detached by forward_assert_eq_collapse"
+    );
+
+    // Also verify end-to-end witness verification with a concrete constraint
+    // linking witness `x` to public `out`: x == 42 and x == out.
+    let mut prog2: IrProgram = IrProgram::new();
+    let out2 = prog2.fresh_var();
+    prog2.push(Instruction::Input {
+        result: out2,
+        name: "out".into(),
+        visibility: IrVisibility::Public,
+    });
+    let x2 = prog2.fresh_var();
+    prog2.push(Instruction::Input {
+        result: x2,
+        name: "x".into(),
+        visibility: IrVisibility::Witness,
+    });
+    let c42 = prog2.fresh_var();
+    prog2.push(Instruction::Const {
+        result: c42,
+        value: FieldElement::<Bn254Fr>::from_u64(42),
+    });
+    let eq1 = prog2.fresh_var();
+    prog2.push(Instruction::AssertEq {
+        result: eq1,
+        lhs: x2,
+        rhs: c42,
+        message: None,
+    });
+    let eq2 = prog2.fresh_var();
+    prog2.push(Instruction::AssertEq {
+        result: eq2,
+        lhs: x2,
+        rhs: out2,
+        message: None,
+    });
+
+    let mut c2 = R1CSCompiler::<Bn254Fr>::new_incremental();
+    c2.compile_ir(&prog2).expect("compile_ir");
+    c2.optimize_r1cs();
+
+    let mut honest = HashMap::new();
+    honest.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(42));
+    honest.insert("x".to_string(), FieldElement::<Bn254Fr>::from_u64(42));
+    let w_ok = c2.fill_witness(&honest).expect("honest fill");
+    c2.cs
+        .verify(&w_ok)
+        .expect("honest witness out=42, x=42 must verify");
+
+    let mut forged = HashMap::new();
+    forged.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(99));
+    forged.insert("x".to_string(), FieldElement::<Bn254Fr>::from_u64(99));
+    let w_bad = c2.fill_witness(&forged).expect("forged fill");
+    assert!(
+        c2.cs.verify(&w_bad).is_err(),
+        "forged public out=99 must be rejected under new_incremental()"
+    );
+}

@@ -24,8 +24,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         if let Ok(fe) = self.eval_const_expr(full_expr) {
             return Ok(self.emit_const(fe));
         }
-        let lhs_w = structural_op_width(lhs);
-        let rhs_w = structural_op_width(rhs);
+        let lhs_w = structural_op_width::<F>(lhs);
+        let rhs_w = structural_op_width::<F>(rhs);
         let l = self.emit_expr(lhs)?;
         let r = self.emit_expr(rhs)?;
         self.emit_bitwise_binop(l, r, lhs_w, rhs_w, op)
@@ -126,11 +126,11 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
 /// accommodates any value the operand could carry, at the cost of a wider
 /// Decompose). The fallback rarely fires in practice — circom's bit-width
 /// inference pre-tightens the relevant operand variants.
-fn structural_op_width(expr: &CircuitExpr) -> u32 {
-    /// BN254 field width — conservative ceiling for unknown operands. Smaller
-    /// fields (Goldilocks, BLS12-381 Fr) all fit under this bound, so the
-    /// over-Decompose stays sound across backends.
-    const FIELD_WIDTH: u32 = 254;
+fn structural_op_width<F: FieldBackend>(expr: &CircuitExpr) -> u32 {
+    // Field-safe bit-decomposition ceiling: 2^n must be < p so bit
+    // decomposition is unique without modular wraparound (253 on BN254,
+    // 254 on BLS12-381, 63 on Goldilocks).
+    let max_field_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(1);
 
     match expr {
         CircuitExpr::Const(fc) => {
@@ -160,8 +160,20 @@ fn structural_op_width(expr: &CircuitExpr) -> u32 {
         } => 1,
         // Capture/Var/Input/Mux/BinOp/Pow/Hash/MerkleVerify/RangeCheck/
         // ArrayIndex/ArrayLen/IntDiv/IntMod/LoopVar — no inferred-width
-        // field and no general structural answer that's tighter than the
-        // field. The conservative fallback over-Decomposes but stays sound.
-        _ => FIELD_WIDTH,
+        // field; use the field's safe maximum so 2^n < p always holds.
+        _ => max_field_bits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_op_width_respects_field_safe_ceiling() {
+        let var = CircuitExpr::Var("x".to_string());
+        assert_eq!(structural_op_width::<memory::GoldilocksFr>(&var), 63);
+        assert_eq!(structural_op_width::<memory::Bn254Fr>(&var), 253);
+        assert_eq!(structural_op_width::<memory::Bls12_381Fr>(&var), 254);
     }
 }

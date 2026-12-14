@@ -14,9 +14,8 @@
 //! namespace with scalars. `compute_witness_hints_reference` in
 //! [`super::compute`] pins this equivalence in tests.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use ir_forge::types::{CircuitBinOp, ProveIR};
 use memory::{FieldBackend, FieldElement};
@@ -52,12 +51,39 @@ pub(super) struct Cx<'t, 'm, F: FieldBackend> {
 /// instead re-evaluates the substituted expression at each use site —
 /// same values, but `ACH_WITNESS_PROFILE` div counters may tally a
 /// different number of evaluations.)
+const UNRESOLVED_SLOT: u32 = u32::MAX;
+
+/// Append `_<idx>` in decimal without `core::fmt` overhead.
+#[inline]
+pub(super) fn push_underscore_u64(buf: &mut String, mut idx: u64) {
+    buf.push('_');
+    if idx < 10 {
+        buf.push((b'0' + idx as u8) as char);
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    while idx > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (idx % 10) as u8;
+        idx /= 10;
+    }
+    // SAFETY: `digits[pos..]` contains only ASCII `'0'..='9'`.
+    let s = unsafe { std::str::from_utf8_unchecked(&digits[pos..]) };
+    buf.push_str(s);
+}
+
 pub(super) struct Instance<'t, 'p, F: FieldBackend> {
     pub prefix: String,
     pub template: &'t HintTemplate,
     /// NameId -> global slot, resolved lazily, at most once per name.
-    pub resolve: RefCell<Vec<Option<u32>>>,
-    pub subs: FxHashMap<String, SubBinding<F>>,
+    /// `UNRESOLVED_SLOT` (`u32::MAX`) marks unresolved slots in 4 bytes/entry
+    /// without `RefCell` dynamic borrow checks.
+    pub resolve: Vec<Cell<u32>>,
+    /// Parameter substitutions in call order; lookups scan in reverse so
+    /// duplicate parameter names preserve last-write-wins semantics without
+    /// allocating a per-call `FxHashMap` or cloning parameter name `String`s.
+    pub subs: Vec<(&'t str, SubBinding<F>)>,
     pub parent: Option<&'p Instance<'t, 'p, F>>,
 }
 
@@ -72,16 +98,24 @@ impl<'t, 'p, F: FieldBackend> Instance<'t, 'p, F> {
     fn new(
         prefix: String,
         template: &'t HintTemplate,
-        subs: FxHashMap<String, SubBinding<F>>,
+        subs: Vec<(&'t str, SubBinding<F>)>,
         parent: Option<&'p Instance<'t, 'p, F>>,
     ) -> Self {
         Self {
             prefix,
             template,
-            resolve: RefCell::new(vec![None; template.names.len()]),
+            resolve: vec![Cell::new(UNRESOLVED_SLOT); template.names.len()],
             subs,
             parent,
         }
+    }
+
+    #[inline]
+    pub(super) fn lookup_sub(&self, name: &str) -> Option<&SubBinding<F>> {
+        self.subs
+            .iter()
+            .rev()
+            .find_map(|(k, v)| (*k == name).then_some(v))
     }
 }
 
@@ -103,8 +137,9 @@ pub(super) fn resolve<F: FieldBackend>(
     inst: &Instance<'_, '_, F>,
     cx: &mut Cx<'_, '_, F>,
 ) -> u32 {
-    if let Some(s) = inst.resolve.borrow()[nid as usize] {
-        return s;
+    let cached = inst.resolve[nid as usize].get();
+    if cached != UNRESOLVED_SLOT {
+        return cached;
     }
     qualify_into(
         &mut cx.scratch,
@@ -112,7 +147,7 @@ pub(super) fn resolve<F: FieldBackend>(
         &inst.template.names[nid as usize],
     );
     let s = cx.env.slot(&cx.scratch);
-    inst.resolve.borrow_mut()[nid as usize] = Some(s);
+    inst.resolve[nid as usize].set(s);
     s
 }
 
@@ -137,7 +172,7 @@ pub(super) fn compute_via_templates_fx<F: FieldBackend>(
     compute_via_templates_env(prove_ir, inputs, captures, memo).map(SlotEnv::materialize_fx)
 }
 
-fn compute_via_templates_env<F: FieldBackend>(
+pub(super) fn compute_via_templates_env<F: FieldBackend>(
     prove_ir: &ProveIR,
     inputs: &HashMap<String, FieldElement<F>>,
     captures: &HashMap<String, u64>,
@@ -172,7 +207,7 @@ fn compute_via_templates_env<F: FieldBackend>(
         signal_scratch: Vec::new(),
         slot_scratch: Vec::new(),
     };
-    let top_inst = Instance::new(String::new(), &top, FxHashMap::default(), None);
+    let top_inst = Instance::new(String::new(), &top, Vec::new(), None);
     replay_ops(&top.ops, &top_inst, &mut cx)?;
     Ok(cx.env)
 }
@@ -207,7 +242,7 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                         &inst.prefix,
                         &inst.template.names[*array as usize],
                     );
-                    let _ = write!(cx.scratch, "_{idx}");
+                    push_underscore_u64(&mut cx.scratch, idx);
                     let slot = cx.env.slot(&cx.scratch);
                     cx.env.set(slot, val);
                 }
@@ -220,7 +255,7 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                             &inst.prefix,
                             &inst.template.names[*name as usize],
                         );
-                        let _ = write!(cx.scratch, "_{i}");
+                        push_underscore_u64(&mut cx.scratch, i as u64);
                         let slot = cx.env.slot(&cx.scratch);
                         cx.env.set(slot, val);
                     }
@@ -325,13 +360,10 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                     &inst.template.names[*comp_name as usize],
                 );
                 let child_prefix = cx.scratch.clone();
-                // Last write wins on duplicate param names, matching
-                // the reference walk's HashMap collect.
-                let mut subs: FxHashMap<String, SubBinding<F>> =
-                    FxHashMap::with_capacity_and_hasher(param_subs.len(), Default::default());
+                let mut subs: Vec<(&'t str, SubBinding<F>)> = Vec::with_capacity(param_subs.len());
                 for (param, expr) in param_subs {
                     let value = eval(*expr, inst, cx);
-                    subs.insert(param.clone(), SubBinding { expr: *expr, value });
+                    subs.push((param.as_str(), SubBinding { expr: *expr, value }));
                 }
                 let child = Instance::new(child_prefix, template, subs, Some(inst));
                 replay_ops(&template.ops, &child, cx)?;
@@ -353,7 +385,7 @@ fn resolve_range<F: FieldBackend>(
         TRange::Literal { start, end } => (Some(*start), Some(*end)),
         TRange::WithCapture { start, cap } => {
             let cap_name = &inst.template.names[*cap as usize];
-            let end = match (inst.subs.get(cap_name.as_str()), inst.parent) {
+            let end = match (inst.lookup_sub(cap_name.as_str()), inst.parent) {
                 (Some(binding), Some(parent)) => {
                     match &parent.template.exprs[binding.expr as usize] {
                         // A constant argument folds the range to a
@@ -407,7 +439,7 @@ pub(super) fn const_eval<F: FieldBackend>(
         TExpr::Const(fc) => fc.to_u64(),
         TExpr::Capture(nid) => {
             let name = &inst.template.names[*nid as usize];
-            match (inst.subs.get(name.as_str()), inst.parent) {
+            match (inst.lookup_sub(name.as_str()), inst.parent) {
                 (Some(binding), Some(parent)) => const_eval(binding.expr, parent, cx),
                 _ => captures_lookup(inst, name, cx),
             }

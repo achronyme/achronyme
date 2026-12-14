@@ -14,12 +14,28 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         &self,
         expr: &CircuitExpr,
     ) -> Result<u64, ProveIrError> {
-        let fe = self.eval_const_expr(expr)?;
+        self.eval_const_expr_u64_at(self.active_depth, expr)
+    }
+
+    fn eval_const_expr_u64_at(
+        &self,
+        depth: usize,
+        expr: &CircuitExpr,
+    ) -> Result<u64, ProveIrError> {
+        let fe = self.eval_const_expr_at(depth, expr)?;
         fe_to_u64(&fe, "<expr>")
     }
 
     pub(in crate::instantiate) fn eval_const_expr(
         &self,
+        expr: &CircuitExpr,
+    ) -> Result<FieldElement<F>, ProveIrError> {
+        self.eval_const_expr_at(self.active_depth, expr)
+    }
+
+    pub(in crate::instantiate) fn eval_const_expr_at(
+        &self,
+        depth: usize,
         expr: &CircuitExpr,
     ) -> Result<FieldElement<F>, ProveIrError> {
         match expr {
@@ -38,8 +54,13 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     })
             }
             CircuitExpr::Capture(name) => {
+                if let Some((parent_depth, sub_expr)) = self.lookup_param_sub_at(depth, name) {
+                    return self.eval_const_expr_at(parent_depth, sub_expr);
+                }
+                let full = self.qualify_full_name_at(depth, name);
                 self.captures
-                    .get(name)
+                    .get(&full)
+                    .or_else(|| self.captures.get(name))
                     .copied()
                     .ok_or_else(|| ProveIrError::UnsupportedOperation {
                         description: format!(
@@ -49,8 +70,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     })
             }
             CircuitExpr::BinOp { op, lhs, rhs } => {
-                let l = self.eval_const_expr(lhs)?;
-                let r = self.eval_const_expr(rhs)?;
+                let l = self.eval_const_expr_at(depth, lhs)?;
+                let r = self.eval_const_expr_at(depth, rhs)?;
                 match op {
                     CircuitBinOp::Add => Ok(l.add(&r)),
                     CircuitBinOp::Sub => Ok(l.sub(&r)),
@@ -64,25 +85,18 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 }
             }
             CircuitExpr::UnaryOp { op, operand } => {
-                let v = self.eval_const_expr(operand)?;
+                let v = self.eval_const_expr_at(depth, operand)?;
                 match op {
                     CircuitUnaryOp::Neg => Ok(v.neg()),
-                    CircuitUnaryOp::Not => {
-                        // Logical NOT on 0/1: 1 - v. For non-bool values
-                        // circom treats this as (v == 0).
-                        Ok(if v.is_zero() {
-                            FieldElement::<F>::one()
-                        } else {
-                            FieldElement::<F>::zero()
-                        })
-                    }
+                    CircuitUnaryOp::Not => Ok(if v.is_zero() {
+                        FieldElement::<F>::one()
+                    } else {
+                        FieldElement::<F>::zero()
+                    }),
                 }
             }
             CircuitExpr::Var(name) | CircuitExpr::Input(name) => {
-                // Look up the variable in the env — if it's a scalar SSA var
-                // that was defined as a Const (e.g., loop variable after unroll),
-                // extract its value via the const_values cache.
-                if let Some(InstEnvValue::Scalar(ssa)) = self.env.get(name) {
+                if let Some(InstEnvValue::Scalar(ssa)) = self.env_get_at(depth, name) {
                     if let Some(value) = self.const_value_of(*ssa) {
                         return Ok(value);
                     }
@@ -94,14 +108,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     span: None,
                 })
             }
-            // Integer-semantic ops: evaluate as u64 arithmetic, return as
-            // field element. Circomlib's rotation / shift templates
-            // (e.g. `RotR(n, r)`, `ShR(n, r)`) produce `(i+r) % n` and
-            // `i + r` on loop vars + captures — both must fold here so
-            // the downstream signal-array index resolves to a literal.
             CircuitExpr::IntDiv { lhs, rhs, .. } => {
-                let l = self.eval_const_expr_u64(lhs)?;
-                let r = self.eval_const_expr_u64(rhs)?;
+                let l = self.eval_const_expr_u64_at(depth, lhs)?;
+                let r = self.eval_const_expr_u64_at(depth, rhs)?;
                 if r == 0 {
                     return Err(ProveIrError::UnsupportedOperation {
                         description: "integer division by zero in constant expression".into(),
@@ -111,8 +120,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 Ok(FieldElement::<F>::from_u64(l / r))
             }
             CircuitExpr::IntMod { lhs, rhs, .. } => {
-                let l = self.eval_const_expr_u64(lhs)?;
-                let r = self.eval_const_expr_u64(rhs)?;
+                let l = self.eval_const_expr_u64_at(depth, lhs)?;
+                let r = self.eval_const_expr_u64_at(depth, rhs)?;
                 if r == 0 {
                     return Err(ProveIrError::UnsupportedOperation {
                         description: "modulo by zero in constant expression".into(),
@@ -122,22 +131,22 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 Ok(FieldElement::<F>::from_u64(l % r))
             }
             CircuitExpr::BitAnd { lhs, rhs, .. } => {
-                let l = self.eval_const_expr_u64(lhs)?;
-                let r = self.eval_const_expr_u64(rhs)?;
+                let l = self.eval_const_expr_u64_at(depth, lhs)?;
+                let r = self.eval_const_expr_u64_at(depth, rhs)?;
                 Ok(FieldElement::<F>::from_u64(l & r))
             }
             CircuitExpr::BitOr { lhs, rhs, .. } => {
-                let l = self.eval_const_expr_u64(lhs)?;
-                let r = self.eval_const_expr_u64(rhs)?;
+                let l = self.eval_const_expr_u64_at(depth, lhs)?;
+                let r = self.eval_const_expr_u64_at(depth, rhs)?;
                 Ok(FieldElement::<F>::from_u64(l | r))
             }
             CircuitExpr::BitXor { lhs, rhs, .. } => {
-                let l = self.eval_const_expr_u64(lhs)?;
-                let r = self.eval_const_expr_u64(rhs)?;
+                let l = self.eval_const_expr_u64_at(depth, lhs)?;
+                let r = self.eval_const_expr_u64_at(depth, rhs)?;
                 Ok(FieldElement::<F>::from_u64(l ^ r))
             }
             CircuitExpr::BitNot { operand, num_bits } => {
-                let v = self.eval_const_expr_u64(operand)?;
+                let v = self.eval_const_expr_u64_at(depth, operand)?;
                 let mask = if *num_bits >= 64 {
                     u64::MAX
                 } else {
@@ -146,15 +155,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 Ok(FieldElement::<F>::from_u64((!v) & mask))
             }
             CircuitExpr::ShiftL { operand, shift, .. } => {
-                // `x << s` is `x * 2^s` in the field. Use `FieldElement::pow`
-                // so shifts >= 64 (e.g. circomlib's `LessThan(64)` computing
-                // `1 << 64`) don't collapse to 0 via `u64::checked_shl`.
-                // BN254 is 254-bit so `2^s` for `s <= 253` is always a
-                // valid field element; shifts larger than that overflow
-                // the field and we bail out explicitly rather than
-                // silently wrap.
-                let op_val = self.eval_const_expr(operand)?;
-                let shift_val = self.eval_const_expr_u64(shift)?;
+                let op_val = self.eval_const_expr_at(depth, operand)?;
+                let shift_val = self.eval_const_expr_u64_at(depth, shift)?;
                 if shift_val >= 254 {
                     return Err(ProveIrError::UnsupportedOperation {
                         description: format!(
@@ -168,8 +170,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 Ok(op_val.mul(&two_to_s))
             }
             CircuitExpr::ShiftR { operand, shift, .. } => {
-                let op_val = self.eval_const_expr_u64(operand)?;
-                let shift_val = self.eval_const_expr_u64(shift)?;
+                let op_val = self.eval_const_expr_u64_at(depth, operand)?;
+                let shift_val = self.eval_const_expr_u64_at(depth, shift)?;
                 let result = if shift_val >= 64 {
                     0
                 } else {
@@ -178,10 +180,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 Ok(FieldElement::<F>::from_u64(result))
             }
             CircuitExpr::Pow { base, exp } => {
-                let b = self.eval_const_expr(base)?;
+                let b = self.eval_const_expr_at(depth, base)?;
                 Ok(b.pow(&[*exp, 0, 0, 0]))
             }
-            CircuitExpr::ArrayLen(name) => match self.env.get(name) {
+            CircuitExpr::ArrayLen(name) => match self.env_get_at(depth, name) {
                 Some(InstEnvValue::Array(elems)) => {
                     Ok(FieldElement::<F>::from_u64(elems.len() as u64))
                 }
@@ -191,8 +193,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 }),
             },
             CircuitExpr::ArrayIndex { array, index } => {
-                let idx = fe_to_usize(&self.eval_const_expr(index)?, array)?;
-                match self.env.get(array) {
+                let idx = fe_to_usize(&self.eval_const_expr_at(depth, index)?, array)?;
+                match self.env_get_at(depth, array) {
                     Some(InstEnvValue::Array(elems)) => {
                         let ssa = elems.get(idx).copied().ok_or_else(|| {
                             ProveIrError::IndexOutOfBounds {
@@ -217,21 +219,16 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 }
             }
             CircuitExpr::Comparison { op, lhs, rhs } => {
-                let l = self.eval_const_expr(lhs)?;
-                let r = self.eval_const_expr(rhs)?;
-                let (ok, descr): (bool, &str) = match op {
-                    CircuitCmpOp::Eq => (l == r, "=="),
-                    CircuitCmpOp::Neq => (l != r, "!="),
-                    // Ordering on field elements is treated as u64-signed
-                    // for small captures (loop bounds, array sizes). This
-                    // matches the sign of values template authors actually
-                    // use in const contexts.
-                    CircuitCmpOp::Lt => (fe_to_u64(&l, "<")? < fe_to_u64(&r, "<")?, "<"),
-                    CircuitCmpOp::Le => (fe_to_u64(&l, "<=")? <= fe_to_u64(&r, "<=")?, "<="),
-                    CircuitCmpOp::Gt => (fe_to_u64(&l, ">")? > fe_to_u64(&r, ">")?, ">"),
-                    CircuitCmpOp::Ge => (fe_to_u64(&l, ">=")? >= fe_to_u64(&r, ">=")?, ">="),
+                let l = self.eval_const_expr_at(depth, lhs)?;
+                let r = self.eval_const_expr_at(depth, rhs)?;
+                let ok = match op {
+                    CircuitCmpOp::Eq => l == r,
+                    CircuitCmpOp::Neq => l != r,
+                    CircuitCmpOp::Lt => fe_to_u64(&l, "<")? < fe_to_u64(&r, "<")?,
+                    CircuitCmpOp::Le => fe_to_u64(&l, "<=")? <= fe_to_u64(&r, "<=")?,
+                    CircuitCmpOp::Gt => fe_to_u64(&l, ">")? > fe_to_u64(&r, ">")?,
+                    CircuitCmpOp::Ge => fe_to_u64(&l, ">=")? >= fe_to_u64(&r, ">=")?,
                 };
-                let _ = descr;
                 Ok(if ok {
                     FieldElement::<F>::one()
                 } else {
@@ -239,8 +236,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 })
             }
             CircuitExpr::BoolOp { op, lhs, rhs } => {
-                let l = self.eval_const_expr(lhs)?;
-                let r = self.eval_const_expr(rhs)?;
+                let l = self.eval_const_expr_at(depth, lhs)?;
+                let r = self.eval_const_expr_at(depth, rhs)?;
                 let lb = !l.is_zero();
                 let rb = !r.is_zero();
                 let out = match op {
@@ -258,18 +255,13 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 if_true,
                 if_false,
             } => {
-                let c = self.eval_const_expr(cond)?;
+                let c = self.eval_const_expr_at(depth, cond)?;
                 if !c.is_zero() {
-                    self.eval_const_expr(if_true)
+                    self.eval_const_expr_at(depth, if_true)
                 } else {
-                    self.eval_const_expr(if_false)
+                    self.eval_const_expr_at(depth, if_false)
                 }
             }
-            // Nodes below emit gadgets (hash, merkle, range) or cannot
-            // appear in const position. Failing here tells the caller
-            // to fall back to emit + extract_const_index, which is the
-            // correct behaviour when the expression genuinely depends
-            // on a runtime signal.
             CircuitExpr::PoseidonHash { .. }
             | CircuitExpr::PoseidonMany(_)
             | CircuitExpr::RangeCheck { .. }

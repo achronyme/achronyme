@@ -450,7 +450,7 @@ impl DirectInternState {
                 self.bind(result, op);
             }
             Instruction::Decompose {
-                result: _,
+                result,
                 bit_results,
                 operand,
                 num_bits,
@@ -468,9 +468,8 @@ impl DirectInternState {
                     operand: op,
                     num_bits,
                 });
-                // The walker binds only the bit results; the aggregate
-                // `result` var is unreadable downstream on the cable
-                // and stays unreadable here.
+                // Result aliases operand, mirroring RangeCheck and Walker.
+                self.bind(result, op);
                 for (ssa, id) in bit_results.into_iter().zip(bits) {
                     self.bind(ssa, id);
                 }

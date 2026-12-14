@@ -30,17 +30,24 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
+use diagnostics::SpanRange;
 use ir_forge::instantiate::LysisSinkBundle;
 use ir_forge::lysis_bridge::{instruction_from_kind_owned, ssa_var_from_node_id};
 use ir_forge::lysis_materialize::materialize_interner;
-use lysis::intern::{EmissionEvent, NodeInterner, NodeKey};
-use memory::FieldBackend;
+use lysis::intern::{
+    EmissionEvent, EmissionEventRef, IntoEmissionEvents, NodeInterner, NodeKey, SideEffect,
+};
+use memory::{FieldBackend, FieldElement};
+use rustc_hash::FxHashMap;
 
 use crate::passes::dense::DenseVarSet;
+use crate::passes::taint::TaintWarning;
 use crate::passes::OptimizeStats;
-use crate::types::{Instruction, IrProgram};
+use crate::types::{Instruction, IrProgram, SsaVar, Visibility};
 
-/// Result of the fused pipeline.
+/// Result of the fused pipeline (materialized `IrProgram<F>`).
 pub struct FusedOutcome<F: FieldBackend> {
     /// The optimized program (post const-fold / bound-inference /
     /// taut-filter / DCE), metadata maps carried over from the bundle.
@@ -56,12 +63,409 @@ pub struct FusedOutcome<F: FieldBackend> {
     pub proven_booleans: Option<DenseVarSet>,
 }
 
+/// Streaming result of the fused pipeline: avoids allocating the
+/// post-optimize `Vec<Instruction<F>>` (~588 MiB on large circuits) by
+/// yielding instructions directly out of the consumed [`NodeInterner<F>`]
+/// into downstream consumers such as `R1CSCompiler::compile_instructions`.
+pub struct FusedStreamOutcome<F: FieldBackend> {
+    pub stream: FusedInstructionStream<F>,
+    pub stats: OptimizeStats,
+    pub used_fallback: bool,
+    pub proven_booleans: Option<DenseVarSet>,
+}
+
+/// Post-optimize instruction stream backed either by the live eager
+/// [`NodeInterner<F>`] plus compact pass overlays (fused fast path) or by a
+/// materialized [`IrProgram<F>`] (reference fallback path).
+pub enum FusedInstructionStream<F: FieldBackend> {
+    Fused {
+        interner: Box<NodeInterner<F>>,
+        dead: Vec<bool>,
+        taut: Vec<bool>,
+        folded: FxHashMap<u32, FieldElement<F>>,
+        rewrites: FxHashMap<u32, u32>,
+        event_count: usize,
+        total_after: usize,
+        watermark: u64,
+        next_var: u64,
+        var_names: HashMap<SsaVar, String>,
+        var_spans: HashMap<SsaVar, SpanRange>,
+        input_spans: HashMap<String, SpanRange>,
+    },
+    Fallback(IrProgram<F>),
+}
+
+/// Owned single-pass iterator over the post-optimize instruction stream.
+pub enum FusedInstructionIter<F: FieldBackend> {
+    Fused {
+        events: std::iter::Enumerate<IntoEmissionEvents<F>>,
+        dead: Vec<bool>,
+        taut: Vec<bool>,
+        folded: FxHashMap<u32, FieldElement<F>>,
+        rewrites: FxHashMap<u32, u32>,
+    },
+    Fallback(std::vec::IntoIter<Instruction<F>>),
+}
+
+impl<F: FieldBackend> Iterator for FusedInstructionIter<F> {
+    type Item = Instruction<F>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Fallback(iter) => iter.next(),
+            Self::Fused {
+                events,
+                dead,
+                taut,
+                folded,
+                rewrites,
+            } => {
+                for (e, event) in events.by_ref() {
+                    if dead[e] || taut[e] {
+                        continue;
+                    }
+                    let e32 = e as u32;
+                    return Some(match event {
+                        EmissionEvent::Pure { id, key } => {
+                            let result = ssa_var_from_node_id(id);
+                            if let Some(&value) = folded.get(&e32) {
+                                Instruction::Const { result, value }
+                            } else if let Some(&bitwidth) = rewrites.get(&e32) {
+                                match key {
+                                    NodeKey::IsLt(lhs, rhs) => Instruction::IsLtBounded {
+                                        result,
+                                        lhs: ssa_var_from_node_id(lhs),
+                                        rhs: ssa_var_from_node_id(rhs),
+                                        bitwidth,
+                                    },
+                                    NodeKey::IsLe(lhs, rhs) => Instruction::IsLeBounded {
+                                        result,
+                                        lhs: ssa_var_from_node_id(lhs),
+                                        rhs: ssa_var_from_node_id(rhs),
+                                        bitwidth,
+                                    },
+                                    _ => instruction_from_kind_owned(key.into_instruction(id)),
+                                }
+                            } else {
+                                instruction_from_kind_owned(key.into_instruction(id))
+                            }
+                        }
+                        EmissionEvent::Effect(eff) => {
+                            instruction_from_kind_owned(eff.into_instruction::<F>())
+                        }
+                    });
+                }
+                None
+            }
+        }
+    }
+}
+
+impl<F: FieldBackend> FusedInstructionStream<F> {
+    /// Look up an SSA variable name if metadata was retained.
+    pub fn get_name(&self, var: SsaVar) -> Option<&str> {
+        match self {
+            Self::Fused { var_names, .. } => var_names.get(&var).map(String::as_str),
+            Self::Fallback(program) => program.get_name(var),
+        }
+    }
+
+    /// Compute the proven-boolean dense bitset when `FusedStreamOutcome::proven_booleans`
+    /// is `None` (i.e. on the fallback path).
+    pub fn compute_proven_boolean_dense(&self) -> DenseVarSet {
+        match self {
+            Self::Fallback(program) => {
+                crate::passes::bool_prop::compute_proven_boolean_dense(program)
+            }
+            Self::Fused { .. } => unreachable!(
+                "FusedInstructionStream::Fused always populates FusedStreamOutcome::proven_booleans"
+            ),
+        }
+    }
+
+    /// Run under-constrained / unused input analysis directly on the stream
+    /// without materializing `Vec<Instruction<F>>`. Produces the exact same
+    /// `Vec<TaintWarning>` in the same order as `crate::passes::analyze`.
+    pub fn taint_warnings(&self) -> Vec<TaintWarning> {
+        match self {
+            Self::Fallback(program) => crate::passes::analyze(program),
+            Self::Fused {
+                interner,
+                dead,
+                taut,
+                folded,
+                event_count,
+                watermark,
+                next_var,
+                input_spans,
+                ..
+            } => {
+                let cap = (*watermark).max(*next_var) as usize;
+                let mut inputs: Vec<(SsaVar, String, Visibility)> = Vec::new();
+                let mut used_vars = DenseVarSet::with_capacity(cap);
+                let mut constrained_vars = DenseVarSet::with_capacity(cap);
+
+                let events = interner
+                    .emission_events()
+                    .expect("FusedInstructionStream::Fused always holds an eager interner");
+                for (e, event) in events.enumerate() {
+                    if dead[e] || taut[e] {
+                        continue;
+                    }
+                    let e32 = e as u32;
+                    match event {
+                        EmissionEventRef::Pure { key, .. } => {
+                            if folded.contains_key(&e32) {
+                                continue;
+                            }
+                            scan::for_each_key_operand(key, |v| {
+                                used_vars.insert(SsaVar(v));
+                            });
+                        }
+                        EmissionEventRef::Effect(eff) => match eff {
+                            SideEffect::Input {
+                                output,
+                                name,
+                                visibility,
+                            } => {
+                                let vis = match visibility {
+                                    lysis::intern::Visibility::Public => Visibility::Public,
+                                    lysis::intern::Visibility::Witness => Visibility::Witness,
+                                };
+                                inputs.push((ssa_var_from_node_id(*output), name.clone(), vis));
+                            }
+                            SideEffect::AssertEq { lhs, rhs, .. } => {
+                                let l = ssa_var_from_node_id(*lhs);
+                                let r = ssa_var_from_node_id(*rhs);
+                                used_vars.insert(l);
+                                used_vars.insert(r);
+                                constrained_vars.insert(l);
+                                constrained_vars.insert(r);
+                            }
+                            SideEffect::RangeCheck { operand, .. }
+                            | SideEffect::Assert { operand, .. }
+                            | SideEffect::Decompose { operand, .. } => {
+                                let op = ssa_var_from_node_id(*operand);
+                                used_vars.insert(op);
+                                constrained_vars.insert(op);
+                            }
+                            SideEffect::WitnessCall(call) => {
+                                for &inp in &call.inputs {
+                                    used_vars.insert(ssa_var_from_node_id(inp));
+                                }
+                            }
+                        },
+                    }
+                }
+
+                // Backwards fixpoint propagation matching `taint::propagate_constrained`.
+                loop {
+                    let mut changed = false;
+                    for e in (0..*event_count).rev() {
+                        if dead[e] || taut[e] {
+                            continue;
+                        }
+                        let e32 = e as u32;
+                        let Some(ev) = interner.emission_event_at(e) else {
+                            continue;
+                        };
+                        match ev {
+                            EmissionEventRef::Pure { id, key } => {
+                                if folded.contains_key(&e32) {
+                                    continue;
+                                }
+                                if constrained_vars.contains(ssa_var_from_node_id(id)) {
+                                    scan::for_each_key_operand(key, |op| {
+                                        if constrained_vars.insert(SsaVar(op)) {
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                            }
+                            EmissionEventRef::Effect(eff) => match eff {
+                                SideEffect::Input { .. } => {}
+                                SideEffect::AssertEq {
+                                    result, lhs, rhs, ..
+                                } => {
+                                    if constrained_vars.contains(ssa_var_from_node_id(*result)) {
+                                        if constrained_vars.insert(ssa_var_from_node_id(*lhs)) {
+                                            changed = true;
+                                        }
+                                        if constrained_vars.insert(ssa_var_from_node_id(*rhs)) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                SideEffect::RangeCheck {
+                                    result, operand, ..
+                                }
+                                | SideEffect::Assert {
+                                    result, operand, ..
+                                }
+                                | SideEffect::Decompose {
+                                    result, operand, ..
+                                } => {
+                                    if constrained_vars.contains(ssa_var_from_node_id(*result))
+                                        && constrained_vars.insert(ssa_var_from_node_id(*operand))
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                                SideEffect::WitnessCall(call) => {
+                                    if let Some(&first_out) = call.outputs.first() {
+                                        if constrained_vars
+                                            .contains(ssa_var_from_node_id(first_out))
+                                        {
+                                            for &inp in &call.inputs {
+                                                if constrained_vars
+                                                    .insert(ssa_var_from_node_id(inp))
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    // Monotonicity shortcut: `taint_warnings` only inspects
+                    // `inputs`. Once every used input is already constrained,
+                    // no subsequent pass can change any warning.
+                    if inputs
+                        .iter()
+                        .all(|(v, ..)| !used_vars.contains(*v) || constrained_vars.contains(*v))
+                    {
+                        break;
+                    }
+                }
+
+                let mut warnings = Vec::new();
+                for (var, name, visibility) in inputs {
+                    let span = input_spans.get(&name).cloned();
+                    if !used_vars.contains(var) {
+                        warnings.push(TaintWarning::UnusedInput {
+                            name,
+                            var,
+                            visibility,
+                            span,
+                        });
+                    } else if !constrained_vars.contains(var) {
+                        warnings.push(TaintWarning::UnderConstrained {
+                            name,
+                            var,
+                            visibility,
+                            span,
+                        });
+                    }
+                }
+                warnings
+            }
+        }
+    }
+
+    /// Consume the stream into a single-pass owned instruction iterator.
+    /// On the fused path, `interner.into_emission_events()` immediately drops
+    /// the hash-consing lookup table before iteration begins.
+    pub fn into_instructions(self) -> FusedInstructionIter<F> {
+        match self {
+            Self::Fallback(program) => {
+                FusedInstructionIter::Fallback(program.instructions.into_iter())
+            }
+            Self::Fused {
+                interner,
+                dead,
+                taut,
+                folded,
+                rewrites,
+                ..
+            } => {
+                let events = interner
+                    .into_emission_events()
+                    .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
+                    .enumerate();
+                FusedInstructionIter::Fused {
+                    events,
+                    dead,
+                    taut,
+                    folded,
+                    rewrites,
+                }
+            }
+        }
+    }
+
+    /// Materialize the stream into an [`IrProgram<F>`].
+    pub fn into_program(self) -> IrProgram<F> {
+        match self {
+            Self::Fallback(program) => program,
+            Self::Fused {
+                interner,
+                dead,
+                taut,
+                folded,
+                rewrites,
+                total_after,
+                watermark,
+                next_var,
+                var_names,
+                var_spans,
+                input_spans,
+                ..
+            } => {
+                let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
+                let events = interner
+                    .into_emission_events()
+                    .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
+                    .enumerate();
+                let iter = FusedInstructionIter::Fused {
+                    events,
+                    dead,
+                    taut,
+                    folded,
+                    rewrites,
+                };
+                instructions.extend(iter);
+                let mut program = IrProgram::<F>::new();
+                program.set_instructions(instructions);
+                program.set_next_var(watermark.max(next_var));
+                program.var_names = var_names;
+                program.var_spans = var_spans;
+                program.input_spans = input_spans;
+                program
+            }
+        }
+    }
+}
+
 /// Optimize a lean instantiate sink without materializing the
 /// unoptimized instruction Vec. See the module docs for the output
 /// contract; `bundle.next_var` must be the walk counter (the entry
 /// applies the `ssa_watermark(..).max(next_var)` reassembly formula
 /// internally, mirroring the materializing entries).
 pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedOutcome<F> {
+    let FusedStreamOutcome {
+        stream,
+        stats,
+        used_fallback,
+        proven_booleans,
+    } = optimize_lean_sink_streaming(bundle);
+    FusedOutcome {
+        program: stream.into_program(),
+        stats,
+        used_fallback,
+        proven_booleans,
+    }
+}
+
+/// Streaming variant of [`optimize_lean_sink`] that never materializes the
+/// post-optimize `Vec<Instruction<F>>` on the fused fast path.
+pub fn optimize_lean_sink_streaming<F: FieldBackend>(
+    bundle: LysisSinkBundle<F>,
+) -> FusedStreamOutcome<F> {
     let LysisSinkBundle {
         sink,
         next_var,
@@ -72,7 +476,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
     } = bundle;
     let interner = sink.into_interner();
     if !interner.is_eager() {
-        return reference_fallback(
+        return reference_fallback_stream(
             interner,
             next_var,
             (var_names, var_types, var_spans, input_spans),
@@ -81,7 +485,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
     let mut scan = match scan::scan(&interner) {
         Ok(scan) => scan,
         Err(_) => {
-            return reference_fallback(
+            return reference_fallback_stream(
                 interner,
                 next_var,
                 (var_names, var_types, var_spans, input_spans),
@@ -102,7 +506,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
         })
     });
     if rewrite_collides {
-        return reference_fallback(
+        return reference_fallback_stream(
             interner,
             next_var,
             (var_names, var_types, var_spans, input_spans),
@@ -111,9 +515,8 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 
     let (dead, dead_count) = dce::liveness(&interner, &mut scan);
 
-    // Release scan buffers no longer read by materialization BEFORE reserving
-    // the output `Vec<Instruction<F>>` so dead analysis tables do not coexist
-    // with the materialized program peak.
+    // Release scan buffers no longer read downstream immediately so dead
+    // analysis tables never coexist with backend emission.
     let total_before = scan.event_count;
     let taut_count = scan.taut_count;
     let watermark = scan.watermark;
@@ -124,72 +527,29 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
     drop(scan.range_bounds);
     drop(scan.cmps);
     drop(scan.bounded_keys);
+    drop(scan.post_fold_zero);
+    drop(scan.post_fold_one);
+    drop(scan.asserteq_pairs);
 
-    let total_after = total_before - taut_count - dead_count;
-    let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
+    // Mirror post-DCE proven-boolean pruning (dead pure nodes are absent from
+    // the post-optimize program, so `compute_proven_boolean_dense` won't see
+    // them).
     let mut proven_booleans = facts.booleans;
-    let events = interner
-        .into_emission_events()
-        .unwrap_or_else(|_| unreachable!("eager-mode checked above"));
-    for (e, event) in events.enumerate() {
-        if dead[e] || taut[e] {
-            if dead[e] {
-                if let EmissionEvent::Pure { id, .. } = event {
+    if dead_count > 0 {
+        for (e, &is_dead) in dead.iter().enumerate() {
+            if is_dead {
+                if let Some(EmissionEventRef::Pure { id, .. }) = interner.emission_event_at(e) {
                     proven_booleans.remove(ssa_var_from_node_id(id));
                 }
-            }
-            continue;
-        }
-        let e32 = e as u32;
-        match event {
-            EmissionEvent::Pure { id, key } => {
-                let result = ssa_var_from_node_id(id);
-                if let Some(&value) = folded.get(&e32) {
-                    instructions.push(Instruction::Const { result, value });
-                    continue;
-                }
-                if let Some(&bitwidth) = facts.rewrites.get(&e32) {
-                    match key {
-                        NodeKey::IsLt(lhs, rhs) => {
-                            instructions.push(Instruction::IsLtBounded {
-                                result,
-                                lhs: ssa_var_from_node_id(lhs),
-                                rhs: ssa_var_from_node_id(rhs),
-                                bitwidth,
-                            });
-                            continue;
-                        }
-                        NodeKey::IsLe(lhs, rhs) => {
-                            instructions.push(Instruction::IsLeBounded {
-                                result,
-                                lhs: ssa_var_from_node_id(lhs),
-                                rhs: ssa_var_from_node_id(rhs),
-                                bitwidth,
-                            });
-                            continue;
-                        }
-                        // Rewrite sites are only ever IsLt/IsLe.
-                        _ => {}
-                    }
-                }
-                instructions.push(instruction_from_kind_owned(key.into_instruction(id)));
-            }
-            EmissionEvent::Effect(eff) => {
-                instructions.push(instruction_from_kind_owned(eff.into_instruction::<F>()));
             }
         }
     }
 
-    let mut program = IrProgram::<F>::new();
-    program.set_instructions(instructions);
-    program.set_next_var(watermark.max(next_var));
-    program.var_names = var_names;
     // Post-Lysis SSA vars are renumbered by the interner; never attach
-    // pre-interner `var_types` onto the renumbered `IrProgram`.
+    // pre-interner `var_types` onto the renumbered stream/program.
     let _ = var_types;
-    program.var_spans = var_spans;
-    program.input_spans = input_spans;
 
+    let total_after = total_before - taut_count - dead_count;
     let stats = OptimizeStats {
         total_before,
         const_fold_converted: folded.len(),
@@ -201,8 +561,21 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
         bit_pattern_bounds: facts.bit_bounds,
         bit_pattern_booleans: facts.booleans_detected,
     };
-    FusedOutcome {
-        program,
+    FusedStreamOutcome {
+        stream: FusedInstructionStream::Fused {
+            interner: Box::new(interner),
+            dead,
+            taut,
+            folded,
+            rewrites: facts.rewrites,
+            event_count: total_before,
+            total_after,
+            watermark,
+            next_var,
+            var_names,
+            var_spans,
+            input_spans,
+        },
         stats,
         used_fallback: false,
         proven_booleans: Some(proven_booleans),
@@ -219,11 +592,11 @@ type MetadataMaps = (
 /// The reference path: materialize the interner and run the standard
 /// pass pipeline. Used for streams the fused fast path refuses; its
 /// output IS the spec, so equality is by construction.
-fn reference_fallback<F: FieldBackend>(
+fn reference_fallback_stream<F: FieldBackend>(
     interner: NodeInterner<F>,
     next_var: u64,
     (var_names, var_types, var_spans, input_spans): MetadataMaps,
-) -> FusedOutcome<F> {
+) -> FusedStreamOutcome<F> {
     let instructions = materialize_interner(interner);
     // Mirror of the reassembly watermark formula used by the
     // materializing instantiate entries.
@@ -244,8 +617,8 @@ fn reference_fallback<F: FieldBackend>(
     program.var_spans = var_spans;
     program.input_spans = input_spans;
     let stats = crate::passes::optimize(&mut program);
-    FusedOutcome {
-        program,
+    FusedStreamOutcome {
+        stream: FusedInstructionStream::Fallback(program),
         stats,
         used_fallback: true,
         proven_booleans: None,

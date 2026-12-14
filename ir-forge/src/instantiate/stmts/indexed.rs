@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use memory::FieldBackend;
 
 use super::super::{InstEnvValue, Instantiator};
@@ -17,9 +19,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         idx: usize,
         value: &CircuitExpr,
     ) -> Result<(), ProveIrError> {
-        let elem_name = format!("{array}_{idx}");
+        let elem_name = super::super::utils::join_indexed(array, idx);
 
-        if let Some(&pub_var) = self.output_pub_vars.get(&elem_name) {
+        if let Some(pub_var) = self.output_pub_var(&elem_name) {
             let v = self.emit_expr(value)?;
             let result = self.fresh_var();
             self.push_inst(Instruction::AssertEq {
@@ -31,9 +33,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         } else {
             let v = self.emit_expr(value)?;
             if self.keeps_metadata() {
-                self.set_name(v, elem_name.clone());
+                let full = self.qualify_full_name(&elem_name);
+                self.set_name(v, full);
             }
-            self.env.insert(elem_name, InstEnvValue::Scalar(v));
+            self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
             self.ensure_array_slot(array, idx, v);
         }
         Ok(())
@@ -45,20 +48,21 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         array: &str,
         idx: usize,
     ) -> Result<(), ProveIrError> {
-        let elem_name = format!("{array}_{idx}");
-        if self.output_pub_vars.contains_key(&elem_name) {
+        let elem_name = super::super::utils::join_indexed(array, idx);
+        if self.output_pub_var(&elem_name).is_some() {
             // env already has the public wire — nothing to do.
         } else {
             let v = self.fresh_var();
+            let full = self.qualify_full_name(&elem_name);
             if self.keeps_metadata() {
-                self.set_name(v, elem_name.clone());
+                self.set_name(v, full.clone());
             }
             self.push_inst(Instruction::Input {
                 result: v,
-                name: elem_name.clone(),
+                name: full,
                 visibility: Visibility::Witness,
             });
-            self.env.insert(elem_name, InstEnvValue::Scalar(v));
+            self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
             self.ensure_array_slot(array, idx, v);
         }
         Ok(())
@@ -114,7 +118,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         &self,
         array: &str,
     ) -> Result<Vec<SsaVar>, ProveIrError> {
-        match self.env.get(array) {
+        match self.env_get(array) {
             Some(InstEnvValue::Array(elems)) => Ok(elems.clone()),
             Some(InstEnvValue::Scalar(_)) => Err(ProveIrError::UnsupportedOperation {
                 description: format!(

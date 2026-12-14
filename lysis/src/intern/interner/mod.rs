@@ -51,13 +51,12 @@ pub(crate) const MUL_CC_TIER_CAP: usize = 64;
 /// chunked mode is one chunk, not a multi-gigabyte Vec realloc.
 pub(crate) const STREAMING_CHUNK_CAPACITY: usize = 1_000_000;
 
-/// Metadata stored alongside each interned key. The cached hash lets
-/// us answer "were these two nodes structurally equivalent?" in
-/// constant time after the fact (useful for oracles / diagnostics).
+/// Metadata stored alongside each interned key. Deterministic structural
+/// hashes are computed lazily on demand in [`NodeInterner::hash_of`] rather
+/// than eagerly during insertion.
 #[derive(Debug, Clone, Copy)]
 pub struct NodeMeta {
     pub id: NodeId,
-    pub hash: u64,
 }
 
 /// Emission-order token for [`NodeInterner::timeline`]. Materialize

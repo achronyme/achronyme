@@ -87,14 +87,14 @@ pub(super) fn solve_for_variable_with_picker<F: FieldBackend, P: WireSet>(
             }
             let (target_var, target_coeff, _) = best?;
             let neg_inv = cached_inv(inv_cache, target_coeff.neg())?;
-            let mut result = LinearCombination::<F>::zero();
+            let mut terms = Vec::with_capacity(lc.terms().len().saturating_sub(1));
             for (var, coeff) in lc.terms() {
                 if *var == target_var {
                     continue;
                 }
-                result.add_term(*var, coeff.mul(&neg_inv));
+                terms.push((*var, coeff.mul(&neg_inv)));
             }
-            Some((target_var, result))
+            Some((target_var, LinearCombination { terms }))
         }
     }
 }

@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use memory::{FieldBackend, FieldElement};
 
-use super::parallel::linear_signal_entries_ordered;
+use super::parallel::linear_signal_chunks_ordered;
 use super::picker::{solve_for_variable_with_picker, Picker};
 use crate::r1cs::{Constraint, LinearCombination, Variable};
 use crate::r1cs_optimize::predicates::{is_linear, VarFreq};
@@ -49,42 +49,43 @@ pub(in crate::r1cs_optimize) fn build_clusters_by_signal<F: FieldBackend, P: Wir
 
     // Signal extraction may run in parallel, but the merge stays in original
     // constraint index order so Union-Find shape and output order are fixed.
-    let entries = linear_signal_entries_ordered(linear_constraints, protected);
-    let max_sig = entries
-        .iter()
-        .flat_map(|(_, sigs)| sigs.iter().copied())
-        .max()
-        .unwrap_or(0);
+    let chunks = linear_signal_chunks_ordered(linear_constraints, protected);
+    let max_sig = chunks.iter().map(|c| c.max_sig).max().unwrap_or(0);
 
     // Use a dense `Vec<u32>` when signal indices are reasonably compact (always
     // true for compiler-allocated wires), falling back to FxHashMap for sparse
     // synthetic wire indices.
     if max_sig <= n.saturating_mul(8).max(4096) && n < u32::MAX as usize {
         let mut first_owner: Vec<u32> = vec![u32::MAX; max_sig + 1];
-        for (idx, signals) in entries {
-            let idx_u32 = idx as u32;
-            for sig in signals {
-                let slot = &mut first_owner[sig];
-                if *slot == u32::MAX {
-                    *slot = idx_u32;
-                } else {
-                    uf.union(idx, *slot as usize);
+        for chunk in &chunks {
+            for (idx, signals) in chunk.iter_rows() {
+                let idx_u32 = idx as u32;
+                for &sig in signals {
+                    let slot = &mut first_owner[sig];
+                    if *slot == u32::MAX {
+                        *slot = idx_u32;
+                    } else {
+                        uf.union(idx, *slot as usize);
+                    }
                 }
             }
         }
     } else {
         let mut first_owner: FxHashMap<usize, usize> = FxHashMap::default();
-        for (idx, signals) in entries {
-            for sig in signals {
-                match first_owner.get(&sig) {
-                    Some(&owner) => uf.union(idx, owner),
-                    None => {
-                        first_owner.insert(sig, idx);
+        for chunk in &chunks {
+            for (idx, signals) in chunk.iter_rows() {
+                for &sig in signals {
+                    match first_owner.get(&sig) {
+                        Some(&owner) => uf.union(idx, owner),
+                        None => {
+                            first_owner.insert(sig, idx);
+                        }
                     }
                 }
             }
         }
     }
+    drop(chunks);
 
     // Bucket by root in a single dense pass. Because `idx` runs strictly
     // ascending `0..n`, each cluster's first element is its smallest member,

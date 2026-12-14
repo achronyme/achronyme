@@ -650,6 +650,7 @@ version = "0.1.2"
 dependencies = [
  "memory",
  "num-bigint",
+ "rustc-hash 2.1.2",
 ]
 
 [[package]]

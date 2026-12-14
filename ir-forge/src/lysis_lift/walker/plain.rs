@@ -402,7 +402,7 @@ impl<F: FieldBackend> Walker<F> {
                 self.bind(*result, op);
             }
             Instruction::Decompose {
-                result: _,
+                result,
                 bit_results,
                 operand,
                 num_bits,
@@ -415,16 +415,23 @@ impl<F: FieldBackend> Walker<F> {
                     });
                 }
                 let op = self.resolve(*operand)?;
-                let base = self.allocator.alloc()?;
-                // Extra bits (bit 1..num_bits-1) consume consecutive slots.
-                for _ in 1..*num_bits {
-                    let _ = self.allocator.alloc()?;
-                }
+                let base = if *num_bits > 0 {
+                    let b = self.allocator.alloc()?;
+                    // Extra bits (bit 1..num_bits-1) consume consecutive slots.
+                    for _ in 1..*num_bits {
+                        let _ = self.allocator.alloc()?;
+                    }
+                    b
+                } else {
+                    0
+                };
                 self.push_op(Opcode::EmitDecompose {
                     dst_arr: base,
                     src: op,
                     n_bits: *num_bits as u8,
                 });
+                // Result aliases operand once bit-decomposition is enforced.
+                self.bind(*result, op);
                 // Bind each bit_result to its corresponding register.
                 for (i, br) in bit_results.iter().enumerate() {
                     self.bind(*br, base + i as RegId);

@@ -276,24 +276,39 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     /// placeholder variables if needed.
     pub(super) fn ensure_array_slot(&mut self, array: &str, idx: usize, var: SsaVar) {
         // Pre-allocate placeholder vars first so we don't hold a mutable
-        // borrow on `self.env` while calling `self.fresh_var()` (which
-        // also takes `&mut self`). The original `while arr.len() <= idx`
-        // loop runs `idx + 1 - arr.len()` times when extending — so we
-        // need that many placeholders to make `arr[idx] = var` safe.
-        let needed_placeholders = match self.env.get(array) {
+        // borrow on the active frame's locals while calling `self.fresh_var()`.
+        let existing_in_local = self.env_get_local(array);
+        let needed_placeholders = match existing_in_local {
             Some(InstEnvValue::Array(arr)) => (idx + 1).saturating_sub(arr.len()),
-            None => 0, // None branch creates the array fresh below.
             Some(InstEnvValue::Scalar(_)) => 0,
+            None => match self.env_get(array) {
+                Some(InstEnvValue::Array(arr)) => (idx + 1).saturating_sub(arr.len()),
+                _ => 0,
+            },
         };
         let mut placeholders = Vec::with_capacity(needed_placeholders);
         for _ in 0..needed_placeholders {
             placeholders.push(self.fresh_var());
         }
 
-        match self.env.get_mut(array) {
+        // If the array currently lives only in a child/parent frame, promote a
+        // mutable copy into the active frame's locals before mutating it.
+        if self.env_get_local(array).is_none() {
+            if let Some(InstEnvValue::Array(arr)) = self.env_get(array).cloned() {
+                self.env_insert_local(
+                    std::borrow::Cow::Owned(array.to_string()),
+                    InstEnvValue::Array(arr),
+                );
+            }
+        }
+
+        let locals = if self.active_depth == 0 {
+            &mut self.env
+        } else {
+            &mut self.comp_stack[self.active_depth - 1].locals
+        };
+        match locals.get_mut(array) {
             Some(InstEnvValue::Array(arr)) => {
-                // Extend with the pre-allocated placeholders, then
-                // overwrite the target slot with the caller's var.
                 arr.extend(placeholders);
                 arr[idx] = var;
             }
@@ -308,7 +323,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     arr.push(placeholder);
                 }
                 arr.push(var);
-                self.env.insert(array.to_string(), InstEnvValue::Array(arr));
+                self.env_insert_local(
+                    std::borrow::Cow::Owned(array.to_string()),
+                    InstEnvValue::Array(arr),
+                );
             }
         }
     }

@@ -34,9 +34,11 @@ mod template;
 
 pub use compute::{
     compute_witness_hints, compute_witness_hints_reference, compute_witness_hints_with_captures,
-    compute_witness_hints_with_captures_memo, compute_witness_hints_with_captures_memo_fx,
+    compute_witness_hints_with_captures_memo, compute_witness_hints_with_captures_memo_env,
+    compute_witness_hints_with_captures_memo_fx,
 };
 pub use error::WitnessError;
+pub use slot_env::SlotEnv;
 
 #[cfg(test)]
 mod tests;

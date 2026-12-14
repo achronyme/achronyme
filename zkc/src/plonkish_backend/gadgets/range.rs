@@ -8,11 +8,23 @@ use super::super::types::{PlonkVal, PlonkWitnessOp};
 impl<F: FieldBackend> PlonkishCompiler<F> {
     /// Enforce that `cell` holds a value in [0, 2^num_bits).
     /// Decomposes into `num_bits` boolean-enforced bits and checks sum == cell.
-    pub(super) fn enforce_n_range(&mut self, cell: CellRef, num_bits: u32) {
+    pub(super) fn enforce_n_range(
+        &mut self,
+        cell: CellRef,
+        num_bits: u32,
+    ) -> Result<(), PlonkishError> {
+        let max_range_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(1);
+        if num_bits > max_range_bits {
+            return Err(PlonkishError::MissingInput(format!(
+                "enforce_n_range bit width {num_bits} exceeds field safe maximum {max_range_bits} \
+                 (2^n must be < p for {})",
+                F::PRIME_ID
+            )));
+        }
         if num_bits == 0 {
             // [0, 2^0) = {0}: constrain existing cell == 0 without clobbering its witness value.
             self.enforce_cell_is_zero(cell);
-            return;
+            return Ok(());
         }
 
         let mut running_sum: Option<CellRef> = None;
@@ -63,6 +75,7 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         }
         // Enforce sum == cell
         self.system.add_copy(running_sum.unwrap(), cell);
+        Ok(())
     }
 
     /// Returns a cell that is 1 if a < b, 0 otherwise.
@@ -88,8 +101,8 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
                 bits
             }
             None => {
-                self.enforce_n_range(a, max_cmp_bits);
-                self.enforce_n_range(b, max_cmp_bits);
+                self.enforce_n_range(a, max_cmp_bits)?;
+                self.enforce_n_range(b, max_cmp_bits)?;
                 max_cmp_bits
             }
         };
@@ -327,6 +340,33 @@ mod tests {
             .materialize_val(&PlonkVal::Constant(FieldElement::<Bn254Fr>::zero()))
             .unwrap();
         // Must not panic - constrains cell == 0
-        compiler.enforce_n_range(cell, 0);
+        compiler.enforce_n_range(cell, 0).unwrap();
+    }
+
+    #[test]
+    fn enforce_n_range_rejects_field_overflow_on_goldilocks_and_bn254() {
+        // Goldilocks: 64-bit prime, safe range-check ceiling is 63 bits (2^63 < p < 2^64).
+        let mut gl = PlonkishCompiler::<memory::GoldilocksFr>::new();
+        let gl_cell = gl
+            .materialize_val(&PlonkVal::Constant(
+                FieldElement::<memory::GoldilocksFr>::zero(),
+            ))
+            .unwrap();
+        assert!(
+            gl.enforce_n_range(gl_cell, 64).is_err(),
+            "64-bit range check overflows Goldilocks modulus and must be rejected"
+        );
+        gl.enforce_n_range(gl_cell, 63)
+            .expect("63-bit range check is within Goldilocks safe ceiling");
+
+        // BN254: 254-bit prime, safe ceiling is 253 bits.
+        let mut bn = PlonkishCompiler::<Bn254Fr>::new();
+        let bn_cell = bn
+            .materialize_val(&PlonkVal::Constant(FieldElement::<Bn254Fr>::zero()))
+            .unwrap();
+        assert!(
+            bn.enforce_n_range(bn_cell, 254).is_err(),
+            "254-bit range check overflows BN254 modulus and must be rejected"
+        );
     }
 }

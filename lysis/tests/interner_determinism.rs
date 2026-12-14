@@ -294,12 +294,12 @@ fn cached_hashes_are_stable_across_runs() {
     let hashes1: Vec<u64> = intern1
         .interner()
         .iter_pure()
-        .map(|(_, _, meta)| meta.hash)
+        .map(|(id, _, _)| intern1.interner().hash_of(id).expect("pure node hash"))
         .collect();
     let hashes2: Vec<u64> = intern2
         .interner()
         .iter_pure()
-        .map(|(_, _, meta)| meta.hash)
+        .map(|(id, _, _)| intern2.interner().hash_of(id).expect("pure node hash"))
         .collect();
 
     assert_eq!(hashes1, hashes2);

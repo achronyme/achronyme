@@ -38,11 +38,13 @@ use rustc_hash::FxHashMap;
 
 use memory::FieldBackend;
 
-use super::predicates::{is_linear, is_trivially_satisfied, VarFreq};
+use super::flatten::SubKeyFilter;
+use super::linear_combine::linear_constraint_combined;
+use super::predicates::{is_trivially_satisfied, VarFreq};
 use super::substitution::{
-    apply_substitution_to_constraint_in_place, solve_for_variable, InvCache,
+    apply_substitution_to_constraint_in_place_filtered, solve_for_variable_simplified, InvCache,
 };
-use super::types::SubstitutionMap;
+use super::types::{ProtectedSet, SubstitutionMap};
 use crate::r1cs::Constraint;
 
 /// Streaming linear-elimination state. One per constraint system with
@@ -56,7 +58,8 @@ use crate::r1cs::Constraint;
 #[derive(Clone)]
 pub struct IncrementalCollapse<F: FieldBackend> {
     subs: SubstitutionMap<F>,
-    barred: HashSet<usize>,
+    sub_filter: SubKeyFilter,
+    barred: ProtectedSet,
     track_barred: bool,
     retain_substitutions: bool,
     /// Always empty: passed to `solve_for_variable` so its max-frequency
@@ -70,9 +73,11 @@ impl<F: FieldBackend> IncrementalCollapse<F> {
     /// Create a collapser whose barred set starts as `ONE` (index 0) plus
     /// the public inputs (indices `1..=num_pub_inputs`).
     pub fn new(num_pub_inputs: usize) -> Self {
+        let empty = HashSet::new();
         Self {
             subs: FxHashMap::default(),
-            barred: (0..=num_pub_inputs).collect(),
+            sub_filter: SubKeyFilter::new_empty(),
+            barred: ProtectedSet::new(num_pub_inputs, &empty),
             track_barred: true,
             retain_substitutions: true,
             empty_freq: VarFreq::empty(),
@@ -104,21 +109,28 @@ impl<F: FieldBackend> IncrementalCollapse<F> {
     /// recorded). A linear constraint whose only candidate pivots are barred
     /// (use-then-eliminate) is kept as a survivor.
     pub fn fold(&mut self, mut constraint: Constraint<F>) -> Option<Constraint<F>> {
-        apply_substitution_to_constraint_in_place(&mut constraint, &self.subs);
+        if !self.subs.is_empty() {
+            apply_substitution_to_constraint_in_place_filtered(
+                &mut constraint,
+                &self.subs,
+                &self.sub_filter,
+            );
+        }
 
         if is_trivially_satisfied(&constraint) {
             return None;
         }
 
-        if let Some((k, other_lc, c_lc)) = is_linear(&constraint) {
-            // The linear constraint is `k * other_lc = c_lc`; solve the
-            // homogeneous form `k * other_lc - c_lc = 0` for a fresh wire.
+        if let Some(combined) = linear_constraint_combined(&constraint) {
+            // The linear constraint is `combined = 0`; solve for a fresh wire.
             // `barred` is passed as the protected set, so the pivot is the
             // highest-index variable not yet committed anywhere.
-            let zero_lc = other_lc * k - c_lc;
-            if let Some((var, replacement)) =
-                solve_for_variable(zero_lc, &self.barred, &self.empty_freq, &mut self.inv_cache)
-            {
+            if let Some((var, replacement)) = solve_for_variable_simplified(
+                &combined,
+                &self.barred,
+                &self.empty_freq,
+                &mut self.inv_cache,
+            ) {
                 // Bar the eliminated wire and every variable its replacement
                 // references. Barring replacement variables keeps the map
                 // canonical (replacements never reference an eliminated
@@ -131,6 +143,7 @@ impl<F: FieldBackend> IncrementalCollapse<F> {
                     }
                 }
                 if self.retain_substitutions {
+                    self.sub_filter.mark(var.index());
                     self.subs.insert(var.index(), replacement);
                 }
                 return None;

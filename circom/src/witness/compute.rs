@@ -6,7 +6,8 @@ use memory::{FieldBackend, FieldElement};
 
 use super::error::WitnessError;
 use super::eval::{eval_const_expr_u64, eval_hint, eval_hint_u64};
-use super::replay::{compute_via_templates, compute_via_templates_fx};
+use super::replay::{compute_via_templates, compute_via_templates_env, compute_via_templates_fx};
+use super::slot_env::SlotEnv;
 
 /// Compute all witness hint values from a ProveIR body.
 ///
@@ -69,6 +70,19 @@ pub fn compute_witness_hints_with_captures_memo_fx<F: FieldBackend>(
     memo: &mut artik::ArtikMemo<F>,
 ) -> Result<rustc_hash::FxHashMap<String, FieldElement<F>>, WitnessError> {
     compute_via_templates_fx(prove_ir, inputs, captures, Some(memo))
+}
+
+/// Zero-rehash counterpart of [`compute_witness_hints_with_captures_memo_fx`]:
+/// returns the replay's [`SlotEnv`] directly so callers (`R1CSCompiler::fill_witness_with`)
+/// can query declared signal names without materializing a second multi-million-entry
+/// `HashMap`.
+pub fn compute_witness_hints_with_captures_memo_env<F: FieldBackend>(
+    prove_ir: &ProveIR,
+    inputs: &HashMap<String, FieldElement<F>>,
+    captures: &HashMap<String, u64>,
+    memo: &mut artik::ArtikMemo<F>,
+) -> Result<SlotEnv<F>, WitnessError> {
+    compute_via_templates_env(prove_ir, inputs, captures, Some(memo))
 }
 
 /// Reference interpreter for the hints walk: the recursive,

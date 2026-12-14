@@ -83,6 +83,10 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
         false
     }
 
+    fn is_poisoned(&self) -> bool {
+        *self.poisoned
+    }
+
     fn set_type(&mut self, var: SsaVar, ty: IrType) {
         let idx = var.0 as usize;
         if idx >= self.lean_types.len() {

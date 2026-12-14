@@ -38,6 +38,15 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             CircuitExpr::Input(name) => self.resolve_scalar(name),
             CircuitExpr::Var(name) => self.resolve_scalar(name),
             CircuitExpr::Capture(name) => {
+                if let Some((parent_depth, sub_expr)) =
+                    self.lookup_param_sub_at(self.active_depth, name)
+                {
+                    let prev = self.active_depth;
+                    self.active_depth = parent_depth;
+                    let res = self.emit_expr(sub_expr);
+                    self.active_depth = prev;
+                    return res;
+                }
                 // Captures should already be in env (declared in step 4).
                 // If not, it means the capture classification missed it.
                 self.resolve_scalar(name)

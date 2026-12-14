@@ -28,7 +28,7 @@ mod repeat;
 use crate::commands::r1cs_proof::Groth16Field;
 use input::{parse_inputs, parse_inputs_toml};
 use plonkish::run_plonkish_pipeline;
-use r1cs::run_r1cs_pipeline;
+use r1cs::{run_r1cs_pipeline, R1csSource};
 use repeat::run_r1cs_repeat;
 
 // ---------------------------------------------------------------------------
@@ -291,8 +291,8 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     // big-integer programs: identical (program, inputs) pairs become
     // content-addressed hits.
     let user_inputs: HashMap<String, FieldElement<F>> = resolved_inputs.take().unwrap_or_default();
-    let walk_hints_fx = |memo: &mut artik::ArtikMemo<F>| {
-        circom::witness::compute_witness_hints_with_captures_memo_fx::<F>(
+    let walk_hints_env = |memo: &mut artik::ArtikMemo<F>| {
+        circom::witness::compute_witness_hints_with_captures_memo_env::<F>(
             &prove_ir,
             &user_inputs,
             &capture_values,
@@ -328,12 +328,11 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     let lean_r1cs =
         backend == "r1cs" && (prove || low_memory) && !no_optimize && !dump_ir && !circuit_stats;
     let t_inst = std::time::Instant::now();
-    let (mut program, fused_stats, fused_proven_dense) = if lean_r1cs {
-        // Fused pipeline: the pass pipeline runs against the
-        // interner's emission events and the program materializes
-        // once, already optimized — the unoptimized instruction Vec
-        // never exists. The stats feed the same verbose / W003
-        // reporting the materialized pipeline produces.
+    let (mut program, mut fused_stream, fused_stats, fused_proven_dense) = if lean_r1cs {
+        // Streaming fused pipeline: the pass pipeline runs against the
+        // interner's emission events and streams directly into R1CS
+        // emission — neither the unoptimized nor the post-optimize
+        // `Vec<Instruction<F>>` is ever allocated on the fast path.
         let bundle = prove_ir
             .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &output_names)
             .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
@@ -344,7 +343,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
             );
         }
         let t_fused = std::time::Instant::now();
-        let outcome = ir::passes::fused::optimize_lean_sink(bundle);
+        let outcome = ir::passes::fused::optimize_lean_sink_streaming(bundle);
         if stage_prof {
             eprintln!(
                 "[STAGE] fused::optimize_lean_sink: {:.3}s",
@@ -352,7 +351,8 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
             );
         }
         (
-            outcome.program,
+            None,
+            Some(outcome.stream),
             Some(outcome.stats),
             outcome.proven_booleans,
         )
@@ -360,13 +360,14 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         let program = prove_ir
             .instantiate_lysis_with_outputs(&fe_captures, &output_names)
             .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
-        (program, None, None)
+        (Some(program), None, None, None)
     };
 
     if verbose {
-        let ir_len = fused_stats
-            .as_ref()
-            .map_or(program.len(), |s| s.total_before);
+        let ir_len = fused_stats.as_ref().map_or_else(
+            || program.as_ref().map_or(0, |p| p.len()),
+            |s| s.total_before,
+        );
         eprintln!("    {}: {} instructions", style.cyan("IR"), ir_len);
     }
 
@@ -374,7 +375,11 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     if !no_optimize {
         let stats = match fused_stats {
             Some(stats) => stats,
-            None => ir::passes::optimize(&mut program),
+            None => ir::passes::optimize(
+                program
+                    .as_mut()
+                    .expect("program present when not using streaming fused path"),
+            ),
         };
         let eliminated = stats.const_fold_converted
             + stats.dce_eliminated
@@ -406,8 +411,16 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         // W003: warn about unbounded comparisons (~761 constraints each)
         if !stats.bound_inference.unbounded.is_empty() {
             for &(_, lhs, rhs) in &stats.bound_inference.unbounded {
-                let lhs_name = program.get_name(lhs).unwrap_or("%?");
-                let rhs_name = program.get_name(rhs).unwrap_or("%?");
+                let lhs_name = fused_stream
+                    .as_ref()
+                    .and_then(|s| s.get_name(lhs))
+                    .or_else(|| program.as_ref().and_then(|p| p.get_name(lhs)))
+                    .unwrap_or("%?");
+                let rhs_name = fused_stream
+                    .as_ref()
+                    .and_then(|s| s.get_name(rhs))
+                    .or_else(|| program.as_ref().and_then(|p| p.get_name(rhs)))
+                    .unwrap_or("%?");
                 eprintln!(
                     "{}: unbounded comparison between `{}` and `{}` uses ~761 constraints",
                     style.warning("warning[W003]"),
@@ -445,6 +458,9 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
 
     // 4. If --dump-ir, print the IR and exit
     if dump_ir {
+        let program = program
+            .as_ref()
+            .expect("dump_ir disables streaming fused path");
         println!("== Circuit IR for {} ==\n", path);
         print!("{program}");
         let n = program.len();
@@ -462,7 +478,15 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
 
     // 5. Analyze for under-constrained inputs
     let t_taint = std::time::Instant::now();
-    let warnings = ir::passes::analyze(&program);
+    let warnings = if let Some(stream) = fused_stream.as_ref() {
+        stream.taint_warnings()
+    } else {
+        ir::passes::analyze(
+            program
+                .as_ref()
+                .expect("program present when not using streaming fused path"),
+        )
+    };
     if stage_prof {
         eprintln!(
             "[STAGE] ir::passes::analyze: {:.3}s",
@@ -484,8 +508,17 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     // optimizer already computed the exact post-DCE proven-boolean bitset,
     // reuse it directly instead of rebuilding DefIndex + ConstIndex over the
     // full materialized IR.
-    let proven_dense = fused_proven_dense
-        .unwrap_or_else(|| ir::passes::bool_prop::compute_proven_boolean_dense(&program));
+    let proven_dense = fused_proven_dense.unwrap_or_else(|| {
+        if let Some(stream) = fused_stream.as_ref() {
+            stream.compute_proven_boolean_dense()
+        } else {
+            ir::passes::bool_prop::compute_proven_boolean_dense(
+                program
+                    .as_ref()
+                    .expect("program present when not using streaming fused path"),
+            )
+        }
+    });
     if verbose && !proven_dense.is_empty() {
         eprintln!(
             "    {}: {} proven",
@@ -498,7 +531,14 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     // the exact finalized constraint count after backend optimization.
     let circuit_stats = if circuit_stats {
         let proven_set: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
-        super::circuit_stats::collect(true, path, &program, &proven_set)
+        super::circuit_stats::collect(
+            true,
+            path,
+            program
+                .as_ref()
+                .expect("circuit_stats disables streaming fused path"),
+            &proven_set,
+        )
     } else {
         None
     };
@@ -512,11 +552,20 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
     match backend {
         "r1cs" => {
             let want_reusable = input_files.len() > 1;
+            let r1cs_source = if let Some(stream) = fused_stream.take() {
+                R1csSource::Stream(stream)
+            } else {
+                R1csSource::Program(
+                    program
+                        .take()
+                        .expect("program present when not using streaming fused path"),
+                )
+            };
             let (prover, final_constraints) = run_r1cs_pipeline(
-                program,
+                r1cs_source,
                 r1cs_path,
                 wtns_path,
-                walk_hints_fx,
+                walk_hints_env,
                 prime_id,
                 prove,
                 solidity_path,
@@ -572,8 +621,11 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
             let mut memo = artik::ArtikMemo::<F>::new();
             let all_inputs = walk_hints(&mut memo)?;
             let proven_set: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
+            let program = program
+                .as_ref()
+                .expect("plonkish backend disables streaming fused path");
             run_plonkish_pipeline(
-                &program,
+                program,
                 Some(&all_inputs),
                 prove,
                 plonkish_json_path,

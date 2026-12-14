@@ -223,6 +223,28 @@ pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
     num_pub_inputs: usize,
     base_protected: &P,
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
+    optimize_linear_with_protected_set_inner(constraints, num_pub_inputs, base_protected, false)
+}
+
+/// Variant for giant-cluster fallback in `linear_cluster`: when no linear
+/// variable can be solved at all (`all_subs.is_empty()`), returns early
+/// WITHOUT mutating `constraints` (skipping dedup/trivial cleanup), so the
+/// caller can avoid cloning the giant cluster's input rows just to preserve
+/// them for an all-empty-round restore.
+pub(super) fn optimize_linear_with_protected_set_cluster<F: FieldBackend, P: WireSet>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+    base_protected: &P,
+) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
+    optimize_linear_with_protected_set_inner(constraints, num_pub_inputs, base_protected, true)
+}
+
+fn optimize_linear_with_protected_set_inner<F: FieldBackend, P: WireSet>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+    base_protected: &P,
+    skip_cleanup_if_empty: bool,
+) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
     let constraints_before = constraints.len();
 
     // Local claimed set: public inputs (when `num_pub_inputs > 0` and caller
@@ -313,8 +335,10 @@ pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
         // the survivors. Two-cursor compaction over the existing Vec so
         // we avoid allocating a fresh Vec<Constraint> per round.
         let n = constraints.len();
+        let use_parallel =
+            n >= PARALLEL_GREEDY_SUBSTITUTION_THRESHOLD && rayon::current_num_threads() > 1;
         let round_filter = SubKeyFilter::from_subs(&round_subs);
-        if n >= PARALLEL_GREEDY_SUBSTITUTION_THRESHOLD {
+        if use_parallel {
             timings.time(3, || {
                 constraints
                     .par_iter_mut()
@@ -340,7 +364,7 @@ pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
                 if write != read {
                     constraints.swap(write, read);
                 }
-                if n < PARALLEL_GREEDY_SUBSTITUTION_THRESHOLD {
+                if !use_parallel {
                     apply_substitution_to_constraint_in_place_filtered(
                         &mut constraints[write],
                         &round_subs,
@@ -369,7 +393,7 @@ pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
             if all_subs.is_empty() {
                 all_subs = round_subs;
             } else {
-                if all_subs.len() >= 4096 {
+                if all_subs.len() >= 4096 && rayon::current_num_threads() > 1 {
                     all_subs.par_iter_mut().for_each(|(_, expr)| {
                         apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
                     });
@@ -382,6 +406,19 @@ pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
                 all_subs.extend(round_subs);
             }
         });
+    }
+
+    if skip_cleanup_if_empty && all_subs.is_empty() {
+        let result = R1CSOptimizeResult {
+            constraints_before,
+            constraints_after: constraints.len(),
+            variables_eliminated: 0,
+            duplicates_removed: 0,
+            trivial_removed: total_trivial_removed,
+            rounds,
+            round_details,
+        };
+        return (all_subs, result);
     }
 
     // The batch solves every pivot from the original rows, so the
@@ -464,7 +501,7 @@ pub(super) fn deduplicate_constraints<F: FieldBackend>(constraints: &mut Vec<Con
         return;
     }
 
-    if n < PARALLEL_DEDUP_THRESHOLD {
+    if n < PARALLEL_DEDUP_THRESHOLD || rayon::current_num_threads() <= 1 {
         let mut first_by_hash: FxHashMap<u64, usize> =
             FxHashMap::with_capacity_and_hasher(n, Default::default());
         let mut overflow: FxHashMap<u64, Vec<usize>> = FxHashMap::default();

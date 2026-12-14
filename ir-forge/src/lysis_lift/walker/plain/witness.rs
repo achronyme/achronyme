@@ -78,7 +78,11 @@ impl<F: FieldBackend> Walker<F> {
             .saturating_add(classic_cost)
             .saturating_add(FRAME_MARGIN)
             >= FRAME_CAP;
-        if outputs.len() > MAX_WITNESS_OUTPUTS_INLINE || inline_would_overflow {
+        if inputs.len() > usize::from(u8::MAX)
+            || outputs.len() > MAX_WITNESS_OUTPUTS_INLINE
+            || outputs.len() > usize::from(u8::MAX)
+            || inline_would_overflow
+        {
             // Heap-output path: classify each input into
             // `InputSrc::Reg(reg)` (already in `ssa_to_reg`,
             // hot) or `InputSrc::Slot(slot)` (already in
