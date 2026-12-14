@@ -140,6 +140,5 @@ pub fn optimize<F: FieldBackend>(program: &mut IrProgram<F>) -> OptimizeStats {
 
 /// Run analysis passes and return warnings.
 pub fn analyze<F: FieldBackend>(program: &IrProgram<F>) -> Vec<taint::TaintWarning> {
-    let (_, warnings) = taint::taint_analysis(program);
-    warnings
+    taint::taint_warnings(program)
 }

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use constraints::PoseidonParamsProvider;
-use constraints::{write_r1cs, write_wtns};
+use constraints::{write_r1cs_to_file, write_wtns_to_file};
+use ir::passes::dense::DenseVarSet;
 use memory::field::PrimeId;
 use memory::{FieldBackend, FieldElement};
 use zkc::r1cs_backend::R1CSCompiler;
@@ -25,7 +27,7 @@ pub(super) fn run_r1cs_pipeline<F, H>(
     style: &Styler,
     verbose: bool,
     no_optimize: bool,
-    proven: &std::collections::HashSet<ir::SsaVar>,
+    proven: DenseVarSet,
     want_reusable: bool,
     release_optimized_program: bool,
     key_source: &proving::groth16::ProvingKeySource,
@@ -34,9 +36,15 @@ where
     F: FieldBackend + PoseidonParamsProvider + Groth16Field,
     H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HashMap<String, FieldElement<F>>>,
 {
-    let mut compiler = R1CSCompiler::<F>::new();
+    // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
+    // `constraint_origins`; skip populating that parallel Vec during emission.
+    let mut compiler = if !no_optimize {
+        R1CSCompiler::<F>::new_prover()
+    } else {
+        R1CSCompiler::<F>::new()
+    };
     compiler.prime_id = prime_id;
-    compiler.set_proven_boolean(proven.clone());
+    compiler.set_proven_boolean_dense(proven);
     // The explicit `cs.verify` below validates the witness (with
     // constraint-origin diagnostics), so the costly up-front IR
     // evaluation inside the witness fill is redundant.
@@ -78,6 +86,11 @@ where
         .compile_ir(program.as_ref().expect("program present before emission"))
         .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
     compiler.release_emission_state();
+    // Shed the multi-GB IR program BEFORE `optimize_r1cs()` so it never
+    // coexists with the optimizer's transient working set.
+    if release_optimized_program && !no_optimize {
+        program = None;
+    }
 
     // Bind and parse trusted key material against the optimized circuit
     // before hint evaluation or witness generation.
@@ -99,9 +112,6 @@ where
     } else {
         None
     };
-    if release_optimized_program && !no_optimize {
-        program = None;
-    }
 
     // The hint walk runs after emission, so the multi-million-entry
     // input/hint env never coexists with the materialized IR and the
@@ -112,28 +122,20 @@ where
     compiler.set_artik_memo(artik_memo);
 
     let (witness_vec, generator) = {
-        let mut witness_vec = compiler
+        let witness_vec = compiler
             .fill_witness(&input_map)
             .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
         // The merged input/hint env is read only by the fill above.
         drop(input_map);
 
         // A single-shot run never replays the witness-op trace after the
-        // fill; shed it (and the Artik cache) before the optimizer's
-        // transient peak. Multi-input runs keep both for the
-        // `WitnessGenerator` captured below.
+        // fill; shed it (and the Artik cache) immediately. Note that
+        // `fill_witness` already ran the `substitution_map` post-fixup
+        // (verified idempotent in `formal/Achronyme/R1CS/Substitution.lean`),
+        // so no second fixup pass is needed here.
         if !want_reusable {
             compiler.witness_ops = Default::default();
             let _ = compiler.take_artik_memo();
-        }
-
-        // Re-fill wires eliminated by the preflighted optimized system.
-        if let Some(subs) = &compiler.substitution_map {
-            for (var_idx, lc) in subs {
-                witness_vec[*var_idx] = lc
-                    .evaluate(&witness_vec)
-                    .map_err(|e| anyhow::anyhow!("witness fixup failed: {e}"))?;
-            }
         }
 
         if let Err(e) = compiler.cs.verify(&witness_vec) {
@@ -187,20 +189,16 @@ where
     drop(program);
     let cs = compiler.into_constraint_system();
 
-    // The serialized artifact buffers are dropped as soon as they hit
-    // disk; only their byte counts survive for reporting. Keeping them
-    // alive would add two witness-scale buffers to the proving peak.
-    let r1cs_data = write_r1cs(&cs, prime_id);
-    fs::write(r1cs_path, &r1cs_data).with_context(|| format!("cannot write {r1cs_path}"))?;
-    let r1cs_bytes = r1cs_data.len();
-    drop(r1cs_data);
+    // Stream `.r1cs` and `.wtns` directly to disk via buffered writers so
+    // hundreds of MB of serialized buffers never coexist with `cs` and `witness`.
+    let r1cs_bytes = write_r1cs_to_file(&cs, prime_id, Path::new(r1cs_path))
+        .with_context(|| format!("cannot write {r1cs_path}"))? as usize;
 
     {
         let witness_vec = &witness_vec;
-        let wtns_data = write_wtns(witness_vec, prime_id);
-        fs::write(wtns_path, &wtns_data).with_context(|| format!("cannot write {wtns_path}"))?;
-        let wtns_bytes = wtns_data.len();
-        drop(wtns_data);
+        let wtns_bytes = write_wtns_to_file(witness_vec, prime_id, Path::new(wtns_path))
+            .with_context(|| format!("cannot write {wtns_path}"))?
+            as usize;
 
         if verbose {
             let nc = cs.num_constraints();

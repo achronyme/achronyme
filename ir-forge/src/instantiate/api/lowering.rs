@@ -67,7 +67,14 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
     // Skipping it releases the encoded `Vec<u8>` and the re-parsed
     // `Program<F>` — both alive alongside the walker output until
     // execute begins.
-    let skip_roundtrip = std::env::var("LYSIS_SKIP_ROUNDTRIP").as_deref() == Ok("1");
+    // On release builds (`!cfg!(debug_assertions)`), skip the redundant
+    // encode → decode round-trip on the trusted internal-replay path (the
+    // bytecode validator is already `cfg!(debug_assertions)`-gated, and
+    // encode/decode is a structural identity on the walker's `Program<F>`).
+    // Debug/test builds keep the round-trip probe active unless
+    // `LYSIS_SKIP_ROUNDTRIP=1` is set.
+    let skip_roundtrip =
+        !cfg!(debug_assertions) || std::env::var("LYSIS_SKIP_ROUNDTRIP").as_deref() == Ok("1");
     let decoded = if skip_roundtrip {
         bytecode
     } else {

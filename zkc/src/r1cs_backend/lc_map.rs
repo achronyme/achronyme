@@ -383,7 +383,11 @@ impl UsedSsaSet {
     pub(super) fn contains(&self, var: SsaVar) -> bool {
         let idx = var.0 as usize;
         if idx >= self.keep_prefix_vars && idx < self.min_retained_idx {
-            return false;
+            // Once a segment is evicted from the sliding window, we no longer know
+            // whether `var` was consumed before eviction. Returning `true`
+            // conservatively bars `forward_assert_eq_collapse` from unsoundly
+            // substituting a wire that may already appear in earlier constraints.
+            return true;
         }
         let segment_idx = idx / self.segment_bits;
         let offset = idx % self.segment_bits;

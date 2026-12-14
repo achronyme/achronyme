@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use memory::FieldBackend;
@@ -29,7 +30,7 @@ mod touch_profile;
 
 use super::linear::deduplicate_constraints;
 use super::predicates::{
-    compute_variable_frequency, count_nonlinear_constraints, is_linear,
+    compute_variable_frequency, count_nonlinear_constraints, is_linear_shape,
     retain_nontrivial_constraints,
 };
 use super::substitution::{apply_substitution_in_place, apply_substitution_to_constraint_in_place};
@@ -37,7 +38,7 @@ use super::timing::O1Timings;
 use super::types::{R1CSOptimizeResult, SubstitutionMap};
 use crate::r1cs::{Constraint, LinearCombination};
 pub(super) use gauss::{build_clusters_by_signal, solve_cluster_linear};
-use parallel::{apply_substitutions_to_all_constraints, solve_clusters_ordered};
+use parallel::{apply_substitutions_to_all_constraints, solve_clusters_ordered, ClusterInput};
 use touch_profile::log_substitution_touch;
 
 /// Clusters above this size fall back to the greedy iterative
@@ -144,12 +145,33 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         // sweep swaps without inspecting content — so the round avoids
         // holding a second copy of every linear row's term heap.
         let (linear_indices, linear_constraints) = timings.time(1, || {
-            let mut linear_indices: Vec<usize> = Vec::new();
-            for (idx, c) in constraints.iter().enumerate() {
-                if is_linear(c).is_some() {
-                    linear_indices.push(idx);
+            let linear_indices: Vec<usize> = if constraints.len() >= 4096 {
+                constraints
+                    .par_chunks(2048)
+                    .enumerate()
+                    .map(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * 2048;
+                        let mut out = Vec::new();
+                        for (offset, c) in chunk.iter().enumerate() {
+                            if is_linear_shape(c) {
+                                out.push(base + offset);
+                            }
+                        }
+                        out
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            } else {
+                let mut out = Vec::new();
+                for (idx, c) in constraints.iter().enumerate() {
+                    if is_linear_shape(c) {
+                        out.push(idx);
+                    }
                 }
-            }
+                out
+            };
             let mut linear_constraints: Vec<Constraint<F>> =
                 Vec::with_capacity(linear_indices.len());
             for &idx in &linear_indices {
@@ -227,16 +249,28 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         // solve as each cluster completes; rows of no-subs clusters
         // come back for the all-empty-round restore.
         let linear_total = linear_constraints.len();
-        let cluster_inputs: Vec<Vec<Constraint<F>>> = {
+        let cluster_inputs: Vec<ClusterInput<F>> = {
             let mut slots: Vec<Option<Constraint<F>>> =
                 linear_constraints.into_iter().map(Some).collect();
             clusters
                 .iter()
                 .map(|cluster| {
-                    cluster
-                        .iter()
-                        .map(|&i| slots[i].take().expect("clusters partition the linear rows"))
-                        .collect()
+                    if cluster.len() == 1 {
+                        ClusterInput::Single(
+                            slots[cluster[0]]
+                                .take()
+                                .expect("clusters partition the linear rows"),
+                        )
+                    } else {
+                        ClusterInput::Multi(
+                            cluster
+                                .iter()
+                                .map(|&i| {
+                                    slots[i].take().expect("clusters partition the linear rows")
+                                })
+                                .collect(),
+                        )
+                    }
                 })
                 .collect()
         };
@@ -257,11 +291,9 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         }
         let total_round_subs: usize = solved_clusters.iter().map(|s| s.subs.len()).sum();
         round_subs.reserve(total_round_subs);
-        let mut unsolved_rows: Vec<(usize, Vec<Constraint<F>>)> = Vec::new();
+        let mut unsolved_rows: Vec<(usize, ClusterInput<F>)> = Vec::new();
         for (cluster_idx, solved) in solved_clusters.into_iter().enumerate() {
-            for (k, v) in solved.subs {
-                round_subs.insert(k, v);
-            }
+            solved.subs.insert_into(&mut round_subs);
             residuals.extend(solved.residual);
             if let Some(rows) = solved.unsolved_rows {
                 unsolved_rows.push((cluster_idx, rows));
@@ -278,8 +310,15 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
             let mut restored: Vec<Option<Constraint<F>>> =
                 (0..linear_total).map(|_| None).collect();
             for (cluster_idx, rows) in unsolved_rows {
-                for (j, row) in rows.into_iter().enumerate() {
-                    restored[clusters[cluster_idx][j]] = Some(row);
+                match rows {
+                    ClusterInput::Single(row) => {
+                        restored[clusters[cluster_idx][0]] = Some(row);
+                    }
+                    ClusterInput::Multi(rows) => {
+                        for (j, row) in rows.into_iter().enumerate() {
+                            restored[clusters[cluster_idx][j]] = Some(row);
+                        }
+                    }
                 }
             }
             let survivors = std::mem::take(constraints);

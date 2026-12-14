@@ -98,14 +98,17 @@ fn lc_map_keep_last_reports_undefined_for_evicted_operand() {
 }
 
 #[test]
-fn used_ssa_keep_last_hides_old_marks_and_drops_segments() {
+fn used_ssa_keep_last_treats_evicted_vars_as_used_and_drops_segments() {
     let mut used = UsedSsaSet::with_segment_bits(64);
     used.set_keep_last_vars(Some(64));
 
     used.mark(SsaVar(1));
     used.mark(SsaVar(130));
 
-    assert!(!used.contains(SsaVar(1)));
+    // Evicted indices must conservatively report as used so forward_assert_eq_collapse
+    // can never unsoundly substitute a variable whose use bit was pruned.
+    assert!(used.contains(SsaVar(1)));
+    assert!(used.contains(SsaVar(2)));
     assert!(used.contains(SsaVar(130)));
     assert_eq!(used.word_count(), 1);
 }

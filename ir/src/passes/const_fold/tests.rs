@@ -72,33 +72,103 @@ fn alias_decompose_with_shared_result_emits_all_bit_consts() {
 fn alias_decompose_chain_emits_each_bit_distinctly() {
     let mut p: IrProgram = IrProgram::new();
     let v = SsaVar(0);
-    let bits = [SsaVar(1), SsaVar(2), SsaVar(3)];
+    let bit_groups = [
+        [SsaVar(1), SsaVar(2), SsaVar(3)],
+        [SsaVar(4), SsaVar(5), SsaVar(6)],
+        [SsaVar(7), SsaVar(8), SsaVar(9)],
+    ];
     p.push(Instruction::Const {
         result: v,
-        value: FieldElement::from_u64(5), // 0b101 — bits 0 and 2 are 1, bit 1 is 0
+        value: FieldElement::from_u64(5), // 0b101 — fits in 3 bits
     });
-    for &b in &bits {
+    for group in &bit_groups {
         p.push(Instruction::Decompose {
             result: v,
-            bit_results: vec![b],
+            bit_results: group.to_vec(),
             operand: v,
-            num_bits: 1,
+            num_bits: 3,
         });
     }
-    p.next_var = 4;
+    p.next_var = 10;
 
     constant_fold(&mut p);
 
-    // Each Decompose has num_bits=1, so each bit_var is the LSB
-    // of `5` from that Decompose's perspective. With num_bits=1
-    // the expansion only ever computes bit[0], regardless of the
-    // chain position. So all three bit_vars should be Const(1).
-    for &b in &bits {
-        let defined = p.iter().any(|i| {
-            matches!(i, Instruction::Const { result, value }
-                if *result == b && *value == FieldElement::one())
-        });
-        assert!(defined, "{b} should be Const(1)");
+    let expected = [
+        FieldElement::one(),
+        FieldElement::zero(),
+        FieldElement::one(),
+    ];
+    for group in &bit_groups {
+        for (&b, &want) in group.iter().zip(expected.iter()) {
+            let defined = p.iter().any(|i| {
+                matches!(i, Instruction::Const { result, value }
+                    if *result == b && *value == want)
+            });
+            assert!(defined, "{b} should be Const({want:?})");
+        }
+    }
+}
+
+/// Regression for Lean counterexample `constFold_decompose_overflow_unsound_counterexample`:
+/// `Decompose(Const(5), num_bits = 1)` is UNSAT in R1CS because `5 >= 2^1`;
+/// `constant_fold` must NOT fold it into a satisfiable `Const(1)` bit.
+#[test]
+fn decompose_overflow_constant_not_folded() {
+    let mut p: IrProgram = IrProgram::new();
+    let v = SsaVar(0);
+    let b0 = SsaVar(1);
+    p.push(Instruction::Const {
+        result: v,
+        value: FieldElement::from_u64(5),
+    });
+    p.push(Instruction::Decompose {
+        result: v,
+        bit_results: vec![b0],
+        operand: v,
+        num_bits: 1,
+    });
+    p.next_var = 2;
+
+    constant_fold(&mut p);
+
+    assert!(
+        matches!(
+            &p.instructions[1],
+            Instruction::Decompose { num_bits: 1, .. }
+        ),
+        "Decompose(Const(5), 1) must NOT fold because 5 >= 2^1"
+    );
+}
+
+/// Regression for `fits_in_bits` off-by-one at limb boundaries (`bits ∈ {64, 128, 192}`).
+#[test]
+fn fits_in_bits_limb_boundaries() {
+    use super::fits_in_bits;
+    use memory::Bn254Fr;
+
+    let two = FieldElement::<Bn254Fr>::from_u64(2);
+    let mut pow = FieldElement::<Bn254Fr>::one();
+    for exp in 0u32..=192 {
+        if matches!(exp, 0 | 1 | 63 | 64 | 65 | 127 | 128 | 129 | 191 | 192) {
+            // 2^exp does NOT fit in `exp` bits, but `2^exp - 1` does (for exp > 0)
+            assert!(
+                !fits_in_bits(&pow, exp),
+                "2^{exp} must NOT fit in {exp} bits"
+            );
+            if exp > 0 {
+                let below = pow.sub(&FieldElement::one());
+                assert!(
+                    fits_in_bits(&below, exp),
+                    "2^{exp} - 1 MUST fit in {exp} bits"
+                );
+            }
+            assert!(
+                fits_in_bits(&pow, exp + 1),
+                "2^{exp} MUST fit in {} bits",
+                exp + 1
+            );
+        }
+        pow = pow.mul(&two);
     }
 }
 

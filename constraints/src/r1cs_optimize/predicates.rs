@@ -63,6 +63,37 @@ impl VarFreq {
     }
 }
 
+/// Fast, allocation-free check equivalent to `is_linear(constraint).is_some()`.
+///
+/// Uses `LinearCombination::constant_value()`'s read-only `is_simplified`
+/// fast path so quadratic constraints (both `a` and `b` non-constant) return
+/// `false` with zero heap clones.
+pub(super) fn is_linear_shape<F: FieldBackend>(constraint: &Constraint<F>) -> bool {
+    let a_const = constraint.a.constant_value();
+    if let Some(k) = a_const {
+        if !k.is_zero() {
+            return true;
+        }
+        return if constraint.c.is_simplified() {
+            !constraint.c.terms.is_empty()
+        } else {
+            !constraint.c.simplify().terms.is_empty()
+        };
+    }
+    let b_const = constraint.b.constant_value();
+    if let Some(k) = b_const {
+        if !k.is_zero() {
+            return true;
+        }
+        return if constraint.c.is_simplified() {
+            !constraint.c.terms.is_empty()
+        } else {
+            !constraint.c.simplify().terms.is_empty()
+        };
+    }
+    false
+}
+
 /// Check if a constraint is linear (one side is a constant).
 ///
 /// Returns `Some((constant_value, other_lc, c_lc))` where the constraint
@@ -74,8 +105,7 @@ impl VarFreq {
 pub(super) fn is_linear<F: FieldBackend>(
     constraint: &Constraint<F>,
 ) -> Option<(FieldElement<F>, LinearCombination<F>, LinearCombination<F>)> {
-    let a_simplified = constraint.a.simplify();
-    if let Some(k) = a_simplified.constant_value() {
+    if let Some(k) = constraint.a.constant_value() {
         if !k.is_zero() {
             return Some((k, constraint.b.simplify(), constraint.c.simplify()));
         }
@@ -88,8 +118,7 @@ pub(super) fn is_linear<F: FieldBackend>(
         // C is also zero → trivially satisfied, handled elsewhere
         return None;
     }
-    let b_simplified = constraint.b.simplify();
-    if let Some(k) = b_simplified.constant_value() {
+    if let Some(k) = constraint.b.constant_value() {
         if !k.is_zero() {
             return Some((k, constraint.a.simplify(), constraint.c.simplify()));
         }
@@ -196,35 +225,41 @@ fn collect_constraint_vars<F: FieldBackend>(
 /// - `k1 * k2 = k3` where k1*k2 == k3 (fully constant, tautological)
 /// - `k * LC = C` where C - k*LC simplifies to zero (tautological linear)
 pub(super) fn is_trivially_satisfied<F: FieldBackend>(constraint: &Constraint<F>) -> bool {
-    let a = constraint.a.simplify();
-    let b = constraint.b.simplify();
-    let c = constraint.c.simplify();
+    let a_const = constraint.a.constant_value();
+    let b_const = constraint.b.constant_value();
+    // Fast path: genuinely quadratic constraints (neither A nor B is constant)
+    // are never trivially satisfied, avoiding three `.simplify()` clones.
+    if a_const.is_none() && b_const.is_none() {
+        return false;
+    }
+    let c_const = constraint.c.constant_value();
 
     // If A or B simplifies to zero, then A*B = 0, constraint holds iff C = 0
-    if (a.terms.is_empty() || b.terms.is_empty()) && c.terms.is_empty() {
+    let a_zero = a_const.is_some_and(|k| k.is_zero());
+    let b_zero = b_const.is_some_and(|k| k.is_zero());
+    let c_zero = c_const.is_some_and(|k| k.is_zero());
+    if (a_zero || b_zero) && c_zero {
         return true;
     }
 
     // All three are constants: verify k_a * k_b == k_c
-    if let (Some(ka), Some(kb), Some(kc)) =
-        (a.constant_value(), b.constant_value(), c.constant_value())
-    {
+    if let (Some(ka), Some(kb), Some(kc)) = (a_const, b_const, c_const) {
         return ka.mul(&kb) == kc;
     }
 
     // Tautological linear: k * LC = C where C == k*LC
     // This happens when variable substitution makes both sides identical.
-    if let Some(ka) = a.constant_value() {
+    if let Some(ka) = a_const {
         if !ka.is_zero() {
-            let diff = (c.clone() - b.clone() * ka).simplify();
+            let diff = (constraint.c.clone() - constraint.b.clone() * ka).simplify();
             if diff.terms.is_empty() {
                 return true;
             }
         }
     }
-    if let Some(kb) = b.constant_value() {
+    if let Some(kb) = b_const {
         if !kb.is_zero() {
-            let diff = (c - a * kb).simplify();
+            let diff = (constraint.c.clone() - constraint.a.clone() * kb).simplify();
             if diff.terms.is_empty() {
                 return true;
             }
@@ -265,18 +300,28 @@ pub(super) fn count_nonlinear_constraints<F: FieldBackend>(constraints: &[Constr
     if constraints.len() < PARALLEL_ANALYSIS_THRESHOLD {
         return constraints
             .iter()
-            .filter(|constraint| is_linear(constraint).is_none())
+            .filter(|constraint| !is_linear_shape(constraint))
             .count();
     }
 
     constraints
         .par_iter()
-        .filter(|constraint| is_linear(constraint).is_none())
+        .filter(|constraint| !is_linear_shape(constraint))
         .count()
 }
 
 /// Hash a simplified linear combination into a deterministic byte vector.
 pub(super) fn lc_fingerprint<F: FieldBackend>(lc: &LinearCombination<F>) -> Vec<u8> {
+    if lc.is_simplified() {
+        let mut bytes = Vec::with_capacity(lc.terms.len() * 40);
+        for (var, coeff) in &lc.terms {
+            bytes.extend_from_slice(&var.index().to_le_bytes());
+            for limb in coeff.to_canonical().iter() {
+                bytes.extend_from_slice(&limb.to_le_bytes());
+            }
+        }
+        return bytes;
+    }
     let simplified = lc.simplify();
     let mut bytes = Vec::with_capacity(simplified.terms.len() * 40);
     for (var, coeff) in &simplified.terms {

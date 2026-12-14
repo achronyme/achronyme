@@ -18,6 +18,10 @@ use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::passes::const_fold::fits_in_bits;
+use crate::passes::dense::DenseVarSet;
+use crate::types::SsaVar;
+
 pub(super) const NO_EVENT: u32 = u32::MAX;
 
 /// Why the fast path refused the stream. The caller falls back to
@@ -113,28 +117,6 @@ fn idx(id: lysis::intern::NodeId) -> u64 {
     id.index() as u64
 }
 
-/// Mirror of `const_fold`'s "constant value fits in `bits`" check on
-/// the `RangeCheck` propagation arm.
-fn fits_in_bits<F: FieldBackend>(val: &FieldElement<F>, bits: u32) -> bool {
-    let limbs = val.to_canonical();
-    if bits >= 64 {
-        let full_limbs_needed = (bits / 64) as usize;
-        let remaining_bits = bits % 64;
-        let mut ok = true;
-        for limb in limbs.iter().skip(full_limbs_needed + 1) {
-            if *limb != 0 {
-                ok = false;
-            }
-        }
-        if ok && full_limbs_needed < 4 && remaining_bits > 0 {
-            ok = limbs[full_limbs_needed] < (1u64 << remaining_bits);
-        }
-        ok
-    } else {
-        limbs[0] < (1u64 << bits) && limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0
-    }
-}
-
 fn limb_lex_lt<F: FieldBackend>(a: &FieldElement<F>, b: &FieldElement<F>) -> bool {
     let la = a.to_canonical();
     let lb = b.to_canonical();
@@ -148,17 +130,20 @@ fn limb_lex_le<F: FieldBackend>(a: &FieldElement<F>, b: &FieldElement<F>) -> boo
 }
 
 /// Fold decision for one pure node — mirror of the `const_fold` arms
-/// over the in-flight `constants` map. Returns the folded value when
-/// the post-fold instruction is `Const { result, value }`.
+/// over the in-flight `constants` and `uncond_bool` sets. Returns the
+/// folded value when the post-fold instruction is `Const { result, value }`.
 #[allow(clippy::too_many_lines)]
 fn fold_pure<F: FieldBackend>(
     key: &NodeKey<F>,
     constants: &FxHashMap<u64, FieldElement<F>>,
+    uncond_bool: &DenseVarSet,
 ) -> Option<FieldElement<F>> {
     let get = |v: &lysis::intern::NodeId| constants.get(&idx(*v)).copied();
+    let is_uncond_bool = |v: &lysis::intern::NodeId| uncond_bool.contains(SsaVar(idx(*v)));
     let one = FieldElement::<F>::one();
     let zero = FieldElement::<F>::zero();
     let is_bool = |v: FieldElement<F>| v.is_zero() || v == one;
+    let max_cmp_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(2);
     match key {
         NodeKey::Const(_) => None,
         NodeKey::Neg(operand) => get(operand).map(|v| v.neg()),
@@ -214,9 +199,7 @@ fn fold_pure<F: FieldBackend>(
             }
             let lhs_val = get(lhs);
             let rhs_val = get(rhs);
-            let lhs_zero = lhs_val.is_some_and(|v| v.is_zero());
-            let rhs_zero = rhs_val.is_some_and(|v| v.is_zero());
-            if lhs_zero && !rhs_zero {
+            if lhs_val.is_some_and(|v| v.is_zero()) && rhs_val.is_some_and(|v| !v.is_zero()) {
                 Some(zero)
             } else if rhs_val == Some(one) {
                 lhs_val
@@ -235,10 +218,10 @@ fn fold_pure<F: FieldBackend>(
             let true_val = get(if_true);
             let false_val = get(if_false);
             if let (Some(t), Some(f)) = (true_val, false_val) {
-                if t == f {
+                if t == f && is_uncond_bool(cond) {
                     Some(t)
                 } else {
-                    cond_val.map(|c| if c.is_zero() { f } else { t })
+                    cond_val.and_then(|c| is_bool(c).then(|| if c.is_zero() { f } else { t }))
                 }
             } else if let Some(c) = cond_val {
                 if c.is_zero() {
@@ -253,7 +236,7 @@ fn fold_pure<F: FieldBackend>(
             }
         }
         NodeKey::Not(operand) => get(operand).and_then(|v| {
-            if v.is_zero() || v == one {
+            if is_bool(v) {
                 Some(if v.is_zero() { one } else { zero })
             } else {
                 None
@@ -262,7 +245,10 @@ fn fold_pure<F: FieldBackend>(
         NodeKey::And(lhs, rhs) => {
             let lhs_val = get(lhs);
             let rhs_val = get(rhs);
-            if lhs_val.is_some_and(|v| v.is_zero()) || rhs_val.is_some_and(|v| v.is_zero()) {
+            let both_bool = is_uncond_bool(lhs) && is_uncond_bool(rhs);
+            if both_bool
+                && (lhs_val.is_some_and(|v| v.is_zero()) || rhs_val.is_some_and(|v| v.is_zero()))
+            {
                 Some(zero)
             } else if let (Some(a), Some(b)) = (lhs_val, rhs_val) {
                 (is_bool(a) && is_bool(b)).then(|| a.mul(&b))
@@ -273,7 +259,8 @@ fn fold_pure<F: FieldBackend>(
         NodeKey::Or(lhs, rhs) => {
             let lhs_val = get(lhs);
             let rhs_val = get(rhs);
-            if lhs_val == Some(one) || rhs_val == Some(one) {
+            let both_bool = is_uncond_bool(lhs) && is_uncond_bool(rhs);
+            if both_bool && (lhs_val == Some(one) || rhs_val == Some(one)) {
                 Some(one)
             } else if let (Some(a), Some(b)) = (lhs_val, rhs_val) {
                 (is_bool(a) && is_bool(b)).then(|| a.add(&b).sub(&a.mul(&b)))
@@ -289,18 +276,42 @@ fn fold_pure<F: FieldBackend>(
             (Some(a), Some(b)) => Some(if a != b { one } else { zero }),
             _ => None,
         },
-        NodeKey::IsLt(lhs, rhs) | NodeKey::IsLtBounded { lhs, rhs, .. } => {
-            match (get(lhs), get(rhs)) {
-                (Some(a), Some(b)) => Some(if limb_lex_lt(&a, &b) { one } else { zero }),
-                _ => None,
+        NodeKey::IsLt(lhs, rhs) => match (get(lhs), get(rhs)) {
+            (Some(a), Some(b))
+                if fits_in_bits(&a, max_cmp_bits) && fits_in_bits(&b, max_cmp_bits) =>
+            {
+                Some(if limb_lex_lt(&a, &b) { one } else { zero })
             }
-        }
-        NodeKey::IsLe(lhs, rhs) | NodeKey::IsLeBounded { lhs, rhs, .. } => {
-            match (get(lhs), get(rhs)) {
-                (Some(a), Some(b)) => Some(if limb_lex_le(&a, &b) { one } else { zero }),
-                _ => None,
+            _ => None,
+        },
+        NodeKey::IsLtBounded { lhs, rhs, bitwidth } => match (get(lhs), get(rhs)) {
+            (Some(a), Some(b))
+                if *bitwidth <= max_cmp_bits
+                    && fits_in_bits(&a, *bitwidth)
+                    && fits_in_bits(&b, *bitwidth) =>
+            {
+                Some(if limb_lex_lt(&a, &b) { one } else { zero })
             }
-        }
+            _ => None,
+        },
+        NodeKey::IsLe(lhs, rhs) => match (get(lhs), get(rhs)) {
+            (Some(a), Some(b))
+                if fits_in_bits(&a, max_cmp_bits) && fits_in_bits(&b, max_cmp_bits) =>
+            {
+                Some(if limb_lex_le(&a, &b) { one } else { zero })
+            }
+            _ => None,
+        },
+        NodeKey::IsLeBounded { lhs, rhs, bitwidth } => match (get(lhs), get(rhs)) {
+            (Some(a), Some(b))
+                if *bitwidth <= max_cmp_bits
+                    && fits_in_bits(&a, *bitwidth)
+                    && fits_in_bits(&b, *bitwidth) =>
+            {
+                Some(if limb_lex_le(&a, &b) { one } else { zero })
+            }
+            _ => None,
+        },
         // PoseidonHash / IntDiv / IntMod never fold (reference wildcard).
         NodeKey::PoseidonHash { .. } | NodeKey::IntDiv { .. } | NodeKey::IntMod { .. } => None,
     }
@@ -368,6 +379,10 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
     // `constants` map (includes `RangeCheck` propagation, which the
     // post-fold const-def view in `facts.rs` must NOT report).
     let mut constants: FxHashMap<u64, FieldElement<F>> = FxHashMap::default();
+    let mut uncond_bool = DenseVarSet::new();
+    let one = FieldElement::<F>::one();
+    let is_bool_fe = |v: FieldElement<F>| v.is_zero() || v == one;
+    let max_range_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(1);
 
     for (e, event) in events.enumerate() {
         if e as u64 >= NO_EVENT as u64 {
@@ -379,12 +394,33 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
             EmissionEventRef::Pure { id, key } => {
                 let r = idx(id);
                 out.define(r, e32)?;
+                if matches!(key, NodeKey::IsEq(_, _) | NodeKey::IsNeq(_, _)) {
+                    uncond_bool.insert(SsaVar(r));
+                }
                 if let NodeKey::Const(value) = key {
                     constants.insert(r, *value);
-                } else if let Some(val) = fold_pure(key, &constants) {
+                    if is_bool_fe(*value) {
+                        uncond_bool.insert(SsaVar(r));
+                    }
+                } else if let Some(val) = fold_pure(key, &constants, &uncond_bool) {
                     constants.insert(r, val);
+                    if is_bool_fe(val) {
+                        uncond_bool.insert(SsaVar(r));
+                    }
                     out.folded.insert(e32, val);
                 } else {
+                    match key {
+                        NodeKey::Not(op) if uncond_bool.contains(SsaVar(idx(*op))) => {
+                            uncond_bool.insert(SsaVar(r));
+                        }
+                        NodeKey::And(l, rh) | NodeKey::Or(l, rh)
+                            if uncond_bool.contains(SsaVar(idx(*l)))
+                                && uncond_bool.contains(SsaVar(idx(*rh))) =>
+                        {
+                            uncond_bool.insert(SsaVar(r));
+                        }
+                        _ => {}
+                    }
                     for_each_key_operand(key, |op| out.count_use(op));
                     match key {
                         NodeKey::IsLt(l, rh) => out.cmps.push(CmpSite {
@@ -441,6 +477,8 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                 } => {
                     out.define(idx(*result), e32)?;
                     out.count_use(idx(*operand));
+                    uncond_bool.insert(SsaVar(idx(*operand)));
+                    uncond_bool.insert(SsaVar(idx(*result)));
                 }
                 SideEffect::RangeCheck {
                     result,
@@ -450,11 +488,21 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                     out.define(idx(*result), e32)?;
                     out.count_use(idx(*operand));
                     let op = idx(*operand);
+                    let res = idx(*result);
+                    if *bits == 1 {
+                        uncond_bool.insert(SsaVar(op));
+                        uncond_bool.insert(SsaVar(res));
+                    }
                     // Constant propagation through a satisfied check
                     // (the instruction itself stays in the stream).
-                    if let Some(val) = constants.get(&op).copied() {
-                        if fits_in_bits(&val, *bits) {
-                            constants.insert(idx(*result), val);
+                    if *bits <= max_range_bits {
+                        if let Some(val) = constants.get(&op).copied() {
+                            if fits_in_bits(&val, *bits) {
+                                constants.insert(res, val);
+                                if is_bool_fe(val) {
+                                    uncond_bool.insert(SsaVar(res));
+                                }
+                            }
                         }
                     }
                     // Bound collection for bound_inference (tightest).

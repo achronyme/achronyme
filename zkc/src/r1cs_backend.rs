@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use ir::passes::dense::DenseVarSet;
 use ir::types::{Instruction as IrInstruction, IrProgram, SsaVar, Visibility as IrVisibility};
 
 use crate::error::R1CSError;
@@ -75,11 +76,11 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     pub prime_id: PrimeId,
     /// SSA variables proven to be boolean by bool_prop analysis.
     /// Boolean enforcement constraints are skipped for these.
-    proven_boolean: std::collections::HashSet<ir::types::SsaVar>,
+    proven_boolean: DenseVarSet,
     /// SSA variables for which boolean enforcement (v * (1-v) = 0) has already
     /// been emitted. Avoids duplicate constraints when the same condition
     /// is used in multiple Mux/And/Or instructions.
-    bool_enforced: std::collections::HashSet<ir::types::SsaVar>,
+    bool_enforced: DenseVarSet,
     /// Maps each R1CS constraint index to the IR instruction that generated it.
     /// Built during `compile_ir`, parallel to `cs.constraints()`. Skipped when
     /// `track_constraint_origins` is false (see `R1CSCompiler::new_lean`).
@@ -150,6 +151,14 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     /// substitute fresh private assignment targets without keeping a global
     /// substitution map.
     used_ssa: UsedSsaSet,
+    /// Dense bitset over `SsaVar.0`: set ONLY for SSA values whose cached LC is
+    /// a freshly allocated, unaliased, unconstrained private witness wire
+    /// (`Input { visibility: Witness }` or `WitnessCall` outputs). Any
+    /// overwrite or collapse clears the bit, guaranteeing `forward_assert_eq_collapse`
+    /// never drops constraints on already-constrained wires (`Mul`, `Div`, `IsEq`,
+    /// `PoseidonHash`, `Decompose`, `IntDivMod`), pass-through aliases (`Assert`,
+    /// `RangeCheck`, `AssertEq`), or double-`AssertEq` targets.
+    fresh_unconstrained_ssa: DenseVarSet,
     /// Proven bit-width bounds from `RangeCheck`, used by `IsLt`/`IsLe`.
     range_bounds: HashMap<SsaVar, u32>,
     /// Cached divmod gadgets: `(lhs, rhs, max_bits) → (q_lc, r_lc)`.

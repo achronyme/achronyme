@@ -228,8 +228,9 @@ fn const_fold_no_fold_on_variable() {
 }
 
 #[test]
-fn const_fold_div_zero_numerator() {
-    // 0 / x → 0 (even if x is not constant)
+fn const_fold_div_zero_numerator_witness_not_folded() {
+    // Regression for Lean counterexample `constFold_div_zero_unsound_counterexample`:
+    // 0 / x for witness x MUST NOT fold because Div emits `x * x_inv = 1` (x != 0).
     let mut p: IrProgram = IrProgram::new();
     let zero = p.fresh_var();
     p.push(Instruction::Const {
@@ -251,11 +252,103 @@ fn const_fold_div_zero_numerator() {
 
     const_fold::constant_fold(&mut p);
 
-    if let Instruction::Const { value, .. } = &p.instructions()[2] {
-        assert!(value.is_zero(), "0/x should fold to 0");
-    } else {
-        panic!("expected Const(0) for 0/x");
-    }
+    assert!(
+        matches!(&p.instructions()[2], Instruction::Div { .. }),
+        "0 / witness_x must NOT fold (must preserve x != 0), got {:?}",
+        p.instructions()[2]
+    );
+}
+
+#[test]
+fn const_fold_div_zero_numerator_const_nonzero_folds() {
+    // 0 / Const(5) safely folds to Const(0); 0 / Const(0) does NOT fold.
+    let mut p: IrProgram = IrProgram::new();
+    let zero = p.fresh_var();
+    p.push(Instruction::Const {
+        result: zero,
+        value: FieldElement::ZERO,
+    });
+    let five = p.fresh_var();
+    p.push(Instruction::Const {
+        result: five,
+        value: FieldElement::from_u64(5),
+    });
+    let ok_div = p.fresh_var();
+    p.push(Instruction::Div {
+        result: ok_div,
+        lhs: zero,
+        rhs: five,
+    });
+    let bad_div = p.fresh_var();
+    p.push(Instruction::Div {
+        result: bad_div,
+        lhs: zero,
+        rhs: zero,
+    });
+
+    const_fold::constant_fold(&mut p);
+
+    assert!(
+        matches!(&p.instructions()[2], Instruction::Const { value, .. } if value.is_zero()),
+        "0 / Const(5) should fold to Const(0)"
+    );
+    assert!(
+        matches!(&p.instructions()[3], Instruction::Div { .. }),
+        "0 / Const(0) must NOT fold"
+    );
+}
+
+#[test]
+fn const_fold_mux_non_boolean_cond_not_folded() {
+    // Mux(Const(2), Const(10), Const(20)) and Mux(witness, Const(7), Const(7))
+    // must NOT fold because R1CS enforces `cond * (1 - cond) = 0`.
+    let mut p: IrProgram = IrProgram::new();
+    let two = p.fresh_var();
+    p.push(Instruction::Const {
+        result: two,
+        value: FieldElement::from_u64(2),
+    });
+    let a = p.fresh_var();
+    p.push(Instruction::Const {
+        result: a,
+        value: FieldElement::from_u64(10),
+    });
+    let b = p.fresh_var();
+    p.push(Instruction::Const {
+        result: b,
+        value: FieldElement::from_u64(20),
+    });
+    let w = p.fresh_var();
+    p.push(Instruction::Input {
+        result: w,
+        name: "w".into(),
+        visibility: ir::Visibility::Witness,
+    });
+    let m1 = p.fresh_var();
+    p.push(Instruction::Mux {
+        result: m1,
+        cond: two,
+        if_true: a,
+        if_false: b,
+    });
+    let m2 = p.fresh_var();
+    p.push(Instruction::Mux {
+        result: m2,
+        cond: w,
+        if_true: a,
+        if_false: a,
+    });
+
+    const_fold::constant_fold(&mut p);
+
+    assert!(
+        matches!(&p.instructions()[4], Instruction::Mux { .. }),
+        "Mux(Const(2), 10, 20) must NOT fold"
+    );
+    assert!(
+        matches!(&p.instructions()[5], Instruction::Mux { .. }),
+        "Mux(witness, 10, 10) must NOT fold"
+    );
 }
 
 #[test]

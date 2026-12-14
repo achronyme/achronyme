@@ -50,6 +50,34 @@ impl DenseVarSet {
         newly
     }
 
+    /// Remove `v` if present. Returns `true` iff it was present.
+    pub fn remove(&mut self, v: SsaVar) -> bool {
+        let i = v.0 as usize;
+        let word = i / 64;
+        let Some(slot) = self.words.get_mut(word) else {
+            return false;
+        };
+        let mask = 1u64 << (i % 64);
+        let was_present = *slot & mask != 0;
+        *slot &= !mask;
+        was_present
+    }
+
+    /// Remove all variables from the set.
+    pub fn clear(&mut self) {
+        self.words.clear();
+    }
+
+    /// Number of variables currently stored in the set.
+    pub fn len(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// True when the set contains no variables.
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
     /// Iterate the contained variables in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = SsaVar> + '_ {
         self.words.iter().enumerate().flat_map(|(wi, &w)| {

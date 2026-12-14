@@ -1,6 +1,33 @@
 use super::*;
 
 impl<F: FieldBackend> R1CSCompiler<F> {
+    /// Maximum `max_bits` for sound `IntDiv` / `IntMod` over the active prime field.
+    ///
+    /// The three `max_bits`-bit range checks (`q < 2^M`, `r < 2^M`, `b - r - 1 < 2^M`)
+    /// guarantee `0 < b < 2^(M+1)` and `b * q + r < 2^(2M + 1)`. Preventing both
+    /// division-by-zero forgery (`r + (b - r - 1) + 1 = p`) and modular wraparound
+    /// (`b * q + r >= p`) requires `2^(2M + 1) <= p`, i.e., `2M + 1 < modulus_bit_size`,
+    /// which holds iff `M <= (modulus_bit_size - 2) / 2` (126 on BN254 / BLS12-381,
+    /// 31 on Goldilocks).
+    fn max_divmod_bits(&self) -> u32 {
+        self.prime_id.modulus_bit_size().saturating_sub(2) / 2
+    }
+
+    fn validate_divmod_bits(&self, op: &str, max_bits: u32) -> Result<(), R1CSError> {
+        let cap = self.max_divmod_bits();
+        if max_bits > cap {
+            return Err(R1CSError::UnsupportedOperation(
+                format!(
+                    "{op} max_bits {max_bits} exceeds field safe maximum {cap} \
+                     (requires 2^(2*max_bits + 1) <= p for {})",
+                    self.prime_id
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn compile_int_div(
         &mut self,
         result: SsaVar,
@@ -8,6 +35,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         rhs: SsaVar,
         max_bits: u32,
     ) -> Result<(), R1CSError> {
+        self.validate_divmod_bits("IntDiv", max_bits)?;
         let cache_key = (lhs, rhs, max_bits);
         if let Some((cached_q, _)) = self.divmod_cache.get(&cache_key) {
             // Reuse cached quotient from a previous divmod on same operands
@@ -54,6 +82,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         rhs: SsaVar,
         max_bits: u32,
     ) -> Result<(), R1CSError> {
+        self.validate_divmod_bits("IntMod", max_bits)?;
         let cache_key = (lhs, rhs, max_bits);
         if let Some((_, cached_r)) = self.divmod_cache.get(&cache_key) {
             // Reuse cached remainder from a previous divmod on same operands

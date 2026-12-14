@@ -18,6 +18,15 @@ pub(crate) fn power_of_two_generic<F: FieldBackend>(n: u32) -> FieldElement<F> {
     result
 }
 
+/// Build `1 - bit_var` without temporary single-element `Vec` reallocations.
+#[inline]
+pub(crate) fn one_minus_var<F: FieldBackend>(var: Variable) -> LinearCombination<F> {
+    let mut lc = LinearCombination::zero();
+    lc.add_term(Variable::ONE, FieldElement::<F>::one());
+    lc.add_term(var, FieldElement::<F>::one().neg());
+    lc
+}
+
 /// R1CS gadget methods: reusable constraint-generation helpers.
 impl<F: FieldBackend> R1CSCompiler<F> {
     /// Convert a `LinearCombination` to a `Variable`.
@@ -159,11 +168,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.cs.enforce(
                 LinearCombination::from_variable(bit_var),
-                LinearCombination::from_constant(FieldElement::<F>::one())
-                    - LinearCombination::from_variable(bit_var),
+                one_minus_var(bit_var),
                 LinearCombination::zero(),
             );
-            sum = sum + LinearCombination::from_variable(bit_var) * coeff;
+            sum.add_term(bit_var, coeff);
             coeff = coeff.mul(&two);
             self.push_witness_op(WitnessOp::BitExtract {
                 target: bit_var,
@@ -212,11 +220,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.cs.enforce(
                 LinearCombination::from_variable(bit_var),
-                LinearCombination::from_constant(FieldElement::<F>::one())
-                    - LinearCombination::from_variable(bit_var),
+                one_minus_var(bit_var),
                 LinearCombination::zero(),
             );
-            sum = sum + LinearCombination::from_variable(bit_var) * coeff;
+            sum.add_term(bit_var, coeff);
             coeff = coeff.mul(&two);
             self.push_witness_op(WitnessOp::BitExtract {
                 target: bit_var,

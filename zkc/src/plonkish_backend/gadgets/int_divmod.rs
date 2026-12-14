@@ -13,6 +13,14 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         b_cell: CellRef,
         max_bits: u32,
     ) -> Result<(CellRef, CellRef), PlonkishError> {
+        let cap = F::PRIME_ID.modulus_bit_size().saturating_sub(2) / 2;
+        if max_bits > cap {
+            return Err(PlonkishError::MissingInput(format!(
+                "IntDiv/IntMod max_bits {max_bits} exceeds field safe maximum {cap} \
+                 (requires 2^(2*max_bits + 1) <= p for {})",
+                F::PRIME_ID
+            )));
+        }
         // Allocate witness cells for q and r
         let q_row = self.alloc_row();
         let q_cell = CellRef {

@@ -19,9 +19,61 @@ use crate::r1cs_optimize::types::SubstitutionMap;
 /// before any one-pass composition rewrites them: the cycle resolver
 /// reconstructs each component's coupled system from its members' values,
 /// and a partially-composed value is no longer that system.
+/// Dense L3-resident bitset filter for `SubstitutionMap` keys when indices are
+/// compact, avoiding millions of L3-missing hash probes during cycle detection
+/// and survivor cleaning.
+pub(super) struct SubKeyFilter {
+    words: Vec<u64>,
+    dense: bool,
+}
+
+impl SubKeyFilter {
+    pub(super) fn from_subs<F: FieldBackend>(subs: &SubstitutionMap<F>) -> Self {
+        let len = subs.len();
+        if len == 0 {
+            return Self {
+                words: Vec::new(),
+                dense: true,
+            };
+        }
+        let max_key = subs.keys().copied().max().unwrap_or(0);
+        // Only build dense bitset when wire space is compact (always true for
+        // compiled circuits; avoids giant alloc on synthetic sparse indices).
+        if max_key <= len.saturating_mul(16).max(65_536) {
+            let mut words = vec![0u64; (max_key >> 6) + 1];
+            for &k in subs.keys() {
+                words[k >> 6] |= 1u64 << (k & 63);
+            }
+            Self { words, dense: true }
+        } else {
+            Self {
+                words: Vec::new(),
+                dense: false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains<F: FieldBackend>(&self, subs: &SubstitutionMap<F>, key: usize) -> bool {
+        if self.dense {
+            let word = key >> 6;
+            self.words
+                .get(word)
+                .is_some_and(|w| (w & (1u64 << (key & 63))) != 0)
+        } else {
+            subs.contains_key(&key)
+        }
+    }
+}
+
 pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
 ) -> Vec<Constraint<F>> {
+    if all_subs.is_empty() {
+        return Vec::new();
+    }
+    let key_filter = SubKeyFilter::from_subs(all_subs);
+
     // Only wires that reference another key can sit in a cycle. Build the
     // induced subgraph over those (and their targets) -- a small fraction of
     // the map at scale -- so Tarjan never walks the millions of acyclic
@@ -33,13 +85,12 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
     let mut active: FxHashSet<usize> = FxHashSet::default();
     let mut self_looped: FxHashSet<usize> = FxHashSet::default();
     for (&k, lc) in all_subs.iter() {
-        let mut seen: FxHashSet<usize> = FxHashSet::default();
         let mut targets: Vec<usize> = Vec::new();
         for (var, _) in lc.terms() {
             let j = var.index();
             if j == k {
                 self_looped.insert(k);
-            } else if all_subs.contains_key(&j) && seen.insert(j) {
+            } else if key_filter.contains(all_subs, j) && !targets.contains(&j) {
                 targets.push(j);
             }
         }

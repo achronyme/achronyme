@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 use diagnostics::SpanRange;
 
 use memory::FieldBackend;
 
+use super::dense::DenseVarSet;
 use crate::types::{Instruction, IrProgram, SsaVar, Visibility};
 
 /// Taint level for an SSA variable.
@@ -82,6 +83,98 @@ impl fmt::Display for TaintWarning {
     }
 }
 
+/// Run under-constrained / unused input analysis without constructing the
+/// per-instruction `HashMap<SsaVar, Taint>`.
+///
+/// Produces the exact same `Vec<TaintWarning>` in the same order as
+/// [`taint_analysis`], using dense bitsets and zero-allocation operand
+/// traversal (`for_each_operand`) instead of SipHash sets and per-instruction
+/// `Vec<SsaVar>` clones.
+pub fn taint_warnings<F: FieldBackend>(program: &IrProgram<F>) -> Vec<TaintWarning> {
+    let cap = program.next_var() as usize;
+    let mut inputs: Vec<(SsaVar, String, Visibility)> = Vec::new();
+    let mut used_vars = DenseVarSet::with_capacity(cap);
+    let mut constrained_vars = DenseVarSet::with_capacity(cap);
+
+    for inst in &program.instructions {
+        inst.for_each_operand(|v| {
+            used_vars.insert(v);
+        });
+        match inst {
+            Instruction::Input {
+                result,
+                name,
+                visibility,
+            } => {
+                inputs.push((*result, name.clone(), *visibility));
+            }
+            Instruction::AssertEq { lhs, rhs, .. } => {
+                constrained_vars.insert(*lhs);
+                constrained_vars.insert(*rhs);
+            }
+            Instruction::RangeCheck { operand, .. }
+            | Instruction::Assert { operand, .. }
+            | Instruction::Decompose { operand, .. } => {
+                constrained_vars.insert(*operand);
+            }
+            _ => {}
+        }
+    }
+
+    propagate_constrained(program, &mut constrained_vars);
+    collect_warnings(program, &inputs, &used_vars, &constrained_vars)
+}
+
+fn propagate_constrained<F: FieldBackend>(
+    program: &IrProgram<F>,
+    constrained_vars: &mut DenseVarSet,
+) {
+    loop {
+        let mut changed = false;
+        for inst in program.iter().rev() {
+            let result = inst.result_var();
+            if constrained_vars.contains(result) {
+                inst.for_each_operand(|op| {
+                    if constrained_vars.insert(op) {
+                        changed = true;
+                    }
+                });
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn collect_warnings<F: FieldBackend>(
+    program: &IrProgram<F>,
+    inputs: &[(SsaVar, String, Visibility)],
+    used_vars: &DenseVarSet,
+    constrained_vars: &DenseVarSet,
+) -> Vec<TaintWarning> {
+    let mut warnings = Vec::new();
+    for (var, name, visibility) in inputs {
+        let span = program.input_spans.get(name).cloned();
+        if !used_vars.contains(*var) {
+            warnings.push(TaintWarning::UnusedInput {
+                name: name.clone(),
+                var: *var,
+                visibility: *visibility,
+                span,
+            });
+        } else if !constrained_vars.contains(*var) {
+            warnings.push(TaintWarning::UnderConstrained {
+                name: name.clone(),
+                var: *var,
+                visibility: *visibility,
+                span,
+            });
+        }
+    }
+    warnings
+}
+
 /// Run taint analysis on an IR program.
 ///
 /// Returns the taint map and a list of warnings about under-constrained
@@ -89,11 +182,11 @@ impl fmt::Display for TaintWarning {
 pub fn taint_analysis<F: FieldBackend>(
     program: &IrProgram<F>,
 ) -> (HashMap<SsaVar, Taint>, Vec<TaintWarning>) {
-    // Collect all input variables
+    let cap = program.next_var() as usize;
     let mut inputs: Vec<(SsaVar, String, Visibility)> = Vec::new();
     let mut taints: HashMap<SsaVar, Taint> = HashMap::new();
-    let mut used_vars: HashSet<SsaVar> = HashSet::new();
-    let mut constrained_vars: HashSet<SsaVar> = HashSet::new();
+    let mut used_vars = DenseVarSet::with_capacity(cap);
+    let mut constrained_vars = DenseVarSet::with_capacity(cap);
 
     // Forward pass: compute taints and track usage
     for inst in &program.instructions {
@@ -256,44 +349,9 @@ pub fn taint_analysis<F: FieldBackend>(
     // Backward fixpoint: propagate constrained status transitively.
     // If a result is constrained, its operands are also constrained.
     // SSA is acyclic, so we iterate backward until no changes.
-    loop {
-        let mut changed = false;
-        for inst in program.iter().rev() {
-            let result = inst.result_var();
-            if constrained_vars.contains(&result) {
-                for op in inst.operands() {
-                    if constrained_vars.insert(op) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    propagate_constrained(program, &mut constrained_vars);
 
-    // Generate warnings
-    let mut warnings = Vec::new();
-    for (var, name, visibility) in &inputs {
-        let span = program.input_spans.get(name).cloned();
-        if !used_vars.contains(var) {
-            warnings.push(TaintWarning::UnusedInput {
-                name: name.clone(),
-                var: *var,
-                visibility: *visibility,
-                span,
-            });
-        } else if !constrained_vars.contains(var) {
-            warnings.push(TaintWarning::UnderConstrained {
-                name: name.clone(),
-                var: *var,
-                visibility: *visibility,
-                span,
-            });
-        }
-    }
-
+    let warnings = collect_warnings(program, &inputs, &used_vars, &constrained_vars);
     (taints, warnings)
 }
 

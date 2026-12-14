@@ -66,6 +66,353 @@ fn assert_eq_keeps_constraint_for_used_or_public_lhs() {
         "public lhs must stay constrained to preserve the public interface"
     );
 }
+
+#[test]
+fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases() {
+    // 1. Double AssertEq on a fresh private wire: `AssertEq(x, y); AssertEq(x, z)`.
+    //    First AssertEq collapses `x -> y`; second MUST emit `y == z` (must not overwrite `x -> z`).
+    let mut double_prog: IrProgram = IrProgram::new();
+    let x = double_prog.fresh_var();
+    let y = double_prog.fresh_var();
+    let z = double_prog.fresh_var();
+    let e1 = double_prog.fresh_var();
+    let e2 = double_prog.fresh_var();
+    double_prog.push(Instruction::Input {
+        result: y,
+        name: "y".into(),
+        visibility: IrVisibility::Public,
+    });
+    double_prog.push(Instruction::Input {
+        result: z,
+        name: "z".into(),
+        visibility: IrVisibility::Public,
+    });
+    double_prog.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: IrVisibility::Witness,
+    });
+    double_prog.push(Instruction::AssertEq {
+        result: e1,
+        lhs: x,
+        rhs: y,
+        message: None,
+    });
+    double_prog.push(Instruction::AssertEq {
+        result: e2,
+        lhs: x,
+        rhs: z,
+        message: None,
+    });
+
+    let mut double_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    double_rc.compile_ir(&double_prog).unwrap();
+    assert_eq!(
+        double_rc.cs.num_constraints(),
+        1,
+        "second AssertEq on collapsed fresh wire must emit y == z"
+    );
+    // Forged witness with y = 1, z = 2 MUST be rejected!
+    let forged = vec![
+        FieldElement::ONE,
+        FieldElement::from_u64(1),
+        FieldElement::from_u64(2),
+        FieldElement::from_u64(1),
+    ];
+    assert!(
+        double_rc.cs.verify(&forged).is_err(),
+        "double AssertEq must reject y != z"
+    );
+
+    // 2. Mul output followed by AssertEq(m, pub_out): `m`'s wire is already constrained
+    //    in `a * b = m`, so collapsing `m -> pub_out` would drop `a * b == pub_out`!
+    let mut mul_prog: IrProgram = IrProgram::new();
+    let out = mul_prog.fresh_var();
+    let a = mul_prog.fresh_var();
+    let b = mul_prog.fresh_var();
+    let m = mul_prog.fresh_var();
+    let eq = mul_prog.fresh_var();
+    mul_prog.push(Instruction::Input {
+        result: out,
+        name: "out".into(),
+        visibility: IrVisibility::Public,
+    });
+    mul_prog.push(Instruction::Input {
+        result: a,
+        name: "a".into(),
+        visibility: IrVisibility::Witness,
+    });
+    mul_prog.push(Instruction::Input {
+        result: b,
+        name: "b".into(),
+        visibility: IrVisibility::Witness,
+    });
+    mul_prog.push(Instruction::Mul {
+        result: m,
+        lhs: a,
+        rhs: b,
+    });
+    mul_prog.push(Instruction::AssertEq {
+        result: eq,
+        lhs: m,
+        rhs: out,
+        message: None,
+    });
+
+    let mut mul_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    mul_rc.compile_ir(&mul_prog).unwrap();
+    assert_eq!(
+        mul_rc.cs.num_constraints(),
+        2,
+        "AssertEq(Mul(..), out) must NOT collapse the constrained Mul output wire"
+    );
+    // Forged witness with a=2, b=3, m=6, out=999 MUST be rejected!
+    let forged_mul = vec![
+        FieldElement::ONE,
+        FieldElement::from_u64(999),
+        FieldElement::from_u64(2),
+        FieldElement::from_u64(3),
+        FieldElement::from_u64(6),
+    ];
+    assert!(
+        mul_rc.cs.verify(&forged_mul).is_err(),
+        "AssertEq(Mul(a,b), out) must reject a*b != out under new_lean()"
+    );
+
+    // 3. Pass-through alias: `r = AssertEq(fresh_w, pub_y); AssertEq(r, pub_z)`.
+    //    `r` aliases `pub_y` and is NOT a fresh unconstrained private wire!
+    let mut alias_prog: IrProgram = IrProgram::new();
+    let py = alias_prog.fresh_var();
+    let pz = alias_prog.fresh_var();
+    let fw = alias_prog.fresh_var();
+    let r1 = alias_prog.fresh_var();
+    let r2 = alias_prog.fresh_var();
+    alias_prog.push(Instruction::Input {
+        result: py,
+        name: "py".into(),
+        visibility: IrVisibility::Public,
+    });
+    alias_prog.push(Instruction::Input {
+        result: pz,
+        name: "pz".into(),
+        visibility: IrVisibility::Public,
+    });
+    alias_prog.push(Instruction::Input {
+        result: fw,
+        name: "fw".into(),
+        visibility: IrVisibility::Witness,
+    });
+    alias_prog.push(Instruction::AssertEq {
+        result: r1,
+        lhs: fw,
+        rhs: py,
+        message: None,
+    });
+    alias_prog.push(Instruction::AssertEq {
+        result: r2,
+        lhs: r1,
+        rhs: pz,
+        message: None,
+    });
+
+    let mut alias_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    alias_rc.compile_ir(&alias_prog).unwrap();
+    assert_eq!(
+        alias_rc.cs.num_constraints(),
+        1,
+        "AssertEq on pass-through alias r1 must emit py == pz"
+    );
+}
+
+#[test]
+fn bitwidth_and_divmod_overflow_guards_reject_unsound_parameters() {
+    use memory::field::GoldilocksFr;
+
+    // 1. RangeCheck(x, 254) on BN254 (2^254 > p) must be rejected.
+    let mut rc_prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let x = rc_prog.fresh_var();
+    let r = rc_prog.fresh_var();
+    rc_prog.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: IrVisibility::Witness,
+    });
+    rc_prog.push(Instruction::RangeCheck {
+        result: r,
+        operand: x,
+        bits: 254,
+    });
+    let mut rc = R1CSCompiler::<Bn254Fr>::new();
+    assert!(
+        rc.compile_ir(&rc_prog).is_err(),
+        "RangeCheck(254) on BN254 must fail because 2^254 > p"
+    );
+
+    // 2. Decompose(x, 254) on BN254 and mismatched bit_results length must be rejected.
+    let mut dec_prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let dx = dec_prog.fresh_var();
+    let dr = dec_prog.fresh_var();
+    let b0 = dec_prog.fresh_var();
+    dec_prog.push(Instruction::Input {
+        result: dx,
+        name: "x".into(),
+        visibility: IrVisibility::Witness,
+    });
+    dec_prog.push(Instruction::Decompose {
+        result: dr,
+        bit_results: vec![b0],
+        operand: dx,
+        num_bits: 4, // mismatched len 1 != 4
+    });
+    let mut dec_rc = R1CSCompiler::<Bn254Fr>::new();
+    assert!(
+        dec_rc.compile_ir(&dec_prog).is_err(),
+        "Decompose with bit_results.len() != num_bits must fail"
+    );
+
+    // 3. IsLtBounded(a, b, 253) on BN254 (2^254 > p) must be rejected.
+    let mut cmp_prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let ca = cmp_prog.fresh_var();
+    let cb = cmp_prog.fresh_var();
+    let cr = cmp_prog.fresh_var();
+    cmp_prog.push(Instruction::Input {
+        result: ca,
+        name: "a".into(),
+        visibility: IrVisibility::Witness,
+    });
+    cmp_prog.push(Instruction::Input {
+        result: cb,
+        name: "b".into(),
+        visibility: IrVisibility::Witness,
+    });
+    cmp_prog.push(Instruction::IsLtBounded {
+        result: cr,
+        lhs: ca,
+        rhs: cb,
+        bitwidth: 253,
+    });
+    let mut cmp_rc = R1CSCompiler::<Bn254Fr>::new();
+    assert!(
+        cmp_rc.compile_ir(&cmp_prog).is_err(),
+        "IsLtBounded(253) on BN254 must fail because 2^254 > p"
+    );
+
+    // 4. IntDiv(a, b, 127) on BN254 (2^(2*127+1) = 2^255 > p) must be rejected;
+    //    IntDiv(a, b, 126) succeeds.
+    let make_div_prog = |max_bits: u32| {
+        let mut p: IrProgram<Bn254Fr> = IrProgram::new();
+        let a = p.fresh_var();
+        let b = p.fresh_var();
+        let q = p.fresh_var();
+        p.push(Instruction::Input {
+            result: a,
+            name: "a".into(),
+            visibility: IrVisibility::Witness,
+        });
+        p.push(Instruction::Input {
+            result: b,
+            name: "b".into(),
+            visibility: IrVisibility::Witness,
+        });
+        p.push(Instruction::IntDiv {
+            result: q,
+            lhs: a,
+            rhs: b,
+            max_bits,
+        });
+        p
+    };
+    let mut div_bad = R1CSCompiler::<Bn254Fr>::new();
+    assert!(
+        div_bad.compile_ir(&make_div_prog(127)).is_err(),
+        "IntDiv(max_bits=127) on BN254 must fail"
+    );
+    let mut div_ok = R1CSCompiler::<Bn254Fr>::new();
+    assert!(
+        div_ok.compile_ir(&make_div_prog(126)).is_ok(),
+        "IntDiv(max_bits=126) on BN254 must succeed"
+    );
+
+    // 5. Goldilocks (64-bit prime): IntMod(max_bits=32) fails, IntMod(max_bits=31) succeeds.
+    let make_gl_mod = |max_bits: u32| {
+        let mut p: IrProgram<GoldilocksFr> = IrProgram::new();
+        let a = p.fresh_var();
+        let b = p.fresh_var();
+        let r = p.fresh_var();
+        p.push(Instruction::Input {
+            result: a,
+            name: "a".into(),
+            visibility: IrVisibility::Witness,
+        });
+        p.push(Instruction::Input {
+            result: b,
+            name: "b".into(),
+            visibility: IrVisibility::Witness,
+        });
+        p.push(Instruction::IntMod {
+            result: r,
+            lhs: a,
+            rhs: b,
+            max_bits,
+        });
+        p
+    };
+    let mut gl_bad = R1CSCompiler::<GoldilocksFr>::new();
+    gl_bad.prime_id = memory::field::PrimeId::Goldilocks;
+    assert!(gl_bad.compile_ir(&make_gl_mod(32)).is_err());
+    let mut gl_ok = R1CSCompiler::<GoldilocksFr>::new();
+    gl_ok.prime_id = memory::field::PrimeId::Goldilocks;
+    assert!(gl_ok.compile_ir(&make_gl_mod(31)).is_ok());
+
+    // 6. Unbounded IsLt after RangeCheck(a, 253) on BN254 MUST enforce 252-bit range on `a`
+    //    (cannot reuse unsafe 253-bit bound).
+    let mut wide_lt_prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let wa = wide_lt_prog.fresh_var();
+    let wb = wide_lt_prog.fresh_var();
+    let wra = wide_lt_prog.fresh_var();
+    let wlt = wide_lt_prog.fresh_var();
+    let weq = wide_lt_prog.fresh_var();
+    let wone = wide_lt_prog.fresh_var();
+    wide_lt_prog.push(Instruction::Input {
+        result: wa,
+        name: "a".into(),
+        visibility: IrVisibility::Witness,
+    });
+    wide_lt_prog.push(Instruction::Input {
+        result: wb,
+        name: "b".into(),
+        visibility: IrVisibility::Witness,
+    });
+    wide_lt_prog.push(Instruction::RangeCheck {
+        result: wra,
+        operand: wa,
+        bits: 253,
+    });
+    wide_lt_prog.push(Instruction::IsLt {
+        result: wlt,
+        lhs: wa,
+        rhs: wb,
+    });
+    wide_lt_prog.push(Instruction::Const {
+        result: wone,
+        value: FieldElement::ONE,
+    });
+    wide_lt_prog.push(Instruction::AssertEq {
+        result: weq,
+        lhs: wlt,
+        rhs: wone,
+        message: None,
+    });
+    let mut wide_rc = R1CSCompiler::<Bn254Fr>::new();
+    wide_rc.compile_ir(&wide_lt_prog).unwrap();
+    // 253-bit RangeCheck (254) + 252-bit range on a (253) + 252-bit range on b (253)
+    // + 253-bit diff decomp (254) + AssertEq (1) = 1015 constraints (would be 762 if `a` skipped!).
+    assert!(
+        wide_rc.cs.num_constraints() >= 1015,
+        "IsLt with prior 253-bit RangeCheck on a must re-enforce 252-bit range on a, got {}",
+        wide_rc.cs.num_constraints()
+    );
+}
 #[test]
 fn compile_instructions_streaming_resolves_operands_across_batches() {
     // Pin: `compile_instructions_streaming` does NOT clear the
