@@ -84,6 +84,12 @@ impl<F: FieldBackend> LinearCombination<F> {
         }
     }
 
+    /// Create LC directly from an already-built term vector.
+    #[inline]
+    pub fn from_terms(terms: Vec<(Variable, FieldElement<F>)>) -> Self {
+        Self { terms }
+    }
+
     /// Add a (coefficient * variable) term.
     pub fn add_term(&mut self, var: Variable, coeff: FieldElement<F>) {
         self.terms.push((var, coeff));
@@ -296,6 +302,8 @@ impl<F: FieldBackend> LinearCombination<F> {
         witness: &[FieldElement<F>],
     ) -> Result<FieldElement<F>, ConstraintError> {
         let mut sum = FieldElement::<F>::zero();
+        let one = FieldElement::<F>::one();
+        let neg_one = one.neg();
         for (var, coeff) in &self.terms {
             let val = witness
                 .get(var.0)
@@ -303,7 +311,13 @@ impl<F: FieldBackend> LinearCombination<F> {
                     variable: var.0,
                     witness_len: witness.len(),
                 })?;
-            sum = sum.add(&coeff.mul(val));
+            if *coeff == one {
+                sum = sum.add(val);
+            } else if *coeff == neg_one {
+                sum = sum.sub(val);
+            } else {
+                sum = sum.add(&coeff.mul(val));
+            }
         }
         Ok(sum)
     }
@@ -320,6 +334,7 @@ impl<F: FieldBackend> std::ops::Add for LinearCombination<F> {
 impl<F: FieldBackend> std::ops::Sub for LinearCombination<F> {
     type Output = Self;
     fn sub(mut self, rhs: Self) -> Self {
+        self.terms.reserve(rhs.terms.len());
         for (var, coeff) in rhs.terms {
             self.terms.push((var, coeff.neg()));
         }

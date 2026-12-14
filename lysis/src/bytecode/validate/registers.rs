@@ -15,6 +15,32 @@ pub(super) fn check_register_bounds<F: FieldBackend>(
 ) -> Result<(), LysisError> {
     for instr in &program.body {
         let frame_size = frame_size_at_offset(program, instr.offset);
+        if let Opcode::EmitDecompose {
+            dst_arr,
+            src,
+            n_bits,
+        } = &instr.opcode
+        {
+            if (*src as u32) >= frame_size {
+                return Err(LysisError::RegisterOutOfRange {
+                    at_offset: instr.offset,
+                    reg: *src,
+                    frame_size,
+                });
+            }
+            if *n_bits > 0 {
+                let end = (*dst_arr as u32) + (*n_bits as u32);
+                if end > frame_size {
+                    let bad_reg = end.saturating_sub(1).min(u32::from(u8::MAX)) as u8;
+                    return Err(LysisError::RegisterOutOfRange {
+                        at_offset: instr.offset,
+                        reg: bad_reg,
+                        frame_size,
+                    });
+                }
+            }
+            continue;
+        }
         for reg in opcode_registers(&instr.opcode) {
             if (reg as u32) >= frame_size {
                 return Err(LysisError::RegisterOutOfRange {

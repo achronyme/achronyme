@@ -10,9 +10,40 @@ impl<F: FieldBackend> NodeInterner<F> {
     /// — not `NodeId.index()`, since opaque reservations between
     /// pure inserts would leave gaps in the latter.
     pub fn intern_pure(&mut self, key: NodeKey<F>, span: SpanRange) -> NodeId {
-        // Tier 3 (hot path): IndexMap lookup. Same as the historical
-        // eager path; under streaming, hits also include all in-window
-        // entries.
+        if self.window_size.is_none() {
+            // Eager fast path: `nodes` never evicts, so single-probe `entry`
+            // handles both hit and miss without secondary eternal-tier tables
+            // or double hashing.
+            let next_id = self.next_node_id;
+            match self.nodes.entry(key) {
+                indexmap::map::Entry::Occupied(occ) => {
+                    let id = occ.get().id;
+                    if self.record_spans {
+                        let insertion_idx = occ.index();
+                        if let Some(list) = self.node_spans.get_mut(insertion_idx) {
+                            list.push_capped(span);
+                        }
+                    }
+                    return id;
+                }
+                indexmap::map::Entry::Vacant(vac) => {
+                    let id = NodeId::from_zero_based(next_id as usize);
+                    let insertion_idx = vac.index();
+                    vac.insert(NodeMeta { id });
+                    self.next_node_id = next_id
+                        .checked_add(1)
+                        .expect("NodeId counter overflows u64");
+                    if self.record_spans {
+                        debug_assert_eq!(self.node_spans.len(), insertion_idx);
+                        self.node_spans.push(SpanList::with_span(span));
+                    }
+                    self.timeline.push(Emission::Pure(insertion_idx));
+                    return id;
+                }
+            }
+        }
+
+        // Streaming path (windowed FIFO eviction with eternal Const & Mul(Const, Const) tiers).
         if let Some((insertion_idx, _, meta)) = self.nodes.get_full(&key) {
             let id = meta.id;
             if let Some(list) = self.node_spans.get_mut(insertion_idx) {
@@ -49,8 +80,6 @@ impl<F: FieldBackend> NodeInterner<F> {
 
         // All tiers missed — fresh insert.
         let id = self.fresh_node_id();
-        let hash = deterministic_hash(&key);
-        let insertion_idx = self.nodes.len();
 
         // Populate eternal tiers BEFORE inserting into `nodes`, so a
         // future eviction of the Tier-3 entry still preserves the
@@ -66,55 +95,36 @@ impl<F: FieldBackend> NodeInterner<F> {
                 } else {
                     (*b, *a)
                 };
-                self.mul_cc_table.insert(pair, id);
-                assert!(
-                    self.mul_cc_table.len() <= MUL_CC_TIER_CAP,
-                    "Mul(Const, Const) eternal tier exceeded the {} entry cap — \
-                     re-measure cardinality (Stage-1 probe baseline = 10 distinct slots) \
-                     before raising the cap",
-                    MUL_CC_TIER_CAP,
-                );
+                if self.mul_cc_table.len() < MUL_CC_TIER_CAP {
+                    self.mul_cc_table.insert(pair, id);
+                }
             }
             _ => {}
         }
 
-        if let Some(cap) = self.window_size {
-            // Streaming path: emit to output immediately, then insert
-            // into `nodes`, then maybe evict the oldest entry.
-            self.push_streaming(key.clone().into_instruction(id));
-            self.eviction_queue.push_back(key.clone());
-            self.nodes.insert(key, NodeMeta { id, hash });
-            // record_spans is conventionally false in streaming mode,
-            // but if a caller flips it we still mirror eager semantics.
-            if self.record_spans {
-                self.node_spans.push(SpanList::with_span(span));
-            }
-            while self.nodes.len() > cap {
-                if let Some(old_key) = self.eviction_queue.pop_front() {
-                    // Don't evict eternal-tier-tracked entries; they
-                    // remain reachable via Tier 1/2 lookup but their
-                    // hot-path Tier-3 slot is reclaimed.
-                    let _removed = self.nodes.swap_remove(&old_key);
-                    if !self.node_spans.is_empty() {
-                        // node_spans is parallel to historical insertion
-                        // order; under streaming we don't preserve that
-                        // ordering once eviction starts, so this is a
-                        // best-effort drop that keeps the Vec from
-                        // growing unbounded when record_spans is set.
-                        self.node_spans.pop();
-                    }
-                } else {
-                    break;
+        let cap = self.window_size.expect("checked above");
+        // Streaming path: emit to output immediately, then insert
+        // into `nodes`, then maybe evict the oldest entry.
+        self.push_streaming(key.clone().into_instruction(id));
+        self.eviction_queue.push_back(key.clone());
+        self.nodes.insert(key, NodeMeta { id });
+        // record_spans is conventionally false in streaming mode,
+        // but if a caller flips it we still mirror eager semantics.
+        if self.record_spans {
+            self.node_spans.push(SpanList::with_span(span));
+        }
+        while self.nodes.len() > cap {
+            if let Some(old_key) = self.eviction_queue.pop_front() {
+                // Don't evict eternal-tier-tracked entries; they
+                // remain reachable via Tier 1/2 lookup but their
+                // hot-path Tier-3 slot is reclaimed.
+                let _removed = self.nodes.swap_remove(&old_key);
+                if !self.node_spans.is_empty() {
+                    self.node_spans.pop();
                 }
+            } else {
+                break;
             }
-        } else {
-            // Eager path: byte-for-byte the historical behaviour.
-            self.nodes.insert(key, NodeMeta { id, hash });
-            if self.record_spans {
-                debug_assert_eq!(self.node_spans.len(), insertion_idx);
-                self.node_spans.push(SpanList::with_span(span));
-            }
-            self.timeline.push(Emission::Pure(insertion_idx));
         }
 
         id
@@ -200,12 +210,12 @@ impl<F: FieldBackend> NodeInterner<F> {
             .map(|(k, _)| k)
     }
 
-    /// Look up the cached hash for a pure node.
+    /// Look up the deterministic structural hash for a pure node.
     pub fn hash_of(&self, id: NodeId) -> Option<u64> {
         self.nodes
             .iter()
             .find(|(_, meta)| meta.id == id)
-            .map(|(_, meta)| meta.hash)
+            .map(|(k, _)| deterministic_hash(k))
     }
 
     /// Span list attached to a pure `NodeId`. `None` for opaque ids.

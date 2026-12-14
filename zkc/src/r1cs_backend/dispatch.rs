@@ -43,7 +43,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     }
                 };
                 self.cache_lc(*result, LinearCombination::from_variable(var));
-                if matches!(visibility, IrVisibility::Witness) {
+                if matches!(visibility, IrVisibility::Witness) && !self.track_input_metadata {
                     self.fresh_unconstrained_ssa.insert(*result);
                 }
             }

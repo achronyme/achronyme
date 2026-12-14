@@ -430,3 +430,119 @@ fn lean_lysis_materialize_with_outputs_matches_full_instruction_stream() {
     assert!(lean.var_spans.is_empty(), "lean must skip var_spans");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
 }
+
+#[test]
+fn for_loop_with_if_eager_unrolls_without_emitting_both_branches() {
+    use crate::types::{
+        CircuitCmpOp, CircuitExpr, CircuitNode, FieldConst, ForRange, ProveIR, ProveInputDecl,
+    };
+
+    // Range loop whose body branches on the loop variable `i`:
+    //   for i in 0..3 { if i == 1 { assert_eq(x, 10) } else { assert_eq(x, 20) } }
+    // Must eager-unroll (emitting 3 AssertEqs), NOT roll into a symbolic
+    // LoopUnroll that would emit both branches on every iteration (6 AssertEqs).
+    let prove_ir = ProveIR {
+        name: None,
+        public_inputs: vec![],
+        witness_inputs: vec![ProveInputDecl {
+            name: "x".into(),
+            array_size: None,
+            ir_type: ir_core::IrType::Field,
+        }],
+        captures: vec![],
+        body: vec![CircuitNode::For {
+            var: "i".into(),
+            range: ForRange::Literal { start: 0, end: 3 },
+            body: vec![CircuitNode::If {
+                cond: CircuitExpr::Comparison {
+                    op: CircuitCmpOp::Eq,
+                    lhs: Box::new(CircuitExpr::Var("i".into())),
+                    rhs: Box::new(CircuitExpr::Const(FieldConst::from_u64(1))),
+                },
+                then_body: vec![CircuitNode::AssertEq {
+                    lhs: CircuitExpr::Var("x".into()),
+                    rhs: CircuitExpr::Const(FieldConst::from_u64(10)),
+                    message: None,
+                    span: None,
+                }],
+                else_body: vec![CircuitNode::AssertEq {
+                    lhs: CircuitExpr::Var("x".into()),
+                    rhs: CircuitExpr::Const(FieldConst::from_u64(20)),
+                    message: None,
+                    span: None,
+                }],
+                span: None,
+            }],
+            span: None,
+        }],
+        capture_arrays: Vec::new(),
+        component_bodies: HashMap::new(),
+    };
+
+    let lysis = prove_ir
+        .instantiate_lysis::<F>(&HashMap::new())
+        .expect("lysis instantiate");
+
+    let assert_eqs = lysis
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, Instruction::AssertEq { .. }))
+        .count();
+    assert_eq!(
+        assert_eqs, 3,
+        "Lysis must eager-unroll For-with-If instead of emitting both branches (6)"
+    );
+}
+
+#[test]
+fn decompose_result_var_is_bound_and_readable_downstream_in_lysis() {
+    // Regression: Walker and DirectInternState must bind `Decompose.result`
+    // to the operand register/NodeId so downstream instructions reading
+    // `Decompose.result` succeed on both the walker and direct-intern paths.
+    let body = vec![
+        ExtendedInstruction::Plain(Instruction::Input {
+            result: SsaVar(0),
+            name: "x".into(),
+            visibility: Visibility::Witness,
+        }),
+        ExtendedInstruction::Plain(Instruction::Decompose {
+            result: SsaVar(1),
+            bit_results: vec![SsaVar(2), SsaVar(3)],
+            operand: SsaVar(0),
+            num_bits: 2,
+        }),
+        ExtendedInstruction::Plain(Instruction::Add {
+            result: SsaVar(4),
+            lhs: SsaVar(1),
+            rhs: SsaVar(2),
+        }),
+        ExtendedInstruction::Plain(Instruction::AssertEq {
+            result: SsaVar(5),
+            lhs: SsaVar(4),
+            rhs: SsaVar(0),
+            message: None,
+        }),
+    ];
+
+    // 1. Walker → bytecode → execute path
+    let mut ext = ExtendedIrProgram::<F>::new();
+    ext.body = body.clone();
+    ext.next_var = 6;
+    let mut walker_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
+    lower_extended_with_chunk_drain(ext, &mut |chunk| walker_stream.extend(chunk))
+        .expect("walker drain must bind Decompose.result");
+    assert!(
+        walker_stream
+            .iter()
+            .any(|i| matches!(i, lysis::InstructionKind::Add { .. })),
+        "downstream Add reading Decompose.result must survive walker round-trip"
+    );
+
+    // 2. Direct plain drain path
+    let mut direct_chunks = Vec::new();
+    drain_plain_extended_chunks_interned(body, 64, 64, &mut |chunk| {
+        direct_chunks.extend(chunk);
+    })
+    .expect("direct plain drain must bind Decompose.result");
+    assert_eq!(direct_chunks.len(), walker_stream.len());
+}

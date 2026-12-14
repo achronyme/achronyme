@@ -94,9 +94,15 @@ pub fn encode_opcode(op: &Opcode, buf: &mut Vec<u8>) {
             output_regs,
         } => {
             buf.extend_from_slice(&template_id.to_le_bytes());
-            buf.push(capture_regs.len() as u8);
+            buf.push(
+                u8::try_from(capture_regs.len())
+                    .expect("InstantiateTemplate capture_regs len exceeds u8::MAX"),
+            );
             buf.extend_from_slice(capture_regs);
-            buf.push(output_regs.len() as u8);
+            buf.push(
+                u8::try_from(output_regs.len())
+                    .expect("InstantiateTemplate output_regs len exceeds u8::MAX"),
+            );
             buf.extend_from_slice(output_regs);
         }
         Opcode::TemplateOutput {
@@ -174,14 +180,20 @@ pub fn encode_opcode(op: &Opcode, buf: &mut Vec<u8>) {
             out_regs,
         } => {
             buf.extend_from_slice(&bytecode_const_idx.to_le_bytes());
-            buf.push(in_regs.len() as u8);
+            buf.push(
+                u8::try_from(in_regs.len()).expect("EmitWitnessCall in_regs len exceeds u8::MAX"),
+            );
             buf.extend_from_slice(in_regs);
-            buf.push(out_regs.len() as u8);
+            buf.push(
+                u8::try_from(out_regs.len()).expect("EmitWitnessCall out_regs len exceeds u8::MAX"),
+            );
             buf.extend_from_slice(out_regs);
         }
         Opcode::EmitPoseidonHash { dst, in_regs } => {
             buf.push(*dst);
-            buf.push(in_regs.len() as u8);
+            buf.push(
+                u8::try_from(in_regs.len()).expect("EmitPoseidonHash in_regs len exceeds u8::MAX"),
+            );
             buf.extend_from_slice(in_regs);
         }
         Opcode::EmitIntDiv {

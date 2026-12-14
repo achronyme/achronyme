@@ -12,9 +12,20 @@ use std::collections::HashMap;
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
 
-pub(super) struct SlotEnv<F: FieldBackend> {
+/// Slot-addressed witness environment produced by the off-circuit hint walk.
+///
+/// Consumers that only need name lookups (such as `R1CSCompiler::fill_witness_with`)
+/// can query [`Self::lookup`] directly without paying to re-hash millions of
+/// intermediate names into a second `HashMap`.
+pub struct SlotEnv<F: FieldBackend> {
     slots: FxHashMap<String, u32>,
     values: Vec<Option<FieldElement<F>>>,
+}
+
+impl<F: FieldBackend> Default for SlotEnv<F> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<F: FieldBackend> SlotEnv<F> {

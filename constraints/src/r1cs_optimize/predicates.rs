@@ -140,7 +140,7 @@ pub(super) fn is_linear<F: FieldBackend>(
 pub(super) fn compute_variable_frequency<F: FieldBackend>(
     constraints: &[Constraint<F>],
 ) -> VarFreq {
-    if constraints.len() >= PARALLEL_ANALYSIS_THRESHOLD {
+    if constraints.len() >= PARALLEL_ANALYSIS_THRESHOLD && rayon::current_num_threads() > 1 {
         let max_idx = constraints
             .par_iter()
             .map(max_var_index)

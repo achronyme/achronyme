@@ -161,3 +161,25 @@ fn rule10_body_missing_terminator_rejects() {
     let err = check_reachable_return(&builder.finish()).unwrap_err();
     assert!(matches!(err, LysisError::UnreachableReturn { .. }));
 }
+
+#[test]
+fn rule8_emit_decompose_bit_slice_out_of_frame_bounds_rejects() {
+    let mut builder = b();
+    builder.intern_string("x");
+    builder.load_input(0, 0, Visibility::Witness);
+    // Top-level frame_size is 256; EmitDecompose writes `dst_arr .. dst_arr + n_bits`,
+    // so dst_arr=254, n_bits=4 touches registers 254..258, overflowing frame_size=256.
+    builder.emit_decompose(254, 0, 4);
+    builder.halt();
+    let err = validate(&builder.finish(), &default_config()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LysisError::RegisterOutOfRange {
+                frame_size: 256,
+                ..
+            }
+        ),
+        "expected RegisterOutOfRange for EmitDecompose tail bit, got {err:?}"
+    );
+}

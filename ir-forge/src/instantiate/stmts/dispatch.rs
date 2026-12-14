@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use memory::{FieldBackend, FieldElement};
+use rustc_hash::FxHashMap;
 
 use super::super::utils::fe_to_usize;
-use super::super::{InstEnvValue, Instantiator};
+use super::super::{CompFrame, InstEnvValue, Instantiator};
 use crate::error::ProveIrError;
 use crate::types::*;
 use ir_core::{Instruction, SsaVar, Visibility};
@@ -9,27 +12,34 @@ use ir_core::{Instruction, SsaVar, Visibility};
 impl<'a, F: FieldBackend> Instantiator<'a, F> {
     pub(in crate::instantiate) fn emit_node(
         &mut self,
-        node: &CircuitNode,
+        node: &'a CircuitNode,
     ) -> Result<(), ProveIrError> {
-        // Set span context: all instructions emitted while processing this node
-        // inherit the node's source span for source mapping.
-        let prev_span = self.current_span.take();
-        if let Some(span) = node.span() {
-            self.current_span = Some(span.clone());
+        if self.sink.is_poisoned() {
+            return Ok(());
         }
+        if self.keeps_metadata() {
+            // Set span context: all instructions emitted while processing this node
+            // inherit the node's source span for source mapping.
+            let prev_span = self.current_span.take();
+            if let Some(span) = node.span() {
+                self.current_span = Some(span.clone());
+            }
 
-        self.emit_node_inner(node)?;
+            self.emit_node_inner(node)?;
 
-        self.current_span = prev_span;
-        Ok(())
+            self.current_span = prev_span;
+            Ok(())
+        } else {
+            self.emit_node_inner(node)
+        }
     }
 
-    fn emit_node_inner(&mut self, node: &CircuitNode) -> Result<(), ProveIrError> {
+    fn emit_node_inner(&mut self, node: &'a CircuitNode) -> Result<(), ProveIrError> {
         match node {
             CircuitNode::Let { name, value, .. } => {
                 // Output signals: don't create a new SSA var. Instead, evaluate
                 // the expression and constrain the public wire to equal it.
-                if let Some(&pub_var) = self.output_pub_vars.get(name) {
+                if let Some(pub_var) = self.output_pub_var(name) {
                     let v = self.emit_expr(value)?;
                     let result = self.fresh_var();
                     self.push_inst(Instruction::AssertEq {
@@ -42,24 +52,25 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 } else {
                     let v = self.emit_expr(value)?;
                     if self.keeps_metadata() {
-                        self.set_name(v, name.clone());
+                        let full = self.qualify_full_name(name);
+                        self.set_name(v, full);
                     }
-                    self.env.insert(name.clone(), InstEnvValue::Scalar(v));
+                    self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Scalar(v));
                 }
             }
             CircuitNode::LetArray { name, elements, .. } => {
                 let mut elem_vars = Vec::with_capacity(elements.len());
                 for (i, elem) in elements.iter().enumerate() {
                     let v = self.emit_expr(elem)?;
-                    let elem_name = format!("{name}_{i}");
+                    let elem_name = super::super::utils::join_indexed(name, i);
                     if self.keeps_metadata() {
-                        self.set_name(v, elem_name.clone());
+                        let full = self.qualify_full_name(&elem_name);
+                        self.set_name(v, full);
                     }
-                    self.env.insert(elem_name, InstEnvValue::Scalar(v));
+                    self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
                     elem_vars.push(v);
                 }
-                self.env
-                    .insert(name.clone(), InstEnvValue::Array(elem_vars));
+                self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Array(elem_vars));
             }
             CircuitNode::AssertEq {
                 lhs, rhs, message, ..
@@ -137,11 +148,12 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 let mut bit_vars = Vec::with_capacity(*num_bits as usize);
                 for i in 0..*num_bits {
                     let bit_v = self.fresh_var();
-                    let elem_name = format!("{name}_{i}");
+                    let elem_name = super::super::utils::join_indexed(name, i as usize);
                     if self.keeps_metadata() {
-                        self.set_name(bit_v, elem_name.clone());
+                        let full = self.qualify_full_name(&elem_name);
+                        self.set_name(bit_v, full);
                     }
-                    self.env.insert(elem_name, InstEnvValue::Scalar(bit_v));
+                    self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(bit_v));
                     bit_vars.push(bit_v);
                 }
                 self.push_inst(Instruction::Decompose {
@@ -153,13 +165,13 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 for &b in &bit_vars {
                     self.proven_bool.insert(b);
                 }
-                self.env.insert(name.clone(), InstEnvValue::Array(bit_vars));
+                self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Array(bit_vars));
             }
             CircuitNode::WitnessHint { name, .. } => {
                 // Output signals: the public wire already exists; skip creating
                 // a duplicate witness wire. The prover provides the value as a
                 // public input.
-                if self.output_pub_vars.contains_key(name) {
+                if self.output_pub_var(name).is_some() {
                     // env already has the public wire — nothing to do.
                 } else {
                     // Witness hint: register as a witness input variable.
@@ -167,44 +179,22 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     // The actual value is provided externally by the prover
                     // (computed from the hint expression off-circuit).
                     let v = self.fresh_var();
+                    let full = self.qualify_full_name(name);
                     if self.keeps_metadata() {
-                        self.set_name(v, name.clone());
+                        self.set_name(v, full.clone());
                     }
                     self.push_inst(Instruction::Input {
                         result: v,
-                        name: name.clone(),
+                        name: full,
                         visibility: Visibility::Witness,
                     });
-                    self.env.insert(name.clone(), InstEnvValue::Scalar(v));
+                    self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Scalar(v));
                 }
             }
             CircuitNode::WitnessArrayDecl { name, size, .. } => {
-                // Pre-allocate `size` witness wires for an internal
-                // signal array `signal X[size];` (no init). The Lysis
-                // frontend emits this so a downstream
-                // `SymbolicIndexedEffect` can snapshot the array's
-                // slot vec. Each slot becomes a witness `Input`
-                // instruction named `{name}_{i}`. Legacy R1CS
-                // compilation never reaches this — its lowering
-                // unrolls indexed assignments before the slots are
-                // needed.
                 let size = self.resolve_array_size(size)?;
 
-                // Re-use pre-allocated slots if the env already holds an
-                // `InstEnvValue::Array(existing)` for this name. This
-                // happens whenever a parent `comp.arr[i] <== rhs;` loop
-                // ran *before* the inlined sub-component body's
-                // `WitnessArrayDecl` does (the Class B eager-unroll
-                // path: `emit_let_indexed_const` → `ensure_array_slot`
-                // populates the array lazily as the parent feeds each
-                // slot). Without this re-use the handler would allocate
-                // a second set of fresh witness `Input` wires for the
-                // same logical slot, leaking N orphan witnesses with
-                // no constraint references. Confirmed empirically
-                // closing a +256-wire orphan delta on EscalarMulAny(254)
-                // and analogous slack on Pedersen / EscalarMulFix /
-                // Poseidon / MiMCSponge / Pedersen_old / LessThan.
-                if let Some(InstEnvValue::Array(existing)) = self.env.get(name) {
+                if let Some(InstEnvValue::Array(existing)) = self.env_get(name) {
                     if existing.len() == size {
                         return Ok(());
                     }
@@ -212,28 +202,25 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
 
                 let mut elem_vars = Vec::with_capacity(size);
                 for i in 0..size {
-                    let elem_name = format!("{name}_{i}");
-                    if let Some(&pub_var) = self.output_pub_vars.get(&elem_name) {
-                        // Public output array slot already pre-bound by
-                        // scaffold — reuse the wire so SymbolicIndexed
-                        // Effect AssertEqs land on the right channel.
+                    let elem_name = super::super::utils::join_indexed(name, i);
+                    if let Some(pub_var) = self.output_pub_var(&elem_name) {
                         elem_vars.push(pub_var);
                     } else {
                         let v = self.fresh_var();
+                        let full = self.qualify_full_name(&elem_name);
                         if self.keeps_metadata() {
-                            self.set_name(v, elem_name.clone());
+                            self.set_name(v, full.clone());
                         }
                         self.push_inst(Instruction::Input {
                             result: v,
-                            name: elem_name.clone(),
+                            name: full,
                             visibility: Visibility::Witness,
                         });
-                        self.env.insert(elem_name, InstEnvValue::Scalar(v));
+                        self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
                         elem_vars.push(v);
                     }
                 }
-                self.env
-                    .insert(name.clone(), InstEnvValue::Array(elem_vars));
+                self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Array(elem_vars));
             }
             CircuitNode::LetIndexed {
                 array,
@@ -290,14 +277,18 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 }
                 let mut outputs: Vec<SsaVar> = Vec::with_capacity(output_bindings.len());
                 for name in output_bindings {
-                    let v = if let Some(&existing) = self.output_pub_vars.get(name) {
+                    let v = if let Some(existing) = self.output_pub_var(name) {
                         existing
                     } else {
                         let fresh = self.fresh_var();
                         if self.keeps_metadata() {
-                            self.set_name(fresh, name.clone());
+                            let full = self.qualify_full_name(name);
+                            self.set_name(fresh, full);
                         }
-                        self.env.insert(name.clone(), InstEnvValue::Scalar(fresh));
+                        self.env_insert_local(
+                            Cow::Borrowed(name.as_str()),
+                            InstEnvValue::Scalar(fresh),
+                        );
                         fresh
                     };
                     outputs.push(v);
@@ -316,32 +307,56 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 param_subs,
                 ..
             } => {
-                // Expand a deferred component instance: resolve the
-                // shared unmangled body, mangle it with this
-                // instance's prefix (substituting params), emit each
-                // node, then drop the mangled copy. This runs the
-                // same canonical mangle the lowering-time inline path
-                // runs, so the emitted instructions are byte-identical
-                // to an inlined component — only the materialization
-                // is deferred, keeping peak memory at one mangled
-                // body rather than one inlined copy per instance.
-                // Nested `ComponentCall`s recurse through `emit_node`.
-                let subs: std::collections::HashMap<String, CircuitExpr> =
-                    param_subs.iter().cloned().collect();
-                let mangled = {
-                    let body = self.component_bodies.get(body_key).ok_or_else(|| {
-                        ProveIrError::UnsupportedOperation {
-                            description: format!(
-                                "ComponentCall references unknown body key `{body_key}`"
-                            ),
-                            span: None,
-                        }
-                    })?;
-                    mangle_nodes(body, comp_name, &subs)
-                };
-                for n in &mangled {
-                    self.emit_node(n)?;
+                // Zero-clone scoped component traversal: walk the shared
+                // `&'a [CircuitNode]` body directly by reference under a
+                // pushed `CompFrame`, keeping local signals in a small L1-hot
+                // frame map and discarding grandchild frames on return.
+                let body = self.component_bodies.get(body_key).ok_or_else(|| {
+                    ProveIrError::UnsupportedOperation {
+                        description: format!(
+                            "ComponentCall references unknown body key `{body_key}`"
+                        ),
+                        span: None,
+                    }
+                })?;
+                let full_prefix = self.qualify_full_name(comp_name);
+                let prev_depth = self.active_depth;
+                debug_assert_eq!(prev_depth, self.comp_stack.len());
+                self.comp_stack.push(CompFrame {
+                    comp_name: comp_name.as_str(),
+                    full_prefix,
+                    param_subs: param_subs.as_slice(),
+                    locals: FxHashMap::default(),
+                    children: FxHashMap::default(),
+                });
+                self.active_depth = self.comp_stack.len();
+
+                let mut res = Ok(());
+                for n in body {
+                    if self.sink.is_poisoned() {
+                        break;
+                    }
+                    if let Err(e) = self.emit_node(n) {
+                        res = Err(e);
+                        break;
+                    }
                 }
+
+                let finished = self.comp_stack.pop().expect("pushed frame present");
+                self.active_depth = prev_depth;
+                // Drop `finished.children` (grandchild frames are unreachable
+                // from the parent in Circom), and attach `finished.locals` to
+                // the parent's direct-children table for `comp.out` reads.
+                drop(finished.children);
+                if !finished.locals.is_empty() {
+                    let parent_children = if self.active_depth == 0 {
+                        &mut self.root_children
+                    } else {
+                        &mut self.comp_stack[self.active_depth - 1].children
+                    };
+                    parent_children.insert(finished.comp_name, finished.locals);
+                }
+                res?;
             }
         }
         Ok(())

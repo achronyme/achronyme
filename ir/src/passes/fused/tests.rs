@@ -16,7 +16,7 @@ use ir_forge::lysis_materialize::materialize_interning_sink;
 use crate::passes::optimize;
 use crate::types::IrProgram;
 
-use super::optimize_lean_sink;
+use super::{optimize_lean_sink, optimize_lean_sink_streaming};
 
 type F = Bn254Fr;
 type Fe = FieldElement<F>;
@@ -63,6 +63,24 @@ fn assert_parity(
     let mut sink = InterningSink::<F>::without_span_tracking();
     feed(&mut sink);
     let (ref_program, ref_stats) = reference(sink.clone());
+
+    // Also verify the streaming entry's zero-materialization `taint_warnings()`
+    // matches `crate::passes::analyze(&ref_program)` verbatim.
+    let stream_outcome = optimize_lean_sink_streaming(bundle(sink.clone()));
+    let stream_warnings: Vec<String> = stream_outcome
+        .stream
+        .taint_warnings()
+        .into_iter()
+        .map(|w| format!("{w:?}"))
+        .collect();
+    let ref_warnings: Vec<String> = crate::passes::analyze(&ref_program)
+        .into_iter()
+        .map(|w| format!("{w:?}"))
+        .collect();
+    assert_eq!(
+        stream_warnings, ref_warnings,
+        "streaming taint_warnings diverged from analyze(&ref_program)"
+    );
 
     let outcome = optimize_lean_sink(bundle(sink));
     assert_eq!(

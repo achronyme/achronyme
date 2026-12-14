@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -7,7 +6,7 @@ use constraints::PoseidonParamsProvider;
 use constraints::{write_r1cs_to_file, write_wtns_to_file};
 use ir::passes::dense::DenseVarSet;
 use memory::field::PrimeId;
-use memory::{FieldBackend, FieldElement};
+use memory::FieldBackend;
 use zkc::r1cs_backend::R1CSCompiler;
 use zkc::witness::WitnessGenerator;
 
@@ -15,9 +14,14 @@ use super::repeat::ReusableProver;
 use crate::commands::r1cs_proof::Groth16Field;
 use crate::style::{format_number, Styler};
 
+pub(super) enum R1csSource<F: FieldBackend> {
+    Program(ir::IrProgram<F>),
+    Stream(ir::passes::fused::FusedInstructionStream<F>),
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_r1cs_pipeline<F, S, H>(
-    program: ir::IrProgram<F>,
+pub(super) fn run_r1cs_pipeline<F, H>(
+    source: R1csSource<F>,
     r1cs_path: &str,
     wtns_path: &str,
     walk_hints: H,
@@ -34,8 +38,7 @@ pub(super) fn run_r1cs_pipeline<F, S, H>(
 ) -> Result<(Option<ReusableProver<F>>, usize)>
 where
     F: FieldBackend + PoseidonParamsProvider + Groth16Field,
-    S: std::hash::BuildHasher,
-    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HashMap<String, FieldElement<F>, S>>,
+    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<circom::witness::SlotEnv<F>>,
 {
     // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
     // `constraint_origins`; skip populating that parallel Vec during emission.
@@ -53,24 +56,37 @@ where
 
     // Emit constraints, then shed everything later stages do not read.
     // The IR program is multi-GB on large circuits and is dead after
-    // emission; it is kept only when its verify-failure diagnostics
-    // (constraint origin -> IR instruction) can still fire, i.e. when the
-    // optimizer that clears constraint origins is not about to run.
+    // emission; on the lean fused path we stream directly out of the
+    // consumed `NodeInterner` so `Vec<Instruction<F>>` never exists at all.
     let stage_prof = std::env::var("ACH_STAGE_PROFILE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let t_emit = std::time::Instant::now();
-    let mut program = Some(program);
-    compiler
-        .compile_ir(program.as_ref().expect("program present before emission"))
-        .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+    let mut program: Option<ir::IrProgram<F>> = match source {
+        R1csSource::Program(prog) => {
+            compiler
+                .compile_ir(&prog)
+                .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+            if release_optimized_program && !no_optimize {
+                None
+            } else {
+                Some(prog)
+            }
+        }
+        R1csSource::Stream(stream) => {
+            compiler
+                .compile_instructions(stream.into_instructions())
+                .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+            None
+        }
+    };
     let n_public = compiler.public_inputs.len();
     let n_witness = compiler.witnesses.len();
     compiler.release_emission_state();
-    // Shed the multi-GB IR program BEFORE `optimize_r1cs()` so it never
-    // coexists with the optimizer's transient working set.
+    // Ensure diagnostic-only program is dropped if not needed.
     if release_optimized_program && !no_optimize {
         program = None;
+        trim_allocator_if_large(compiler.cs.num_constraints());
     }
     if stage_prof {
         eprintln!(
@@ -84,6 +100,9 @@ where
     if !no_optimize {
         let t_opt = std::time::Instant::now();
         let r1cs_stats = compiler.optimize_r1cs();
+        if release_optimized_program {
+            trim_allocator_if_large(r1cs_stats.constraints_before);
+        }
         if stage_prof {
             eprintln!(
                 "[STAGE] optimize_r1cs: {:.3}s",
@@ -125,7 +144,7 @@ where
     let (witness_vec, generator) = {
         let t_fill = std::time::Instant::now();
         let witness_vec = compiler
-            .fill_witness(&input_map)
+            .fill_witness_with(|name| input_map.lookup(name))
             .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
         if stage_prof {
             eprintln!(
@@ -348,4 +367,25 @@ fn path_stem(path: &str) -> &std::path::Path {
     std::path::Path::new(path)
         .parent()
         .unwrap_or(std::path::Path::new("."))
+}
+
+/// On Linux/glibc, return freed heap arenas to the OS between memory-heavy
+/// pipeline phases (after dropping the Lysis interner + `lc_map`, and after
+/// dropping O1's transient flattening/cluster working set) so subsequent
+/// stages (`optimize_r1cs`, `walk_hints`) do not stack on top of retained
+/// fragmentation. Gated on large circuits (`>= 100k` constraints) so tiny
+/// circuits pay zero overhead.
+fn trim_allocator_if_large(constraints: usize) {
+    if constraints < 100_000 {
+        return;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }

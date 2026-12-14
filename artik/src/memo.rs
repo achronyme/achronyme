@@ -14,9 +14,8 @@
 //! execution would produce. A miss simply executes — the produced witness
 //! is identical regardless of hit rate; only the wall-clock changes.
 
-use std::collections::HashMap;
-
 use memory::{FieldBackend, FieldElement, FieldFamily, PrimeId};
+use rustc_hash::FxHashMap;
 
 use crate::error::ArtikError;
 use crate::{bytecode, execute, ArtikContext};
@@ -54,7 +53,7 @@ pub fn execute_into<F: FieldBackend>(
 ///
 /// Storing `Box<[FieldElement<F>]>` keys enables zero-allocation slice lookups
 /// via `HashMap::get(inputs: &[FieldElement<F>])` (`Box<[T]>: Borrow<[T]>`).
-type ProgramMemoTable<F> = HashMap<Box<[FieldElement<F>]>, Box<[FieldElement<F>]>>;
+type ProgramMemoTable<F> = FxHashMap<Box<[FieldElement<F>]>, Box<[FieldElement<F>]>>;
 
 /// Content-addressed cache of Artik program executions, shared across the
 /// two witness passes of a single proof.
@@ -67,7 +66,7 @@ pub struct ArtikMemo<F: FieldBackend> {
     /// Content-addressed program ids (a handful of distinct programs per
     /// proof). `Box<[u8]>` keys compare by contents, so equal program
     /// bytes map to the same id regardless of which pass interned them.
-    prog_ids: HashMap<Box<[u8]>, u32>,
+    prog_ids: FxHashMap<Box<[u8]>, u32>,
     /// Decoded (and validated) programs indexed directly by `prog_id`.
     /// `bytecode::decode` is a pure function of the program bytes, so
     /// decoding once per distinct program and re-executing the cached
@@ -94,7 +93,7 @@ impl<F: FieldBackend> ArtikMemo<F> {
     /// Create an empty cache.
     pub fn new() -> Self {
         Self {
-            prog_ids: HashMap::new(),
+            prog_ids: FxHashMap::default(),
             programs: Vec::new(),
             tables: Vec::new(),
             hits: 0,
@@ -114,7 +113,7 @@ impl<F: FieldBackend> ArtikMemo<F> {
 
     /// Number of cached `(program, inputs) -> outputs` entries — diagnostics.
     pub fn entries(&self) -> usize {
-        self.tables.iter().map(HashMap::len).sum()
+        self.tables.iter().map(FxHashMap::len).sum()
     }
 
     /// Content-addressed id for `program_bytes`, assigned on first sight.
@@ -125,7 +124,7 @@ impl<F: FieldBackend> ArtikMemo<F> {
         let id = self.prog_ids.len() as u32;
         self.prog_ids.insert(program_bytes.into(), id);
         self.programs.push(None);
-        self.tables.push(HashMap::new());
+        self.tables.push(FxHashMap::default());
         id
     }
 

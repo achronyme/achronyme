@@ -6,7 +6,7 @@ use memory::{FieldBackend, FieldElement};
 use super::{solve_cluster_linear, CLUSTER_FALLBACK_THRESHOLD};
 use crate::r1cs::{Constraint, LinearCombination, Variable};
 use crate::r1cs_optimize::flatten::SubKeyFilter;
-use crate::r1cs_optimize::linear::optimize_linear_with_protected_set;
+use crate::r1cs_optimize::linear::optimize_linear_with_protected_set_cluster;
 use crate::r1cs_optimize::linear_combine::linear_constraint_combined;
 use crate::r1cs_optimize::predicates::{is_linear, VarFreq};
 use crate::r1cs_optimize::substitution::{
@@ -66,6 +66,11 @@ pub(super) struct SolvedCluster<F: FieldBackend> {
     /// restores them into the constraint set untouched; rounds that
     /// solved anything free them inside the solve instead.
     pub(super) unsolved_rows: Option<ClusterInput<F>>,
+    /// True when a giant fallback cluster yielded zero substitutions and
+    /// moved its untouched input rows into `unsolved_rows` instead of cloning
+    /// them into `residual`. If another cluster in the same round did make
+    /// progress, the driver cleans and emits `unsolved_rows` as `residual`.
+    pub(super) fallback_unsolved_reuses_rows: bool,
     pub(super) fallback_len: usize,
     pub(super) fallback_rounds: usize,
 }
@@ -78,7 +83,7 @@ pub(super) fn apply_substitutions_to_all_constraints<F: FieldBackend>(
     if subs.is_empty() {
         return;
     }
-    if constraints.len() < PARALLEL_SUBSTITUTION_THRESHOLD {
+    if constraints.len() < PARALLEL_SUBSTITUTION_THRESHOLD || rayon::current_num_threads() <= 1 {
         for constraint in constraints.iter_mut() {
             apply_substitution_to_constraint_in_place_filtered(constraint, subs, filter);
         }
@@ -90,24 +95,42 @@ pub(super) fn apply_substitutions_to_all_constraints<F: FieldBackend>(
     });
 }
 
-pub(super) fn linear_signal_entries_ordered<F: FieldBackend, P: WireSet>(
+const PARALLEL_SIGNAL_CHUNK: usize = 2048;
+
+/// Flat CSR chunk of unprotected signal indices per linear constraint,
+/// eliminating millions of per-row heap `Vec<usize>` allocations.
+pub(super) struct SignalChunk {
+    /// `(row_idx, start_in_signals, len)`
+    pub(super) rows: Vec<(usize, u32, u32)>,
+    pub(super) signals: Vec<usize>,
+    pub(super) max_sig: usize,
+}
+
+impl SignalChunk {
+    #[inline]
+    pub(super) fn iter_rows(&self) -> impl Iterator<Item = (usize, &[usize])> + '_ {
+        self.rows.iter().map(|&(row_idx, start, len)| {
+            let s = start as usize;
+            (row_idx, &self.signals[s..s + len as usize])
+        })
+    }
+}
+
+pub(super) fn linear_signal_chunks_ordered<F: FieldBackend, P: WireSet>(
     constraints: &[Constraint<F>],
     protected: &P,
-) -> Vec<(usize, Vec<usize>)> {
-    if constraints.len() < PARALLEL_SIGNAL_THRESHOLD {
-        return signal_entries_sequential(0, constraints, protected);
+) -> Vec<SignalChunk> {
+    if constraints.len() < PARALLEL_SIGNAL_THRESHOLD || rayon::current_num_threads() <= 1 {
+        return vec![signal_chunk_sequential(0, constraints, protected)];
     }
 
     constraints
-        .par_chunks(PARALLEL_SIGNAL_THRESHOLD)
+        .par_chunks(PARALLEL_SIGNAL_CHUNK)
         .enumerate()
         .map(|(chunk_idx, chunk)| {
-            let base = chunk_idx * PARALLEL_SIGNAL_THRESHOLD;
-            signal_entries_sequential(base, chunk, protected)
+            let base = chunk_idx * PARALLEL_SIGNAL_CHUNK;
+            signal_chunk_sequential(base, chunk, protected)
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .flatten()
         .collect()
 }
 
@@ -115,61 +138,117 @@ fn collect_unprotected_signals<F: FieldBackend, P: WireSet>(
     lc: &LinearCombination<F>,
     protected: &P,
     signals: &mut Vec<usize>,
+    row_start: usize,
+    max_sig: &mut usize,
 ) {
-    let push_terms = |terms: &[(Variable, memory::FieldElement<F>)], signals: &mut Vec<usize>| {
+    let push_terms = |terms: &[(Variable, memory::FieldElement<F>)],
+                      signals: &mut Vec<usize>,
+                      max_sig: &mut usize| {
         for (var, _) in terms {
             let sig = var.index();
             if sig == Variable::ONE.index()
                 || protected.contains_wire(sig)
-                || signals.contains(&sig)
+                || signals[row_start..].contains(&sig)
             {
                 continue;
+            }
+            if sig > *max_sig {
+                *max_sig = sig;
             }
             signals.push(sig);
         }
     };
     if lc.is_simplified() {
-        push_terms(lc.terms(), signals);
+        push_terms(lc.terms(), signals, max_sig);
     } else {
         let simplified = lc.simplify();
-        push_terms(simplified.terms(), signals);
+        push_terms(simplified.terms(), signals, max_sig);
     }
 }
 
-fn signal_entries_sequential<F: FieldBackend, P: WireSet>(
+fn signal_chunk_sequential<F: FieldBackend, P: WireSet>(
     base: usize,
     constraints: &[Constraint<F>],
     protected: &P,
-) -> Vec<(usize, Vec<usize>)> {
-    let mut entries = Vec::with_capacity(constraints.len());
+) -> SignalChunk {
+    let mut rows = Vec::with_capacity(constraints.len());
+    let mut signals = Vec::with_capacity(constraints.len().saturating_mul(2));
+    let mut max_sig = 0usize;
     for (offset, constraint) in constraints.iter().enumerate() {
-        let mut signals = Vec::new();
+        let row_start = signals.len();
         if let Some(k) = constraint.a.constant_value() {
             if !k.is_zero() {
-                collect_unprotected_signals(&constraint.b, protected, &mut signals);
-                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+                collect_unprotected_signals(
+                    &constraint.b,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
+                collect_unprotected_signals(
+                    &constraint.c,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
             } else {
-                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+                collect_unprotected_signals(
+                    &constraint.c,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
             }
         } else if let Some(k) = constraint.b.constant_value() {
             if !k.is_zero() {
-                collect_unprotected_signals(&constraint.a, protected, &mut signals);
-                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+                collect_unprotected_signals(
+                    &constraint.a,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
+                collect_unprotected_signals(
+                    &constraint.c,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
             } else {
-                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+                collect_unprotected_signals(
+                    &constraint.c,
+                    protected,
+                    &mut signals,
+                    row_start,
+                    &mut max_sig,
+                );
             }
         } else {
             let Some((_k, other_lc, c_lc)) = is_linear(constraint) else {
                 continue;
             };
-            collect_unprotected_signals(&other_lc, protected, &mut signals);
-            collect_unprotected_signals(&c_lc, protected, &mut signals);
+            collect_unprotected_signals(
+                &other_lc,
+                protected,
+                &mut signals,
+                row_start,
+                &mut max_sig,
+            );
+            collect_unprotected_signals(&c_lc, protected, &mut signals, row_start, &mut max_sig);
         }
-        if !signals.is_empty() {
-            entries.push((base + offset, signals));
+        let len = signals.len() - row_start;
+        if len > 0 {
+            rows.push((base + offset, row_start as u32, len as u32));
         }
     }
-    entries
+    SignalChunk {
+        rows,
+        signals,
+        max_sig,
+    }
 }
 
 pub(super) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
@@ -177,7 +256,7 @@ pub(super) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
     round_protected: &P,
     var_freq: &VarFreq,
 ) -> Vec<SolvedCluster<F>> {
-    if cluster_inputs.len() <= 1 {
+    if cluster_inputs.len() <= 1 || rayon::current_num_threads() <= 1 {
         let mut inv_cache: InvCache<F> = FxHashMap::default();
         return cluster_inputs
             .into_iter()
@@ -209,6 +288,7 @@ fn solve_singleton_cluster<F: FieldBackend, P: WireSet>(
                 subs: ClusterSubs::Single(var.index(), expr),
                 residual: Vec::new(),
                 unsolved_rows: None,
+                fallback_unsolved_reuses_rows: false,
                 fallback_len: 0,
                 fallback_rounds: 0,
             };
@@ -226,6 +306,7 @@ fn solve_singleton_cluster<F: FieldBackend, P: WireSet>(
             subs: ClusterSubs::Empty,
             residual,
             unsolved_rows: Some(ClusterInput::Single(row)),
+            fallback_unsolved_reuses_rows: false,
             fallback_len: 0,
             fallback_rounds: 0,
         };
@@ -241,6 +322,7 @@ fn solve_singleton_cluster<F: FieldBackend, P: WireSet>(
         subs: ClusterSubs::Empty,
         residual,
         unsolved_rows: Some(ClusterInput::Single(row)),
+        fallback_unsolved_reuses_rows: false,
         fallback_len: 0,
         fallback_rounds: 0,
     }
@@ -260,27 +342,29 @@ fn solve_one_cluster<F: FieldBackend, P: WireSet>(
     };
 
     if rows.len() > CLUSTER_FALLBACK_THRESHOLD {
-        // The greedy eliminator mutates its input into residual form,
-        // so it runs on a copy; the pristine rows are kept only when
-        // nothing was solved (the all-empty-round restore needs them)
-        // and freed right here otherwise.
-        let mut subset = rows.clone();
+        // Run the greedy eliminator in place without cloning `rows`:
+        // `optimize_linear_with_protected_set_cluster` skips post-loop
+        // dedup/trivial cleanup when `subs.is_empty()`, leaving `subset`
+        // byte-for-byte pristine for an all-empty-round restore.
+        let mut subset = rows;
         let input_len = subset.len();
-        let (subs, stats) = optimize_linear_with_protected_set(&mut subset, 0, round_protected);
-        let unsolved_rows = if subs.is_empty() {
-            Some(ClusterInput::Multi(rows))
-        } else {
-            None
-        };
-        let subs = if subs.is_empty() {
-            ClusterSubs::Empty
-        } else {
-            ClusterSubs::Map(subs)
-        };
+        let (subs, stats) =
+            optimize_linear_with_protected_set_cluster(&mut subset, 0, round_protected);
+        if subs.is_empty() {
+            return SolvedCluster {
+                subs: ClusterSubs::Empty,
+                residual: Vec::new(),
+                unsolved_rows: Some(ClusterInput::Multi(subset)),
+                fallback_unsolved_reuses_rows: true,
+                fallback_len: input_len,
+                fallback_rounds: stats.rounds,
+            };
+        }
         return SolvedCluster {
-            subs,
+            subs: ClusterSubs::Map(subs),
             residual: subset,
-            unsolved_rows,
+            unsolved_rows: None,
+            fallback_unsolved_reuses_rows: false,
             fallback_len: input_len,
             fallback_rounds: stats.rounds,
         };
@@ -301,6 +385,7 @@ fn solve_one_cluster<F: FieldBackend, P: WireSet>(
         subs,
         residual,
         unsolved_rows,
+        fallback_unsolved_reuses_rows: false,
         fallback_len: 0,
         fallback_rounds: 0,
     }
@@ -369,7 +454,11 @@ mod tests {
         cs.enforce_equal(make_lc_var(public), make_lc_var(vars[0]));
 
         let protected: HashSet<usize> = (0..=cs.num_pub_inputs()).collect();
-        let entries = linear_signal_entries_ordered(cs.constraints(), &protected);
+        let chunks = linear_signal_chunks_ordered(cs.constraints(), &protected);
+        let entries: Vec<(usize, Vec<usize>)> = chunks
+            .iter()
+            .flat_map(|c| c.iter_rows().map(|(row, sigs)| (row, sigs.to_vec())))
+            .collect();
 
         assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert_eq!(entries[0].0, 0);

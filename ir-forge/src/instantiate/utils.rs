@@ -10,6 +10,30 @@ use memory::{FieldBackend, FieldElement};
 
 use crate::error::ProveIrError;
 
+/// Fast `<name>_<idx>` builder without `core::fmt` overhead.
+#[inline]
+pub(super) fn join_indexed(name: &str, mut idx: usize) -> String {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    if idx == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
+    } else {
+        while idx > 0 {
+            pos -= 1;
+            digits[pos] = b'0' + (idx % 10) as u8;
+            idx /= 10;
+        }
+    }
+    let num_len = digits.len() - pos;
+    let mut out = String::with_capacity(name.len() + 1 + num_len);
+    out.push_str(name);
+    out.push('_');
+    // SAFETY: `digits[pos..]` contains only ASCII `'0'..='9'`.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&digits[pos..]) });
+    out
+}
+
 /// Convert a FieldElement to u64, with error on overflow.
 /// Only valid for "small" values that fit in a single limb.
 pub(super) fn fe_to_u64<F: FieldBackend>(

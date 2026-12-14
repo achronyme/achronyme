@@ -14,6 +14,9 @@ import Achronyme.Optimize.FlattenCycles
 import Achronyme.Optimize.Pipeline
 import Achronyme.Optimize.DeduceO2
 import Achronyme.Optimize.IRPasses
+import Achronyme.Optimize.BitPatternAndFused
+import Achronyme.Lysis.Interner
+import Achronyme.Lysis.Counterexamples
 import Achronyme.Gadgets.BoolOps
 import Achronyme.Gadgets.IsZero
 import Achronyme.Gadgets.Mux

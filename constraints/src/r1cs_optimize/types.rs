@@ -135,6 +135,12 @@ impl ProtectedSet {
             self.insert(k);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        let dense_count: usize = self.words.iter().map(|w| w.count_ones() as usize).sum();
+        (self.prefix_end + 1) + dense_count + self.overflow.len()
+    }
 }
 
 impl WireSet for ProtectedSet {

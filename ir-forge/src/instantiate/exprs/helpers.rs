@@ -7,7 +7,7 @@ use ir_core::{Instruction, SsaVar};
 impl<'a, F: FieldBackend> Instantiator<'a, F> {
     /// Resolve a name to a scalar SsaVar from the environment.
     pub(in super::super) fn resolve_scalar(&self, name: &str) -> Result<SsaVar, ProveIrError> {
-        match self.env.get(name) {
+        match self.env_get(name) {
             Some(InstEnvValue::Scalar(v)) => Ok(*v),
             Some(InstEnvValue::Array(_)) => Err(ProveIrError::TypeMismatch {
                 expected: "scalar".into(),

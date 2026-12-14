@@ -91,14 +91,59 @@ pub(super) fn apply_substitution_in_place_filtered<F: FieldBackend>(
     {
         return;
     }
+    let one = FieldElement::<F>::one();
+    let neg_one = one.neg();
+    // Fast path: single-term LC referencing a mapped variable. Because every
+    // value in `subs` is already simplified (strictly ascending, non-zero),
+    // scaling it by a non-zero `coeff` preserves canonical form without a
+    // sort + merge pass.
+    if let [(var, coeff)] = lc.terms.as_slice() {
+        let idx = var.index();
+        if !coeff.is_zero() && filter.contains(subs, idx) {
+            if let Some(replacement) = subs.get(&idx) {
+                if replacement.is_simplified() {
+                    if *coeff == one {
+                        lc.terms.clear();
+                        lc.terms.extend_from_slice(replacement.terms());
+                    } else if *coeff == neg_one {
+                        lc.terms.clear();
+                        lc.terms.reserve(replacement.terms().len());
+                        for &(rep_var, rep_coeff) in replacement.terms() {
+                            lc.terms.push((rep_var, rep_coeff.neg()));
+                        }
+                    } else {
+                        let c = *coeff;
+                        lc.terms.clear();
+                        lc.terms.reserve(replacement.terms().len());
+                        for &(rep_var, rep_coeff) in replacement.terms() {
+                            lc.terms.push((rep_var, c.mul(&rep_coeff)));
+                        }
+                    }
+                    if lc.terms.capacity() > lc.terms.len().saturating_mul(2) {
+                        lc.terms.shrink_to_fit();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     let old_terms = std::mem::take(&mut lc.terms);
     lc.terms.reserve(old_terms.len());
     for (var, coeff) in old_terms {
         let idx = var.index();
         if filter.contains(subs, idx) {
             if let Some(replacement) = subs.get(&idx) {
-                for (rep_var, rep_coeff) in replacement.terms() {
-                    lc.terms.push((*rep_var, coeff.mul(rep_coeff)));
+                if coeff == one {
+                    lc.terms.extend_from_slice(replacement.terms());
+                } else if coeff == neg_one {
+                    for &(rep_var, rep_coeff) in replacement.terms() {
+                        lc.terms.push((rep_var, rep_coeff.neg()));
+                    }
+                } else {
+                    for &(rep_var, rep_coeff) in replacement.terms() {
+                        lc.terms.push((rep_var, coeff.mul(&rep_coeff)));
+                    }
                 }
                 continue;
             }
@@ -144,16 +189,34 @@ pub(super) fn apply_single_substitution_in_place<F: FieldBackend>(
     var_idx: usize,
     replacement: &LinearCombination<F>,
 ) -> bool {
-    if !lc.terms.iter().any(|(var, _)| var.index() == var_idx) {
+    let found = if lc.terms.len() > 8 && lc.is_simplified() {
+        lc.terms
+            .binary_search_by_key(&var_idx, |(var, _)| var.index())
+            .is_ok()
+    } else {
+        lc.terms.iter().any(|(var, _)| var.index() == var_idx)
+    };
+    if !found {
         return false;
     }
 
+    let one = FieldElement::<F>::one();
+    let neg_one = one.neg();
     let old_terms = std::mem::take(&mut lc.terms);
-    lc.terms.reserve(old_terms.len());
+    lc.terms
+        .reserve(old_terms.len() + replacement.terms().len());
     for (var, coeff) in old_terms {
         if var.index() == var_idx {
-            for (rep_var, rep_coeff) in replacement.terms() {
-                lc.terms.push((*rep_var, coeff.mul(rep_coeff)));
+            if coeff == one {
+                lc.terms.extend_from_slice(replacement.terms());
+            } else if coeff == neg_one {
+                for &(rep_var, rep_coeff) in replacement.terms() {
+                    lc.terms.push((rep_var, rep_coeff.neg()));
+                }
+            } else {
+                for &(rep_var, rep_coeff) in replacement.terms() {
+                    lc.terms.push((rep_var, coeff.mul(&rep_coeff)));
+                }
             }
         } else {
             lc.terms.push((var, coeff));
@@ -170,6 +233,7 @@ pub(super) fn apply_single_substitution_in_place<F: FieldBackend>(
 /// propagation) all use this; the historical by-value
 /// `apply_substitution_to_constraint` was removed in the
 /// allocation-cleanup pass.
+#[allow(dead_code)]
 pub(super) fn apply_substitution_to_constraint_in_place<F: FieldBackend>(
     constraint: &mut Constraint<F>,
     subs: &SubstitutionMap<F>,
@@ -249,6 +313,7 @@ pub(super) fn cached_inv<F: FieldBackend>(
 ///
 /// Prefers the variable that appears in the most constraints (maximizes
 /// propagation). Breaks ties by highest index (intermediate wires).
+#[allow(dead_code)]
 pub(super) fn solve_for_variable<F: FieldBackend, P: WireSet>(
     lc: LinearCombination<F>,
     protected: &P,
@@ -340,15 +405,15 @@ fn build_solve_result<F: FieldBackend>(
     // We need to compute: target_var = (-1/target_coeff) * (all other terms)
     let neg_inv = cached_inv(inv_cache, target_coeff.neg())?;
 
-    let mut result = LinearCombination::<F>::zero();
+    let mut terms = Vec::with_capacity(simplified.terms().len().saturating_sub(1));
     for (var, coeff) in simplified.terms() {
         if *var == target_var {
             continue;
         }
-        result.add_term(*var, coeff.mul(&neg_inv));
+        terms.push((*var, coeff.mul(&neg_inv)));
     }
 
-    Some(result)
+    Some(LinearCombination { terms })
 }
 
 /// Compose two substitution maps that were applied in sequence: `earlier`

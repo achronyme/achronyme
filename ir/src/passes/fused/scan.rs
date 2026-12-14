@@ -80,6 +80,16 @@ pub(super) struct Scan<F: FieldBackend> {
     /// pipeline CSE the duplicate — the fused driver must hand such
     /// streams to the reference path.
     pub bounded_keys: FxHashSet<(bool, u64, u64, u32)>,
+    /// Variables whose post-fold defining instruction is `Const(0)`
+    /// (excludes `RangeCheck` constant propagation, mirroring `ConstIndex`).
+    pub post_fold_zero: DenseVarSet,
+    /// Variables whose post-fold defining instruction is `Const(1)`
+    /// (excludes `RangeCheck` constant propagation, mirroring `ConstIndex`).
+    pub post_fold_one: DenseVarSet,
+    /// `(lhs, rhs)` pairs for every `SideEffect::AssertEq` in emission order
+    /// (including tautological pairs, mirroring `bit_pattern` which runs
+    /// before tautological assert elimination).
+    pub asserteq_pairs: Vec<(u64, u64)>,
 }
 
 impl<F: FieldBackend> Scan<F> {
@@ -139,9 +149,17 @@ fn limb_lex_le<F: FieldBackend>(a: &FieldElement<F>, b: &FieldElement<F>) -> boo
 fn fold_pure<F: FieldBackend>(
     key: &NodeKey<F>,
     constants: &FxHashMap<u64, FieldElement<F>>,
+    is_const: &DenseVarSet,
     uncond_bool: &DenseVarSet,
 ) -> Option<FieldElement<F>> {
-    let get = |v: &lysis::intern::NodeId| constants.get(&idx(*v)).copied();
+    let get = |v: &lysis::intern::NodeId| {
+        let id = idx(*v);
+        if is_const.contains(SsaVar(id)) {
+            constants.get(&id).copied()
+        } else {
+            None
+        }
+    };
     let is_uncond_bool = |v: &lysis::intern::NodeId| uncond_bool.contains(SsaVar(idx(*v)));
     let one = FieldElement::<F>::one();
     let zero = FieldElement::<F>::zero();
@@ -366,23 +384,29 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
     let events = interner
         .emission_events()
         .expect("scan is only called on eager interners");
+    let est_events = interner.pure_len() + interner.effect_len();
+    let est_nodes = interner.total_node_ids() as usize;
     let mut out = Scan {
         event_count: 0,
         folded: FxHashMap::default(),
-        taut: Vec::new(),
+        taut: Vec::with_capacity(est_events),
         taut_count: 0,
-        counts: Vec::new(),
-        def_event: Vec::new(),
+        counts: vec![0u32; est_nodes],
+        def_event: vec![NO_EVENT; est_nodes],
         watermark: 0,
         range_bounds: FxHashMap::default(),
         cmps: Vec::new(),
         bounded_keys: FxHashSet::default(),
+        post_fold_zero: DenseVarSet::with_capacity(est_nodes),
+        post_fold_one: DenseVarSet::with_capacity(est_nodes),
+        asserteq_pairs: Vec::new(),
     };
     // In-flight constant values, exactly the reference fold pass's
     // `constants` map (includes `RangeCheck` propagation, which the
     // post-fold const-def view in `facts.rs` must NOT report).
     let mut constants: FxHashMap<u64, FieldElement<F>> = FxHashMap::default();
-    let mut uncond_bool = DenseVarSet::new();
+    let mut is_const = DenseVarSet::with_capacity(est_nodes);
+    let mut uncond_bool = DenseVarSet::with_capacity(est_nodes);
     let mut taut_results: Vec<u64> = Vec::new();
     let one = FieldElement::<F>::one();
     let is_bool_fe = |v: FieldElement<F>| v.is_zero() || v == one;
@@ -403,12 +427,22 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                 }
                 if let NodeKey::Const(value) = key {
                     constants.insert(r, *value);
-                    if is_bool_fe(*value) {
+                    is_const.insert(SsaVar(r));
+                    if value.is_zero() {
+                        out.post_fold_zero.insert(SsaVar(r));
+                        uncond_bool.insert(SsaVar(r));
+                    } else if *value == one {
+                        out.post_fold_one.insert(SsaVar(r));
                         uncond_bool.insert(SsaVar(r));
                     }
-                } else if let Some(val) = fold_pure(key, &constants, &uncond_bool) {
+                } else if let Some(val) = fold_pure(key, &constants, &is_const, &uncond_bool) {
                     constants.insert(r, val);
-                    if is_bool_fe(val) {
+                    is_const.insert(SsaVar(r));
+                    if val.is_zero() {
+                        out.post_fold_zero.insert(SsaVar(r));
+                        uncond_bool.insert(SsaVar(r));
+                    } else if val == one {
+                        out.post_fold_one.insert(SsaVar(r));
                         uncond_bool.insert(SsaVar(r));
                     }
                     out.folded.insert(e32, val);
@@ -461,6 +495,9 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                 SideEffect::AssertEq {
                     result, lhs, rhs, ..
                 } => {
+                    let l = idx(*lhs);
+                    let rh = idx(*rhs);
+                    out.asserteq_pairs.push((l, rh));
                     if lhs == rhs {
                         // Tautological: removed before def/use
                         // accounting, mirroring the reference retain —
@@ -475,8 +512,8 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                         taut_results.push(r);
                     } else {
                         out.define(idx(*result), e32)?;
-                        out.count_use(idx(*lhs));
-                        out.count_use(idx(*rhs));
+                        out.count_use(l);
+                        out.count_use(rh);
                     }
                 }
                 SideEffect::Assert {
@@ -502,10 +539,11 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                     }
                     // Constant propagation through a satisfied check
                     // (the instruction itself stays in the stream).
-                    if *bits <= max_range_bits {
+                    if *bits <= max_range_bits && is_const.contains(SsaVar(op)) {
                         if let Some(val) = constants.get(&op).copied() {
                             if fits_in_bits(&val, *bits) {
                                 constants.insert(res, val);
+                                is_const.insert(SsaVar(res));
                                 if is_bool_fe(val) {
                                     uncond_bool.insert(SsaVar(res));
                                 }
@@ -518,11 +556,9 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                         *entry = *bits;
                     }
                 }
-                SideEffect::WitnessCall {
-                    outputs, inputs, ..
-                } => {
+                SideEffect::WitnessCall(call) => {
                     let mut first = true;
-                    for o in outputs {
+                    for o in &call.outputs {
                         if first {
                             out.define(idx(*o), e32)?;
                             first = false;
@@ -530,7 +566,7 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
                             out.bump_watermark(idx(*o));
                         }
                     }
-                    for i in inputs {
+                    for i in &call.inputs {
                         out.count_use(idx(*i));
                     }
                 }

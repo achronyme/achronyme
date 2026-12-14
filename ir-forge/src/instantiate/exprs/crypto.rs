@@ -97,7 +97,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         let root_var = self.emit_expr(root)?;
         let leaf_var = self.emit_expr(leaf)?;
 
-        let path_elems = match self.env.get(path) {
+        let path_elems = match self.env_get(path) {
             Some(InstEnvValue::Array(elems)) => elems.clone(),
             _ => {
                 return Err(ProveIrError::UnsupportedOperation {
@@ -106,7 +106,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 });
             }
         };
-        let idx_elems = match self.env.get(indices) {
+        let idx_elems = match self.env_get(indices) {
             Some(InstEnvValue::Array(elems)) => elems.clone(),
             _ => {
                 return Err(ProveIrError::UnsupportedOperation {

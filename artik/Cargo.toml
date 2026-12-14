@@ -13,5 +13,6 @@ categories.workspace = true
 [dependencies]
 memory = { path = "../memory" }
 num-bigint = "0.4"
+rustc-hash = "2"
 
 [dev-dependencies]

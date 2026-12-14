@@ -18,13 +18,14 @@ pub(crate) fn power_of_two_generic<F: FieldBackend>(n: u32) -> FieldElement<F> {
     result
 }
 
-/// Build `1 - bit_var` without temporary single-element `Vec` reallocations.
+/// Build `1 - bit_var` with an exact 2-element allocation (avoids `Vec`'s
+/// cap-4 minimum doubling on `LinearCombination::zero() + add_term`).
 #[inline]
 pub(crate) fn one_minus_var<F: FieldBackend>(var: Variable) -> LinearCombination<F> {
-    let mut lc = LinearCombination::zero();
-    lc.add_term(Variable::ONE, FieldElement::<F>::one());
-    lc.add_term(var, FieldElement::<F>::one().neg());
-    lc
+    LinearCombination::from_terms(vec![
+        (Variable::ONE, FieldElement::<F>::one()),
+        (var, FieldElement::<F>::one().neg()),
+    ])
 }
 
 /// R1CS gadget methods: reusable constraint-generation helpers.

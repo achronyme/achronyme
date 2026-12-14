@@ -21,17 +21,11 @@ pub(super) enum LcMapEntry<F: FieldBackend> {
 }
 
 impl<F: FieldBackend> LcMapEntry<F> {
-    fn to_lc(&self) -> LinearCombination<F> {
+    fn into_lc(self) -> LinearCombination<F> {
         match self {
             Self::Zero => LinearCombination::zero(),
-            Self::Variable(var) => LinearCombination::from_variable(*var),
-            Self::Terms(terms) => {
-                let mut lc = LinearCombination::zero();
-                for (var, coeff) in terms {
-                    lc.add_term(*var, *coeff);
-                }
-                lc
-            }
+            Self::Variable(var) => LinearCombination::from_variable(var),
+            Self::Terms(terms) => LinearCombination::from_terms(terms),
         }
     }
 }
@@ -209,19 +203,11 @@ impl<F: FieldBackend> LcMap<F> {
         self.keep_prefix_vars = keep_prefix_vars;
     }
 
-    pub(super) fn insert(&mut self, var: SsaVar, mut lc: LinearCombination<F>) {
-        // LCs reach this cache after incremental `add_term` calls,
-        // which leave the term vec at the next power-of-two doubling
-        // step. The shape histogram on boss-fight-class workloads
-        // shows ~49% capacity slack steady-state because the dominant
-        // case is a 1-term LC sitting in a cap-2 vec. Trim before
-        // storing so the long-lived heap footprint matches the active
-        // term count. Gated on `capacity > len` to skip the allocator
-        // round-trip on already-tight LCs (empty `Vec::new` plus any
-        // LC built via `vec![..]` macros).
-        if lc.terms().len() < lc.terms_capacity() {
-            lc.shrink_to_fit();
-        }
+    pub(super) fn insert(&mut self, var: SsaVar, lc: LinearCombination<F>) {
+        // `segment.insert` unpacks `lc` into the compact arena immediately
+        // (dropping `lc`'s temporary Vec), so do not call `shrink_to_fit()`
+        // here — that would trigger millions of wasted `realloc` round-trips
+        // on buffers that are freed lines later.
         let idx = var.0 as usize;
         let segment_idx = idx / self.segment_len;
         let offset = idx % self.segment_len;
@@ -245,7 +231,7 @@ impl<F: FieldBackend> LcMap<F> {
             .get(segment_idx)
             .and_then(Option::as_ref)
             .and_then(|segment| segment.get(offset))
-            .map(|entry| entry.to_lc())
+            .map(|entry| entry.into_lc())
     }
 
     #[cfg(test)]

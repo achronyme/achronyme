@@ -84,6 +84,17 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     where
         F: PoseidonParamsProvider,
     {
+        self.fill_witness_with(|name| inputs.get(name).copied())
+    }
+
+    /// Lookup-closure counterpart of [`Self::fill_witness`] that avoids
+    /// materializing an intermediate `HashMap<String, FieldElement<F>>` when
+    /// the caller already holds a slot-indexed environment (`SlotEnv`).
+    pub fn fill_witness_with<L>(&mut self, mut lookup: L) -> Result<Vec<FieldElement<F>>, R1CSError>
+    where
+        F: PoseidonParamsProvider,
+        L: FnMut(&str) -> Option<FieldElement<F>>,
+    {
         // 3. Allocate the witness vector.
         let mut witness = vec![FieldElement::<F>::zero(); self.cs.num_variables()];
         witness[0] = FieldElement::<F>::one();
@@ -95,10 +106,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 .bindings
                 .get(name)
                 .ok_or_else(|| R1CSError::EvalError(format!("unbound input signal `{name}`")))?;
-            let val = inputs
-                .get(name)
+            let val = lookup(name)
                 .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
-            witness[var.index()] = *val;
+            witness[var.index()] = val;
         }
 
         // 3b. Replay witness ops (which may have been filtered by optimize_r1cs).
@@ -222,7 +232,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         // as the sole source of an eliminated wire's value).
         if let Some(subs) = &self.substitution_map {
             const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
-            if subs.len() >= PARALLEL_FIXUP_THRESHOLD {
+            if subs.len() >= PARALLEL_FIXUP_THRESHOLD && rayon::current_num_threads() > 1 {
                 // Every wire already holds its honest value from Step 3b, so
                 // evaluating each substitution against `&witness` in parallel
                 // produces the exact same values as the sequential loop.

@@ -76,8 +76,8 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         self.system.add_copy(bq_plus_r, a_cell);
 
         // Range check on r and q
-        self.enforce_n_range(q_cell, max_bits);
-        self.enforce_n_range(r_cell, max_bits);
+        self.enforce_n_range(q_cell, max_bits)?;
+        self.enforce_n_range(r_cell, max_bits)?;
 
         // Soundness: enforce r < b by proving (b - r - 1) >= 0
         // Compute b - r - 1 via arithmetic gate: d = b*1 + (-r-1)
@@ -150,7 +150,7 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
             row: diff_row,
         };
 
-        self.enforce_n_range(b_minus_r_minus_1, max_bits);
+        self.enforce_n_range(b_minus_r_minus_1, max_bits)?;
 
         Ok((q_cell, r_cell))
     }

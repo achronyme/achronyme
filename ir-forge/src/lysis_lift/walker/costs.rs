@@ -214,7 +214,12 @@ pub(super) fn reg_cost_of_extinst<F: FieldBackend>(inst: &ExtendedInstruction<F>
         // ONCE inside the per-iter walker loop (regs shared across
         // iterations), so this is the exact alloc count, not an
         // over-approximation.
-        ExtendedInstruction::SymbolicShift { num_bits, .. } => num_bits.saturating_add(1),
+        // Stage 3 emits a Decompose (`num_bits` consecutive slots) plus up to
+        // 3 registers per kept bit (`power_reg`, `term_reg`, `next`) plus 2
+        // constant slots when recomposing non-unit powers.
+        ExtendedInstruction::SymbolicShift { num_bits, .. } => {
+            num_bits.saturating_mul(4).saturating_add(2)
+        }
     }
 }
 

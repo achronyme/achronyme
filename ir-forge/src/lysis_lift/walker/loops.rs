@@ -225,6 +225,10 @@ impl<F: FieldBackend> Walker<F> {
                 pre_body_alloc_ckpt = self.allocator.checkpoint();
                 pre_body_bindings = self.ssa_to_reg.clone();
                 pre_body_walker_const = self.walker_const.clone();
+                for v in &body_defined {
+                    pre_body_bindings.remove(v);
+                    pre_body_walker_const.remove(v);
+                }
                 pre_body_walker_const.remove(&iter_var);
             }
         }

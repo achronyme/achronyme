@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use memory::{FieldBackend, FieldElement};
 
 use super::super::utils::fe_to_u64;
@@ -8,22 +10,32 @@ use crate::types::*;
 impl<'a, F: FieldBackend> Instantiator<'a, F> {
     pub(super) fn emit_for(
         &mut self,
-        var: &str,
+        var: &'a str,
         range: &ForRange,
-        body: &[CircuitNode],
+        body: &'a [CircuitNode],
     ) -> Result<(), ProveIrError> {
         match range {
             ForRange::Literal { start, end } => self.emit_range_loop(var, *start, *end, body),
             ForRange::WithCapture { start, end_capture } => {
-                let end_fe = self.captures.get(end_capture).ok_or_else(|| {
-                    ProveIrError::UnsupportedOperation {
-                        description: format!(
-                            "missing capture value for loop bound `{end_capture}`"
-                        ),
-                        span: None,
-                    }
-                })?;
-                let end = fe_to_u64(end_fe, end_capture)?;
+                let end = if let Some((parent_depth, sub_expr)) =
+                    self.lookup_param_sub_at(self.active_depth, end_capture)
+                {
+                    let fe = self.eval_const_expr_at(parent_depth, sub_expr)?;
+                    fe_to_u64(&fe, end_capture)?
+                } else {
+                    let full = self.qualify_full_name(end_capture);
+                    let end_fe = self
+                        .captures
+                        .get(&full)
+                        .or_else(|| self.captures.get(end_capture))
+                        .ok_or_else(|| ProveIrError::UnsupportedOperation {
+                            description: format!(
+                                "missing capture value for loop bound `{end_capture}`"
+                            ),
+                            span: None,
+                        })?;
+                    fe_to_u64(end_fe, end_capture)?
+                };
                 self.emit_range_loop(var, *start, end, body)
             }
             ForRange::WithExpr { start, end_expr } => {
@@ -31,7 +43,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 self.emit_range_loop(var, *start, end, body)
             }
             ForRange::Array(arr_name) => {
-                let elems = match self.env.get(arr_name) {
+                let elems = match self.env_get(arr_name) {
                     Some(InstEnvValue::Array(elems)) => elems.clone(),
                     _ => {
                         return Err(ProveIrError::UnsupportedOperation {
@@ -43,8 +55,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
 
                 self.with_saved_var(var, |this| {
                     for elem_var in &elems {
-                        this.env
-                            .insert(var.to_string(), InstEnvValue::Scalar(*elem_var));
+                        this.env_insert_local(Cow::Borrowed(var), InstEnvValue::Scalar(*elem_var));
                         for node in body {
                             this.emit_node(node)?;
                         }
@@ -80,10 +91,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     ///    signal arrays or contain non-const-foldable operations.
     fn emit_range_loop(
         &mut self,
-        var: &str,
+        var: &'a str,
         start: u64,
         end: u64,
-        body: &[CircuitNode],
+        body: &'a [CircuitNode],
     ) -> Result<(), ProveIrError> {
         let iterations = end.saturating_sub(start);
         if iterations > MAX_INSTANTIATE_ITERATIONS {
@@ -98,13 +109,14 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // every read inside the body resolves to a constant via
         // env + const_value_of, letting `eval_const_expr` fold the
         // entire iteration body without materialising Decompose /
-        // SymbolicShift IR.
-        if self.body_is_const_tractable(body, var) {
+        // SymbolicShift IR. Also mandatory whenever the body contains
+        // `CircuitNode::If`, because a symbolic `iter_var` would fail
+        // `eval_const_expr(cond)` and unsoundly emit BOTH branches.
+        if self.body_is_const_tractable(body, var) || body_contains_if(body) {
             return self.with_saved_var(var, |this| {
                 for i in start..end {
                     let const_v = this.emit_const(FieldElement::<F>::from_u64(i));
-                    this.env
-                        .insert(var.to_string(), InstEnvValue::Scalar(const_v));
+                    this.env_insert_local(Cow::Borrowed(var), InstEnvValue::Scalar(const_v));
                     for node in body {
                         this.emit_node(node)?;
                     }
@@ -119,12 +131,12 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // machinery binds it per iteration there).
         let iter_var = self.fresh_var();
         if self.keeps_metadata() {
-            self.set_name(iter_var, var.to_string());
+            let full = self.qualify_full_name(var);
+            self.set_name(iter_var, full);
         }
         self.sink.begin_symbolic_loop();
         let result = self.with_saved_var(var, |this| {
-            this.env
-                .insert(var.to_string(), InstEnvValue::Scalar(iter_var));
+            this.env_insert_local(Cow::Borrowed(var), InstEnvValue::Scalar(iter_var));
             for node in body {
                 this.emit_node(node)?;
             }
@@ -193,15 +205,36 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     }
 
     fn expr_is_const_tractable(&self, expr: &CircuitExpr, iter_var: &str) -> bool {
+        self.expr_is_const_tractable_at(self.active_depth, expr, iter_var, self.active_depth)
+    }
+
+    fn expr_is_const_tractable_at(
+        &self,
+        depth: usize,
+        expr: &CircuitExpr,
+        iter_var: &str,
+        iter_depth: usize,
+    ) -> bool {
         match expr {
             CircuitExpr::Const(_) => true,
-            CircuitExpr::Capture(name) => self.captures.contains_key(name),
+            CircuitExpr::Capture(name) => {
+                if let Some((parent_depth, sub_expr)) = self.lookup_param_sub_at(depth, name) {
+                    return self.expr_is_const_tractable_at(
+                        parent_depth,
+                        sub_expr,
+                        iter_var,
+                        iter_depth,
+                    );
+                }
+                let full = self.qualify_full_name_at(depth, name);
+                self.captures.contains_key(&full) || self.captures.contains_key(name)
+            }
             CircuitExpr::Var(name) | CircuitExpr::Input(name) => {
-                if name == iter_var {
+                if depth == iter_depth && name == iter_var {
                     return true;
                 }
                 matches!(
-                    self.env.get(name),
+                    self.env_get_at(depth, name),
                     Some(InstEnvValue::Scalar(ssa)) if self.const_value_of(*ssa).is_some()
                 )
             }
@@ -213,35 +246,37 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             | CircuitExpr::BitXor { lhs, rhs, .. }
             | CircuitExpr::Comparison { lhs, rhs, .. }
             | CircuitExpr::BoolOp { lhs, rhs, .. } => {
-                self.expr_is_const_tractable(lhs, iter_var)
-                    && self.expr_is_const_tractable(rhs, iter_var)
+                self.expr_is_const_tractable_at(depth, lhs, iter_var, iter_depth)
+                    && self.expr_is_const_tractable_at(depth, rhs, iter_var, iter_depth)
             }
             CircuitExpr::ShiftR { operand, shift, .. }
             | CircuitExpr::ShiftL { operand, shift, .. } => {
-                self.expr_is_const_tractable(operand, iter_var)
-                    && self.expr_is_const_tractable(shift, iter_var)
+                self.expr_is_const_tractable_at(depth, operand, iter_var, iter_depth)
+                    && self.expr_is_const_tractable_at(depth, shift, iter_var, iter_depth)
             }
             CircuitExpr::UnaryOp { operand, .. } | CircuitExpr::BitNot { operand, .. } => {
-                self.expr_is_const_tractable(operand, iter_var)
+                self.expr_is_const_tractable_at(depth, operand, iter_var, iter_depth)
             }
             CircuitExpr::Mux {
                 cond,
                 if_true,
                 if_false,
             } => {
-                self.expr_is_const_tractable(cond, iter_var)
-                    && self.expr_is_const_tractable(if_true, iter_var)
-                    && self.expr_is_const_tractable(if_false, iter_var)
+                self.expr_is_const_tractable_at(depth, cond, iter_var, iter_depth)
+                    && self.expr_is_const_tractable_at(depth, if_true, iter_var, iter_depth)
+                    && self.expr_is_const_tractable_at(depth, if_false, iter_var, iter_depth)
             }
-            CircuitExpr::Pow { base, .. } => self.expr_is_const_tractable(base, iter_var),
+            CircuitExpr::Pow { base, .. } => {
+                self.expr_is_const_tractable_at(depth, base, iter_var, iter_depth)
+            }
             CircuitExpr::ArrayLen(name) => {
-                matches!(self.env.get(name), Some(InstEnvValue::Array(_)))
+                matches!(self.env_get_at(depth, name), Some(InstEnvValue::Array(_)))
             }
             CircuitExpr::ArrayIndex { array, index } => {
-                if !self.expr_is_const_tractable(index, iter_var) {
+                if !self.expr_is_const_tractable_at(depth, index, iter_var, iter_depth) {
                     return false;
                 }
-                match self.env.get(array) {
+                match self.env_get_at(depth, array) {
                     Some(InstEnvValue::Array(elems)) => {
                         elems.iter().all(|&ssa| self.const_value_of(ssa).is_some())
                     }
@@ -256,21 +291,29 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         }
     }
 
-    /// Save a variable's env binding, run a closure, then restore it.
-    fn with_saved_var<Func>(&mut self, var: &str, f: Func) -> Result<(), ProveIrError>
+    /// Save a variable's env binding in the active frame, run a closure, then restore it.
+    fn with_saved_var<Func>(&mut self, var: &'a str, f: Func) -> Result<(), ProveIrError>
     where
         Func: FnOnce(&mut Self) -> Result<(), ProveIrError>,
     {
-        let saved = self.env.get(var).cloned();
+        let saved = self.env_get_local(var).cloned();
         let result = f(self);
         match saved {
             Some(v) => {
-                self.env.insert(var.to_string(), v);
+                self.env_insert_local(Cow::Borrowed(var), v);
             }
             None => {
-                self.env.remove(var);
+                self.env_remove_local(var);
             }
         }
         result
     }
+}
+
+fn body_contains_if(body: &[CircuitNode]) -> bool {
+    body.iter().any(|node| match node {
+        CircuitNode::If { .. } => true,
+        CircuitNode::For { body, .. } => body_contains_if(body),
+        _ => false,
+    })
 }

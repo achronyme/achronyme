@@ -134,17 +134,11 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     loop {
         rounds += 1;
 
-        let var_freq = timings.time(0, || compute_variable_frequency(constraints));
-
-        // Partition constraints into linear (eligible for cluster
-        // Gauss) and non-linear (passed through unchanged this round).
-        // Linear rows are MOVED out behind an empty placeholder, not
-        // cloned: the masked slots are never read again — the
-        // substitution pass skips them by mask and the compaction
-        // sweep swaps without inspecting content — so the round avoids
-        // holding a second copy of every linear row's term heap.
-        let (linear_indices, linear_constraints) = timings.time(1, || {
-            let linear_indices: Vec<usize> = if constraints.len() >= 4096 {
+        // Identify linear rows first: if none remain, we have reached the
+        // linear fixpoint and can exit immediately without computing variable
+        // frequencies or touching `constraints`.
+        let linear_indices: Vec<usize> = timings.time(1, || {
+            if constraints.len() >= 4096 && rayon::current_num_threads() > 1 {
                 constraints
                     .par_chunks(2048)
                     .enumerate()
@@ -170,7 +164,21 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
                     }
                 }
                 out
-            };
+            }
+        });
+
+        if linear_indices.is_empty() {
+            rounds -= 1; // do not count empty round
+            break;
+        }
+
+        let var_freq = timings.time(0, || compute_variable_frequency(constraints));
+
+        // Move linear rows out behind an empty placeholder, not cloned: the
+        // masked slots are never read again — the compaction sweep drops them
+        // immediately so the round avoids holding a second copy of every
+        // linear row's term heap.
+        let linear_constraints = timings.time(1, || {
             let mut linear_constraints: Vec<Constraint<F>> =
                 Vec::with_capacity(linear_indices.len());
             for &idx in &linear_indices {
@@ -181,7 +189,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
                 };
                 linear_constraints.push(std::mem::replace(&mut constraints[idx], placeholder));
             }
-            (linear_indices, linear_constraints)
+            linear_constraints
         });
 
         // Compact the survivors immediately: the moved-out slots are
@@ -298,9 +306,18 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         let mut unsolved_rows: Vec<(usize, ClusterInput<F>)> = Vec::new();
         for (cluster_idx, solved) in solved_clusters.into_iter().enumerate() {
             solved.subs.insert_into(&mut round_subs);
-            residuals.extend(solved.residual);
-            if let Some(rows) = solved.unsolved_rows {
-                unsolved_rows.push((cluster_idx, rows));
+            if total_round_subs == 0 {
+                if let Some(rows) = solved.unsolved_rows {
+                    unsolved_rows.push((cluster_idx, rows));
+                }
+            } else if solved.fallback_unsolved_reuses_rows {
+                if let Some(ClusterInput::Multi(mut rows)) = solved.unsolved_rows {
+                    deduplicate_constraints(&mut rows);
+                    retain_nontrivial_constraints(&mut rows);
+                    residuals.extend(rows);
+                }
+            } else {
+                residuals.extend(solved.residual);
             }
         }
         if let Some(t) = t0 {
@@ -376,7 +393,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
         });
 
         timings.time(5, || {
-            if residuals.len() >= 512 {
+            if residuals.len() >= 512 && rayon::current_num_threads() > 1 {
                 residuals.par_iter_mut().for_each(|r| {
                     apply_substitution_to_constraint_in_place_filtered(
                         r,
@@ -424,7 +441,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
             if all_subs.is_empty() {
                 all_subs = round_subs;
             } else {
-                if all_subs.len() >= 4096 {
+                if all_subs.len() >= 4096 && rayon::current_num_threads() > 1 {
                     all_subs.par_iter_mut().for_each(|(_, expr)| {
                         apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
                     });

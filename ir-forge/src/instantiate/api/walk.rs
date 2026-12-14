@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use memory::{FieldBackend, FieldElement};
@@ -25,12 +26,16 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
     let mut inst = Instantiator {
         sink,
         env: FxHashMap::default(),
+        root_children: FxHashMap::default(),
+        comp_stack: Vec::new(),
+        active_depth: 0,
         captures: captures
             .iter()
             .map(|(name, value)| (name.clone(), *value))
             .collect(),
         current_span: None,
         output_pub_vars: FxHashMap::default(),
+        has_dotted_output_pub: false,
         const_cache: FxHashMap::default(),
         const_values: FxHashMap::default(),
         proven_bool: FxHashSet::default(),
@@ -53,13 +58,20 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
                         let size = inst.resolve_array_size(array_size)?;
                         for i in 0..size {
                             let elem_name = format!("{}_{i}", input.name);
-                            if let Some(InstEnvValue::Scalar(v)) = inst.env.get(&elem_name) {
+                            if let Some(InstEnvValue::Scalar(v)) = inst.env.get(elem_name.as_str())
+                            {
+                                if elem_name.contains('.') {
+                                    inst.has_dotted_output_pub = true;
+                                }
                                 inst.output_pub_vars.insert(elem_name, *v);
                             }
                         }
                     }
                     None => {
-                        if let Some(InstEnvValue::Scalar(v)) = inst.env.get(&input.name) {
+                        if let Some(InstEnvValue::Scalar(v)) = inst.env.get(input.name.as_str()) {
+                            if input.name.contains('.') {
+                                inst.has_dotted_output_pub = true;
+                            }
                             inst.output_pub_vars.insert(input.name.clone(), *v);
                         }
                     }
@@ -86,7 +98,7 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
         let elem_vars: Vec<SsaVar> = (0..arr.size)
             .map(|i| {
                 let elem_name = format!("{}_{i}", arr.name);
-                match inst.env.get(&elem_name) {
+                match inst.env.get(elem_name.as_str()) {
                     Some(InstEnvValue::Scalar(v)) => Ok(*v),
                     _ => Err(ProveIrError::UnsupportedOperation {
                         description: format!(
@@ -98,12 +110,17 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
                 }
             })
             .collect::<Result<_, _>>()?;
-        inst.env
-            .insert(arr.name.clone(), InstEnvValue::Array(elem_vars));
+        inst.env.insert(
+            Cow::Borrowed(arr.name.as_str()),
+            InstEnvValue::Array(elem_vars),
+        );
     }
 
     // 5. Emit all body nodes
     for node in &prove_ir.body {
+        if inst.sink.is_poisoned() {
+            break;
+        }
         inst.emit_node(node)?;
     }
 

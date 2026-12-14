@@ -53,7 +53,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     }
 
     pub(super) fn emit_array_len(&mut self, name: &str) -> Result<SsaVar, ProveIrError> {
-        let len = match self.env.get(name) {
+        let len = match self.env_get(name) {
             Some(InstEnvValue::Array(elems)) => elems.len(),
             _ => {
                 return Err(ProveIrError::UnsupportedOperation {
@@ -70,7 +70,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     /// through this so the env lookup, type assertion, and bounds error stay
     /// byte-identical.
     fn resolve_array_at(&self, array: &str, idx: usize) -> Result<SsaVar, ProveIrError> {
-        match self.env.get(array) {
+        match self.env_get(array) {
             Some(InstEnvValue::Array(elems)) => {
                 if idx >= elems.len() {
                     return Err(ProveIrError::IndexOutOfBounds {

@@ -13,8 +13,6 @@
 //! fold pass's in-flight map, which also carries `RangeCheck`
 //! propagations).
 
-use std::collections::HashMap;
-
 use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
@@ -87,8 +85,7 @@ impl<'a, F: FieldBackend> Resolver<'a, F> {
     /// `AssertEq(Mul(v, Sub(v, 1)), 0)` (or symmetric) proves `v`
     /// boolean.
     fn detect_boolean_enforcement(&self, mul_side: u64, zero_side: u64) -> Option<u64> {
-        let zero_val = self.const_of(zero_side)?;
-        if !zero_val.is_zero() {
+        if !self.scan.post_fold_zero.contains(SsaVar(zero_side)) {
             return None;
         }
         let DefView::Mul(a, b) = self.def_view(mul_side) else {
@@ -107,10 +104,7 @@ impl<'a, F: FieldBackend> Resolver<'a, F> {
         let DefView::Sub(lhs, rhs) = self.def_view(var) else {
             return false;
         };
-        if lhs != expected_base {
-            return false;
-        }
-        self.const_of(rhs) == Some(FieldElement::<F>::one())
+        lhs == expected_base && self.scan.post_fold_one.contains(SsaVar(rhs))
     }
 
     /// Allocation-free recursive walk mirroring `bit_pattern::sum::decompose_sum`
@@ -322,19 +316,11 @@ pub(super) fn analyze<F: FieldBackend>(interner: &NodeInterner<F>, scan: &Scan<F
 
     // ---- bit_pattern mirror (detect_bit_patterns_with) ----
     // Step 1: augment the proven set with v*(v-1)=0 enforcements.
+    // Iterate the compact `scan.asserteq_pairs` collected in Pass 1 instead
+    // of re-walking the full emission event stream twice.
     let mut augmented = booleans.clone();
     let mut booleans_detected = 0usize;
-    let for_each_asserteq = |f: &mut dyn FnMut(u64, u64)| {
-        let events = interner
-            .emission_events()
-            .expect("analyze is only called on eager interners");
-        for event in events {
-            if let EmissionEventRef::Effect(SideEffect::AssertEq { lhs, rhs, .. }) = event {
-                f(lhs.index() as u64, rhs.index() as u64);
-            }
-        }
-    };
-    for_each_asserteq(&mut |l, rh| {
+    for &(l, rh) in &scan.asserteq_pairs {
         if let Some(var) = r.detect_boolean_enforcement(l, rh) {
             if augmented.insert(SsaVar(var)) {
                 booleans_detected += 1;
@@ -345,23 +331,23 @@ pub(super) fn analyze<F: FieldBackend>(interner: &NodeInterner<F>, scan: &Scan<F
                 booleans_detected += 1;
             }
         }
-    });
+    }
     // Step 2: weighted boolean sums → bitwidth bounds (tightest).
-    let mut bit_bounds: HashMap<u64, u32> = HashMap::new();
-    let merge_bound = |bounds: &mut HashMap<u64, u32>, var: u64, bits: u32| {
+    let mut bit_bounds: FxHashMap<u64, u32> = FxHashMap::default();
+    let merge_bound = |bounds: &mut FxHashMap<u64, u32>, var: u64, bits: u32| {
         let entry = bounds.entry(var).or_insert(bits);
         if bits < *entry {
             *entry = bits;
         }
     };
-    for_each_asserteq(&mut |l, rh| {
+    for &(l, rh) in &scan.asserteq_pairs {
         if let Some(n) = r.extract_weighted_sum(l, &augmented) {
             merge_bound(&mut bit_bounds, rh, n);
         }
         if let Some(n) = r.extract_weighted_sum(rh, &augmented) {
             merge_bound(&mut bit_bounds, l, n);
         }
-    });
+    }
 
     // ---- bound_inference mirror ----
     // RangeCheck bounds (collected by the scan) merged with the

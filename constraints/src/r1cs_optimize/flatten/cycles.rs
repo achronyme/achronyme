@@ -25,31 +25,79 @@ const PARALLEL_CYCLES_THRESHOLD: usize = 4096;
 /// Dense L3-resident bitset filter for `SubstitutionMap` keys when indices are
 /// compact, avoiding millions of L3-missing hash probes during cycle detection,
 /// substitution sweeps, and survivor cleaning.
+#[derive(Clone)]
 pub(in crate::r1cs_optimize) struct SubKeyFilter {
+    min_key: usize,
     words: Vec<u64>,
     dense: bool,
 }
 
 impl SubKeyFilter {
+    const INCREMENTAL_DENSE_LIMIT: usize = 64 * 1024 * 1024;
+
+    pub(in crate::r1cs_optimize) fn new_empty() -> Self {
+        Self {
+            min_key: 0,
+            words: Vec::new(),
+            dense: true,
+        }
+    }
+
+    #[inline]
+    pub(in crate::r1cs_optimize) fn mark(&mut self, key: usize) {
+        if !self.dense {
+            return;
+        }
+        if key < self.min_key || key - self.min_key >= Self::INCREMENTAL_DENSE_LIMIT {
+            self.words.clear();
+            self.dense = false;
+            return;
+        }
+        let rel = key - self.min_key;
+        let word = rel >> 6;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1u64 << (rel & 63);
+    }
+
     pub(in crate::r1cs_optimize) fn from_subs<F: FieldBackend>(subs: &SubstitutionMap<F>) -> Self {
         let len = subs.len();
         if len == 0 {
             return Self {
+                min_key: 0,
                 words: Vec::new(),
                 dense: true,
             };
         }
-        let max_key = subs.keys().copied().max().unwrap_or(0);
-        // Only build dense bitset when wire space is compact (always true for
-        // compiled circuits; avoids giant alloc on synthetic sparse indices).
-        if max_key <= len.saturating_mul(16).max(65_536) {
-            let mut words = vec![0u64; (max_key >> 6) + 1];
-            for &k in subs.keys() {
-                words[k >> 6] |= 1u64 << (k & 63);
+        let mut min_key = usize::MAX;
+        let mut max_key = 0usize;
+        for &k in subs.keys() {
+            if k < min_key {
+                min_key = k;
             }
-            Self { words, dense: true }
+            if k > max_key {
+                max_key = k;
+            }
+        }
+        let span = max_key - min_key;
+        // Offset dense bitset covers compact high-index clusters (e.g. a
+        // 1,500-wire fallback cluster sitting around wire 4,200,000) in L1
+        // cache instead of falling back to FxHashMap probes.
+        if span <= len.saturating_mul(16).max(65_536) {
+            let mut words = vec![0u64; (span >> 6) + 1];
+            for &k in subs.keys() {
+                let rel = k - min_key;
+                words[rel >> 6] |= 1u64 << (rel & 63);
+            }
+            Self {
+                min_key,
+                words,
+                dense: true,
+            }
         } else {
             Self {
+                min_key: 0,
                 words: Vec::new(),
                 dense: false,
             }
@@ -63,10 +111,13 @@ impl SubKeyFilter {
         key: usize,
     ) -> bool {
         if self.dense {
-            let word = key >> 6;
+            let Some(rel) = key.checked_sub(self.min_key) else {
+                return false;
+            };
+            let word = rel >> 6;
             self.words
                 .get(word)
-                .is_some_and(|w| (w & (1u64 << (key & 63))) != 0)
+                .is_some_and(|w| (w & (1u64 << (rel & 63))) != 0)
         } else {
             subs.contains_key(&key)
         }
@@ -89,7 +140,7 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
     // cycle and must be resolved too, so it is tracked separately.
     let mut out_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut self_looped: FxHashSet<usize> = FxHashSet::default();
-    if all_subs.len() >= PARALLEL_CYCLES_THRESHOLD {
+    if all_subs.len() >= PARALLEL_CYCLES_THRESHOLD && rayon::current_num_threads() > 1 {
         // Scan all_subs in parallel using the L3-resident SubKeyFilter.
         // Keys with zero references into all_subs (the overwhelming majority)
         // allocate nothing and emit no entries.
@@ -149,14 +200,25 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
         if before == 0 {
             break;
         }
-        // Snapshot current vertex membership into a fast filter so we can
+        // Snapshot current vertex membership into a fast offset filter so we can
         // mutate `out_edges` in place.
-        let alive_max = out_edges.keys().copied().max().unwrap_or(0);
-        let dense_alive = alive_max <= before.saturating_mul(16).max(65_536);
+        let mut alive_min = usize::MAX;
+        let mut alive_max = 0usize;
+        for &k in out_edges.keys() {
+            if k < alive_min {
+                alive_min = k;
+            }
+            if k > alive_max {
+                alive_max = k;
+            }
+        }
+        let alive_span = alive_max - alive_min;
+        let dense_alive = alive_span <= before.saturating_mul(16).max(65_536);
         let mut alive_bits: Vec<u64> = if dense_alive {
-            let mut bits = vec![0u64; (alive_max >> 6) + 1];
+            let mut bits = vec![0u64; (alive_span >> 6) + 1];
             for &k in out_edges.keys() {
-                bits[k >> 6] |= 1u64 << (k & 63);
+                let rel = k - alive_min;
+                bits[rel >> 6] |= 1u64 << (rel & 63);
             }
             bits
         } else {
@@ -165,8 +227,11 @@ pub(in crate::r1cs_optimize) fn resolve_cycles<F: FieldBackend>(
         if dense_alive {
             out_edges.retain(|_, targets| {
                 targets.retain(|&t| {
-                    let w = t >> 6;
-                    w < alive_bits.len() && (alive_bits[w] & (1u64 << (t & 63))) != 0
+                    let Some(rel) = t.checked_sub(alive_min) else {
+                        return false;
+                    };
+                    let w = rel >> 6;
+                    w < alive_bits.len() && (alive_bits[w] & (1u64 << (rel & 63))) != 0
                 });
                 !targets.is_empty()
             });

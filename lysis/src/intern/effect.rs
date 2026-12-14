@@ -80,11 +80,7 @@ pub enum SideEffect {
         bit_results: Vec<NodeId>,
         num_bits: u32,
     },
-    WitnessCall {
-        outputs: Vec<NodeId>,
-        inputs: Vec<NodeId>,
-        program_bytes: Vec<u8>,
-    },
+    WitnessCall(Box<WitnessCallBody>),
 }
 
 impl SideEffect {
@@ -143,18 +139,7 @@ impl SideEffect {
                 bit_results,
                 num_bits,
             },
-            K::WitnessCall(call) => {
-                let WitnessCallBody {
-                    outputs,
-                    inputs,
-                    program_bytes,
-                } = *call;
-                SideEffect::WitnessCall {
-                    outputs,
-                    inputs,
-                    program_bytes,
-                }
-            }
+            K::WitnessCall(call) => SideEffect::WitnessCall(call),
 
             // Pure variants: caller must route through `NodeKey`.
             K::Const { .. }
@@ -236,15 +221,7 @@ impl SideEffect {
                 bit_results,
                 num_bits,
             },
-            SideEffect::WitnessCall {
-                outputs,
-                inputs,
-                program_bytes,
-            } => K::WitnessCall(Box::new(WitnessCallBody {
-                outputs,
-                inputs,
-                program_bytes,
-            })),
+            SideEffect::WitnessCall(call) => K::WitnessCall(call),
         }
     }
 
@@ -259,7 +236,8 @@ impl SideEffect {
             | SideEffect::Assert { result, .. }
             | SideEffect::RangeCheck { result, .. }
             | SideEffect::Decompose { result, .. } => *result,
-            SideEffect::WitnessCall { outputs, .. } => outputs
+            SideEffect::WitnessCall(call) => call
+                .outputs
                 .first()
                 .copied()
                 .expect("WitnessCall must have ≥1 output"),
@@ -353,11 +331,11 @@ mod tests {
 
     #[test]
     fn primary_result_points_at_output() {
-        let eff = SideEffect::WitnessCall {
+        let eff = SideEffect::WitnessCall(Box::new(WitnessCallBody {
             outputs: vec![n(7), n(8)],
             inputs: vec![n(1)],
             program_bytes: vec![0xAA],
-        };
+        }));
         assert_eq!(eff.primary_result(), n(7));
 
         let inp = SideEffect::Input {
