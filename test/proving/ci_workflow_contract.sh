@@ -11,7 +11,7 @@ if [[ ! -f "$workflow" ]]; then
 fi
 
 grep -Fq 'workflow_call:' "$workflow"
-grep -Fq 'ubuntu-24.04' "$workflow"
+grep -Fq 'runs-on: self-hosted' "$workflow"
 grep -Fq 'snarkjs@0.7.6' "$workflow"
 grep -Fq 'npm ci --prefix scripts/proving/drand --ignore-scripts' "$workflow"
 grep -Fq 'npm test --prefix scripts/proving/drand' "$workflow"

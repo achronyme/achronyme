@@ -415,3 +415,104 @@ fn windowed_sink_takes_reference_fallback() {
     assert!(outcome.used_fallback);
     assert_eq!(outcome.program.instructions.len(), 4);
 }
+
+#[test]
+fn soundness_guards_const_fold_and_bound_cap_parity() {
+    // Differential parity for every soundness guard added to const_fold,
+    // bound_inference, and their fused mirrors:
+    //  - Div(0, witness) does NOT fold
+    //  - And(0, witness), Or(1, witness), Mux(Const(2), a, b), Mux(witness, k, k) do NOT fold
+    //  - And(0, IsEq(x, y)) and Mux(IsEq(x, y), k, k) DO fold
+    //  - IsLtBounded with out-of-range constants does NOT fold
+    //  - RangeCheck(253) on BN254 does NOT rewrite IsLt to IsLtBounded (cap is 252)
+    let stats = assert_parity(
+        |sink| {
+            let x = input(sink, "x");
+            let y = input(sink, "y");
+            let c0 = konst(sink, 0);
+            let c1 = konst(sink, 1);
+            let c2 = konst(sink, 2);
+            let c10 = konst(sink, 10);
+            let c300 = konst(sink, 300);
+
+            let d0 = sink.intern_pure(InstructionKind::Div {
+                result: NodeId::PLACEHOLDER,
+                lhs: c0,
+                rhs: x,
+            });
+            let and_w = sink.intern_pure(InstructionKind::And {
+                result: NodeId::PLACEHOLDER,
+                lhs: c0,
+                rhs: x,
+            });
+            let or_w = sink.intern_pure(InstructionKind::Or {
+                result: NodeId::PLACEHOLDER,
+                lhs: c1,
+                rhs: x,
+            });
+            let mux_bad = sink.intern_pure(InstructionKind::Mux {
+                result: NodeId::PLACEHOLDER,
+                cond: c2,
+                if_true: c10,
+                if_false: c300,
+            });
+            let mux_same_w = sink.intern_pure(InstructionKind::Mux {
+                result: NodeId::PLACEHOLDER,
+                cond: x,
+                if_true: c10,
+                if_false: c10,
+            });
+            let eq = sink.intern_pure(InstructionKind::IsEq {
+                result: NodeId::PLACEHOLDER,
+                lhs: x,
+                rhs: y,
+            });
+            let and_b = sink.intern_pure(InstructionKind::And {
+                result: NodeId::PLACEHOLDER,
+                lhs: c0,
+                rhs: eq,
+            });
+            let mux_b = sink.intern_pure(InstructionKind::Mux {
+                result: NodeId::PLACEHOLDER,
+                cond: eq,
+                if_true: c10,
+                if_false: c10,
+            });
+            let bad_lt = sink.intern_pure(InstructionKind::IsLtBounded {
+                result: NodeId::PLACEHOLDER,
+                lhs: c300,
+                rhs: c10,
+                bitwidth: 8,
+            });
+
+            let rx = sink.fresh_id();
+            sink.emit_effect(InstructionKind::RangeCheck {
+                result: rx,
+                operand: x,
+                bits: 253,
+            });
+            let ry = sink.fresh_id();
+            sink.emit_effect(InstructionKind::RangeCheck {
+                result: ry,
+                operand: y,
+                bits: 253,
+            });
+            let wide_lt = sink.intern_pure(InstructionKind::IsLt {
+                result: NodeId::PLACEHOLDER,
+                lhs: x,
+                rhs: y,
+            });
+
+            // Anchor everything live via AssertEq.
+            assert_eq_effect(sink, d0, and_w);
+            assert_eq_effect(sink, or_w, mux_bad);
+            assert_eq_effect(sink, mux_same_w, and_b);
+            assert_eq_effect(sink, mux_b, bad_lt);
+            assert_eq_effect(sink, wide_lt, c1);
+        },
+        false,
+    );
+    assert_eq!(stats.bound_inference.rewritten, 0);
+    assert_eq!(stats.bound_inference.unbounded.len(), 1);
+    assert_eq!(stats.const_fold_converted, 2); // only and_b and mux_b fold
+}

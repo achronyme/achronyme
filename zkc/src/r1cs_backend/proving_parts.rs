@@ -31,10 +31,11 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     pub fn release_emission_state(&mut self) {
         self.lc_map.clear();
         self.used_ssa.clear();
+        self.fresh_unconstrained_ssa = DenseVarSet::new();
         self.range_bounds = HashMap::new();
         self.divmod_cache = HashMap::new();
-        self.bool_enforced = std::collections::HashSet::new();
-        self.proven_boolean = std::collections::HashSet::new();
+        self.bool_enforced = DenseVarSet::new();
+        self.proven_boolean = DenseVarSet::new();
     }
 
     /// Consume the compiler and return only its constraint system.

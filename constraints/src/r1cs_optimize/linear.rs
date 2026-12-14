@@ -452,13 +452,16 @@ fn constraint_fingerprint<F: FieldBackend>(constraint: &Constraint<F>) -> Vec<u8
     let fc = lc_fingerprint(&constraint.c);
 
     // Canonical key: sort A,B to handle commutativity (A*B=C == B*A=C).
+    // Length-prefix each section so no field-element byte value (e.g. 0xFF
+    // in Secp256r1) can collide with a section boundary.
     let (fa, fb) = if fa <= fb { (fa, fb) } else { (fb, fa) };
 
-    let mut key = Vec::with_capacity(fa.len() + fb.len() + fc.len() + 2);
+    let mut key = Vec::with_capacity(fa.len() + fb.len() + fc.len() + 12);
+    key.extend_from_slice(&(fa.len() as u32).to_le_bytes());
     key.extend_from_slice(&fa);
-    key.push(0xFF);
+    key.extend_from_slice(&(fb.len() as u32).to_le_bytes());
     key.extend_from_slice(&fb);
-    key.push(0xFF);
+    key.extend_from_slice(&(fc.len() as u32).to_le_bytes());
     key.extend_from_slice(&fc);
     key
 }

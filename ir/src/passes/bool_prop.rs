@@ -37,11 +37,17 @@ use crate::types::{Instruction, IrProgram, IrType, SsaVar};
 /// assert!(booleans.contains(&v), "annotated Bool var should be in proven_boolean set");
 /// ```
 pub fn compute_proven_boolean<F: FieldBackend>(program: &IrProgram<F>) -> HashSet<SsaVar> {
+    compute_proven_boolean_dense(program).iter().collect()
+}
+
+/// Compute the set of SSA variables proven to be boolean as a dense bitset.
+///
+/// Semantically identical to [`compute_proven_boolean`], avoiding the
+/// multi-million-entry `HashSet<SsaVar>` allocation on large circuits.
+pub fn compute_proven_boolean_dense<F: FieldBackend>(program: &IrProgram<F>) -> DenseVarSet {
     let def_index = DefIndex::build(program);
     let const_index = ConstIndex::build(program);
     proven_boolean_dense(program, &def_index, &const_index)
-        .iter()
-        .collect()
 }
 
 /// Dense-set core of [`compute_proven_boolean`]. The defining-instruction

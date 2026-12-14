@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if command -v clang-21 >/dev/null; then
-    version="$(clang-21 --version | sed -n '1p')"
-    if [[ "$version" == *"clang version 21."* ]]; then
-        echo "$version"
-        exit 0
+for candidate in clang-21 clang-22 clang-23 clang; do
+    if command -v "$candidate" >/dev/null; then
+        version="$("$candidate" --version | sed -n '1p')"
+        major="$(printf '%s\n' "$version" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p')"
+        case "$major" in
+            21|22|23)
+                echo "$version"
+                exit 0
+                ;;
+        esac
     fi
-fi
+done
 
 if [[ ! -r /etc/os-release ]] || ! command -v apt-get >/dev/null; then
     echo "Automatic LLVM 21 installation requires Debian or Ubuntu" >&2

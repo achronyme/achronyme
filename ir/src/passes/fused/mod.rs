@@ -107,21 +107,34 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 
     let (dead, dead_count) = dce::liveness(&interner, &mut scan);
 
+    // Release scan buffers no longer read by materialization BEFORE reserving
+    // the output `Vec<Instruction<F>>` so dead analysis tables do not coexist
+    // with the materialized program peak.
     let total_before = scan.event_count;
-    let total_after = total_before - scan.taut_count - dead_count;
+    let taut_count = scan.taut_count;
+    let watermark = scan.watermark;
+    let folded = scan.folded;
+    let taut = scan.taut;
+    drop(scan.def_event);
+    drop(scan.counts);
+    drop(scan.range_bounds);
+    drop(scan.cmps);
+    drop(scan.bounded_keys);
+
+    let total_after = total_before - taut_count - dead_count;
     let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
     let events = interner
         .into_emission_events()
         .unwrap_or_else(|_| unreachable!("eager-mode checked above"));
     for (e, event) in events.enumerate() {
-        if dead[e] || scan.taut[e] {
+        if dead[e] || taut[e] {
             continue;
         }
         let e32 = e as u32;
         match event {
             EmissionEvent::Pure { id, key } => {
                 let result = ssa_var_from_node_id(id);
-                if let Some(&value) = scan.folded.get(&e32) {
+                if let Some(&value) = folded.get(&e32) {
                     instructions.push(Instruction::Const { result, value });
                     continue;
                 }
@@ -159,7 +172,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 
     let mut program = IrProgram::<F>::new();
     program.set_instructions(instructions);
-    program.set_next_var(scan.watermark.max(next_var));
+    program.set_next_var(watermark.max(next_var));
     program.var_names = var_names;
     program.var_types = var_types;
     program.var_spans = var_spans;
@@ -167,10 +180,10 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 
     let stats = OptimizeStats {
         total_before,
-        const_fold_converted: scan.folded.len(),
+        const_fold_converted: folded.len(),
         cse_eliminated: 0,
         dce_eliminated: dead_count,
-        tautological_asserts_eliminated: scan.taut_count,
+        tautological_asserts_eliminated: taut_count,
         total_after,
         bound_inference: facts.bound_inference,
         bit_pattern_bounds: facts.bit_bounds,

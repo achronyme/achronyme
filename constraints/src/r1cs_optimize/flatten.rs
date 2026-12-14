@@ -57,6 +57,7 @@ use crate::r1cs::{Constraint, LinearCombination, Variable};
 mod cycles;
 
 pub(super) use cycles::resolve_cycles;
+use cycles::SubKeyFilter;
 
 const PARALLEL_CLEAN_THRESHOLD: usize = 512;
 
@@ -122,23 +123,62 @@ fn clean_constraints<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
 ) {
-    let mut uses: FxHashMap<usize, usize> = FxHashMap::default();
-    for c in constraints.iter() {
-        for lc in [&c.a, &c.b, &c.c] {
-            for (var, _) in lc.terms() {
-                if all_subs.contains_key(&var.index()) {
-                    *uses.entry(var.index()).or_insert(0) += 1;
+    if all_subs.is_empty() || constraints.is_empty() {
+        return;
+    }
+    let key_filter = SubKeyFilter::from_subs(all_subs);
+    let mut uses: FxHashMap<usize, usize> = if constraints.len() >= PARALLEL_CLEAN_THRESHOLD {
+        constraints
+            .par_chunks(2048)
+            .map(|chunk| {
+                let mut local: FxHashMap<usize, usize> = FxHashMap::default();
+                for c in chunk {
+                    for lc in [&c.a, &c.b, &c.c] {
+                        for (var, _) in lc.terms() {
+                            let idx = var.index();
+                            if key_filter.contains(all_subs, idx) {
+                                *local.entry(idx).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .reduce(FxHashMap::default, |mut a, b| {
+                if a.len() < b.len() {
+                    let mut b = b;
+                    for (k, v) in a {
+                        *b.entry(k).or_insert(0) += v;
+                    }
+                    b
+                } else {
+                    for (k, v) in b {
+                        *a.entry(k).or_insert(0) += v;
+                    }
+                    a
+                }
+            })
+    } else {
+        let mut local: FxHashMap<usize, usize> = FxHashMap::default();
+        for c in constraints.iter() {
+            for lc in [&c.a, &c.b, &c.c] {
+                for (var, _) in lc.terms() {
+                    let idx = var.index();
+                    if key_filter.contains(all_subs, idx) {
+                        *local.entry(idx).or_insert(0) += 1;
+                    }
                 }
             }
         }
-    }
+        local
+    };
     if uses.is_empty() {
         return;
     }
     let referenced: FxHashSet<usize> = uses.keys().copied().collect();
 
     let no_terminals = FxHashSet::default();
-    let (flat, consumed) = flatten_referenced(&referenced, all_subs, &no_terminals);
+    let (flat, consumed) = flatten_referenced(&referenced, all_subs, &key_filter, &no_terminals);
     for (k, n) in consumed {
         *uses.entry(k).or_insert(0) += n;
     }
@@ -177,7 +217,7 @@ fn clean_constraints<F: FieldBackend>(
         let terminals: FxHashSet<usize> = revert.iter().copied().collect();
         let mut seeds: FxHashSet<usize> = referenced;
         seeds.extend(terminals.iter().copied());
-        let (mut flat2, _) = flatten_referenced(&seeds, all_subs, &terminals);
+        let (mut flat2, _) = flatten_referenced(&seeds, all_subs, &key_filter, &terminals);
 
         // Deterministic emission order; the rows reference only
         // survivors (and other reverted pivots, survivors themselves).
@@ -226,6 +266,7 @@ fn clean_constraints<F: FieldBackend>(
 fn flatten_referenced<F: FieldBackend>(
     seeds: &FxHashSet<usize>,
     all_subs: &SubstitutionMap<F>,
+    key_filter: &SubKeyFilter,
     terminals: &FxHashSet<usize>,
 ) -> (
     FxHashMap<usize, LinearCombination<F>>,
@@ -247,7 +288,7 @@ fn flatten_referenced<F: FieldBackend>(
             if let Some(raw) = all_subs.get(&k) {
                 for (var, _) in raw.terms() {
                     let j = var.index();
-                    if all_subs.contains_key(&j)
+                    if key_filter.contains(all_subs, j)
                         && !terminals.contains(&j)
                         && !flat.contains_key(&j)
                     {
@@ -262,15 +303,17 @@ fn flatten_referenced<F: FieldBackend>(
         let mut out = LinearCombination::zero();
         if let Some(raw) = all_subs.get(&k) {
             for (var, coeff) in raw.terms() {
-                match flat.get(&var.index()) {
-                    Some(child) if !terminals.contains(&var.index()) => {
-                        *consumed.entry(var.index()).or_insert(0) += 1;
+                let idx = var.index();
+                if key_filter.contains(all_subs, idx) && !terminals.contains(&idx) {
+                    if let Some(child) = flat.get(&idx) {
+                        *consumed.entry(idx).or_insert(0) += 1;
                         for (sv, sc) in child.terms() {
                             out.add_term(*sv, coeff.mul(sc));
                         }
+                        continue;
                     }
-                    _ => out.add_term(*var, *coeff),
                 }
+                out.add_term(*var, *coeff);
             }
         }
         out.simplify_in_place();

@@ -1,29 +1,72 @@
 use std::collections::HashSet;
 
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
-use memory::FieldBackend;
+use memory::{FieldBackend, FieldElement};
 
 use super::{solve_cluster_linear, CLUSTER_FALLBACK_THRESHOLD};
-use crate::r1cs::Constraint;
-use crate::r1cs::Variable;
+use crate::r1cs::{Constraint, LinearCombination, Variable};
 use crate::r1cs_optimize::linear::optimize_linear_with_protected;
+use crate::r1cs_optimize::linear_combine::linear_constraint_combined;
 use crate::r1cs_optimize::predicates::{is_linear, VarFreq};
-use crate::r1cs_optimize::substitution::{apply_substitution_to_constraint_in_place, InvCache};
+use crate::r1cs_optimize::substitution::{
+    apply_substitution_to_constraint_in_place, solve_for_variable_simplified, InvCache,
+};
 use crate::r1cs_optimize::types::SubstitutionMap;
 
 const PARALLEL_SIGNAL_THRESHOLD: usize = 512;
 const PARALLEL_SUBSTITUTION_THRESHOLD: usize = 512;
 
+/// Input to one cluster solve. ~98% of clusters in bit-heavy circuits are
+/// size-1 singletons; storing them inline avoids allocating millions of
+/// 1-element `Vec<Constraint<F>>` buffers.
+pub(super) enum ClusterInput<F: FieldBackend> {
+    Single(Constraint<F>),
+    Multi(Vec<Constraint<F>>),
+}
+
+/// Substitutions produced by one cluster solve. Avoids allocating a
+/// `SubstitutionMap` (`FxHashMap`) for every size-1 singleton cluster.
+pub(super) enum ClusterSubs<F: FieldBackend> {
+    Empty,
+    Single(usize, LinearCombination<F>),
+    Map(SubstitutionMap<F>),
+}
+
+impl<F: FieldBackend> ClusterSubs<F> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_, _) => 1,
+            Self::Map(m) => m.len(),
+        }
+    }
+
+    pub(super) fn insert_into(self, dst: &mut SubstitutionMap<F>) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, v) => {
+                dst.insert(k, v);
+            }
+            Self::Map(m) => {
+                for (k, v) in m {
+                    dst.insert(k, v);
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct SolvedCluster<F: FieldBackend> {
-    pub(super) subs: SubstitutionMap<F>,
+    pub(super) subs: ClusterSubs<F>,
     pub(super) residual: Vec<Constraint<F>>,
     /// The cluster's pristine input rows, returned ONLY when the
     /// cluster yielded no substitutions. An all-empty (final) round
     /// restores them into the constraint set untouched; rounds that
     /// solved anything free them inside the solve instead.
-    pub(super) unsolved_rows: Option<Vec<Constraint<F>>>,
+    pub(super) unsolved_rows: Option<ClusterInput<F>>,
     pub(super) fallback_len: usize,
     pub(super) fallback_rounds: usize,
 }
@@ -65,24 +108,56 @@ pub(super) fn linear_signal_entries_ordered<F: FieldBackend>(
         .collect()
 }
 
+fn collect_unprotected_signals<F: FieldBackend>(
+    lc: &LinearCombination<F>,
+    protected: &HashSet<usize>,
+    signals: &mut Vec<usize>,
+) {
+    let push_terms = |terms: &[(Variable, memory::FieldElement<F>)], signals: &mut Vec<usize>| {
+        for (var, _) in terms {
+            let sig = var.index();
+            if sig == Variable::ONE.index() || protected.contains(&sig) || signals.contains(&sig) {
+                continue;
+            }
+            signals.push(sig);
+        }
+    };
+    if lc.is_simplified() {
+        push_terms(lc.terms(), signals);
+    } else {
+        let simplified = lc.simplify();
+        push_terms(simplified.terms(), signals);
+    }
+}
+
 fn signal_entries_sequential<F: FieldBackend>(
     base: usize,
     constraints: &[Constraint<F>],
     protected: &HashSet<usize>,
 ) -> Vec<(usize, Vec<usize>)> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(constraints.len());
     for (offset, constraint) in constraints.iter().enumerate() {
-        let Some((_k, other_lc, c_lc)) = is_linear(constraint) else {
-            continue;
-        };
-        let mut seen: FxHashSet<usize> = FxHashSet::default();
         let mut signals = Vec::new();
-        for (var, _coeff) in other_lc.terms().iter().chain(c_lc.terms().iter()) {
-            let sig = var.index();
-            if sig == Variable::ONE.index() || protected.contains(&sig) || !seen.insert(sig) {
-                continue;
+        if let Some(k) = constraint.a.constant_value() {
+            if !k.is_zero() {
+                collect_unprotected_signals(&constraint.b, protected, &mut signals);
+                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+            } else {
+                collect_unprotected_signals(&constraint.c, protected, &mut signals);
             }
-            signals.push(sig);
+        } else if let Some(k) = constraint.b.constant_value() {
+            if !k.is_zero() {
+                collect_unprotected_signals(&constraint.a, protected, &mut signals);
+                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+            } else {
+                collect_unprotected_signals(&constraint.c, protected, &mut signals);
+            }
+        } else {
+            let Some((_k, other_lc, c_lc)) = is_linear(constraint) else {
+                continue;
+            };
+            collect_unprotected_signals(&other_lc, protected, &mut signals);
+            collect_unprotected_signals(&c_lc, protected, &mut signals);
         }
         if !signals.is_empty() {
             entries.push((base + offset, signals));
@@ -92,28 +167,92 @@ fn signal_entries_sequential<F: FieldBackend>(
 }
 
 pub(super) fn solve_clusters_ordered<F: FieldBackend>(
-    cluster_inputs: Vec<Vec<Constraint<F>>>,
+    cluster_inputs: Vec<ClusterInput<F>>,
     round_protected: &HashSet<usize>,
     var_freq: &VarFreq,
 ) -> Vec<SolvedCluster<F>> {
     if cluster_inputs.len() <= 1 {
+        let mut inv_cache: InvCache<F> = FxHashMap::default();
         return cluster_inputs
             .into_iter()
-            .map(|rows| solve_one_cluster(rows, round_protected, var_freq))
+            .map(|rows| solve_one_cluster(rows, round_protected, var_freq, &mut inv_cache))
             .collect();
     }
 
     cluster_inputs
         .into_par_iter()
-        .map(|rows| solve_one_cluster(rows, round_protected, var_freq))
+        .map_init(FxHashMap::default, |inv_cache, rows| {
+            solve_one_cluster(rows, round_protected, var_freq, inv_cache)
+        })
         .collect()
 }
 
-fn solve_one_cluster<F: FieldBackend>(
-    rows: Vec<Constraint<F>>,
+fn solve_singleton_cluster<F: FieldBackend>(
+    row: Constraint<F>,
     round_protected: &HashSet<usize>,
     var_freq: &VarFreq,
+    inv_cache: &mut InvCache<F>,
 ) -> SolvedCluster<F> {
+    // Fast path for size-1 linear clusters (Picker::MaxFrequency, no local
+    // protected set, no Gauss elimination loop, no HashSet/FxHashMap alloc).
+    if let Some(combined) = linear_constraint_combined(&row) {
+        if let Some((var, expr)) =
+            solve_for_variable_simplified(&combined, round_protected, var_freq, inv_cache)
+        {
+            return SolvedCluster {
+                subs: ClusterSubs::Single(var.index(), expr),
+                residual: Vec::new(),
+                unsolved_rows: None,
+                fallback_len: 0,
+                fallback_rounds: 0,
+            };
+        }
+        let residual = if combined.terms().is_empty() {
+            Vec::new()
+        } else {
+            vec![Constraint {
+                a: LinearCombination::from_constant(FieldElement::one()),
+                b: combined,
+                c: LinearCombination::zero(),
+            }]
+        };
+        return SolvedCluster {
+            subs: ClusterSubs::Empty,
+            residual,
+            unsolved_rows: Some(ClusterInput::Single(row)),
+            fallback_len: 0,
+            fallback_rounds: 0,
+        };
+    }
+
+    // Non-linear or `0 * B = 0` tautology: matches `solve_cluster_linear`.
+    let residual = if is_linear(&row).is_some() {
+        Vec::new()
+    } else {
+        vec![row.clone()]
+    };
+    SolvedCluster {
+        subs: ClusterSubs::Empty,
+        residual,
+        unsolved_rows: Some(ClusterInput::Single(row)),
+        fallback_len: 0,
+        fallback_rounds: 0,
+    }
+}
+
+fn solve_one_cluster<F: FieldBackend>(
+    input: ClusterInput<F>,
+    round_protected: &HashSet<usize>,
+    var_freq: &VarFreq,
+    inv_cache: &mut InvCache<F>,
+) -> SolvedCluster<F> {
+    let rows = match input {
+        ClusterInput::Single(row) => {
+            return solve_singleton_cluster(row, round_protected, var_freq, inv_cache);
+        }
+        ClusterInput::Multi(rows) => rows,
+    };
+
     if rows.len() > CLUSTER_FALLBACK_THRESHOLD {
         // The greedy eliminator mutates its input into residual form,
         // so it runs on a copy; the pristine rows are kept only when
@@ -122,7 +261,16 @@ fn solve_one_cluster<F: FieldBackend>(
         let mut subset = rows.clone();
         let input_len = subset.len();
         let (subs, stats) = optimize_linear_with_protected(&mut subset, 0, round_protected);
-        let unsolved_rows = if subs.is_empty() { Some(rows) } else { None };
+        let unsolved_rows = if subs.is_empty() {
+            Some(ClusterInput::Multi(rows))
+        } else {
+            None
+        };
+        let subs = if subs.is_empty() {
+            ClusterSubs::Empty
+        } else {
+            ClusterSubs::Map(subs)
+        };
         return SolvedCluster {
             subs,
             residual: subset,
@@ -132,9 +280,17 @@ fn solve_one_cluster<F: FieldBackend>(
         };
     }
 
-    let mut inv_cache: InvCache<F> = FxHashMap::default();
-    let (subs, residual) = solve_cluster_linear(&rows, round_protected, var_freq, &mut inv_cache);
-    let unsolved_rows = if subs.is_empty() { Some(rows) } else { None };
+    let (subs, residual) = solve_cluster_linear(&rows, round_protected, var_freq, inv_cache);
+    let unsolved_rows = if subs.is_empty() {
+        Some(ClusterInput::Multi(rows))
+    } else {
+        None
+    };
+    let subs = if subs.is_empty() {
+        ClusterSubs::Empty
+    } else {
+        ClusterSubs::Map(subs)
+    };
     SolvedCluster {
         subs,
         residual,
@@ -169,22 +325,27 @@ mod tests {
         let clusters = build_clusters_by_signal(&constraints, &protected);
         let var_freq = compute_variable_frequency(&constraints);
 
-        let cluster_inputs: Vec<Vec<_>> = clusters
+        let cluster_inputs: Vec<ClusterInput<_>> = clusters
             .iter()
-            .map(|cluster| cluster.iter().map(|&i| constraints[i].clone()).collect())
+            .map(|cluster| {
+                if cluster.len() == 1 {
+                    ClusterInput::Single(constraints[cluster[0]].clone())
+                } else {
+                    ClusterInput::Multi(cluster.iter().map(|&i| constraints[i].clone()).collect())
+                }
+            })
             .collect();
         let solved = solve_clusters_ordered(cluster_inputs, &protected, &var_freq);
 
         assert_eq!(clusters.len(), 2);
         assert_eq!(solved.len(), 2);
-        assert!(solved[0]
-            .subs
-            .keys()
-            .all(|k| *k == a.index() || *k == b.index()));
-        assert!(solved[1]
-            .subs
-            .keys()
-            .all(|k| *k == c.index() || *k == d.index()));
+        let mut s0 = SubstitutionMap::default();
+        let mut s1 = SubstitutionMap::default();
+        let mut it = solved.into_iter();
+        it.next().unwrap().subs.insert_into(&mut s0);
+        it.next().unwrap().subs.insert_into(&mut s1);
+        assert!(s0.keys().all(|k| *k == a.index() || *k == b.index()));
+        assert!(s1.keys().all(|k| *k == c.index() || *k == d.index()));
     }
 
     #[test]

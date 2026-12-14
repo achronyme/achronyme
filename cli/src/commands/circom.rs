@@ -433,19 +433,26 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         super::emit_diagnostic(&diag, &source, error_format);
     }
 
-    // Bool propagation
-    let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
-    if verbose && !proven.is_empty() {
+    // Bool propagation (dense bitset avoids inflating a multi-million-entry
+    // HashSet<SsaVar> on large circuits; only materialize the HashSet when
+    // `--circuit-stats` or the Plonkish backend needs it).
+    let proven_dense = ir::passes::bool_prop::compute_proven_boolean_dense(&program);
+    if verbose && !proven_dense.is_empty() {
         eprintln!(
             "    {}: {} proven",
             style.cyan("Boolean propagation"),
-            proven.len()
+            proven_dense.len()
         );
     }
 
     // Build the backend-independent IR estimate now. The R1CS branch attaches
     // the exact finalized constraint count after backend optimization.
-    let circuit_stats = super::circuit_stats::collect(circuit_stats, path, &program, &proven);
+    let circuit_stats = if circuit_stats {
+        let proven_set: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
+        super::circuit_stats::collect(true, path, &program, &proven_set)
+    } else {
+        None
+    };
 
     // 6. Backend compilation
     let source_dir = file_path
@@ -467,7 +474,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                 &style,
                 verbose,
                 no_optimize,
-                &proven,
+                proven_dense,
                 want_reusable,
                 lean_r1cs,
                 key_source,
@@ -517,6 +524,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
             super::circuit_stats::print(circuit_stats, None);
             let mut memo = artik::ArtikMemo::<F>::new();
             let all_inputs = walk_hints(&mut memo)?;
+            let proven_set: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
             run_plonkish_pipeline(
                 &program,
                 Some(&all_inputs),
@@ -525,7 +533,7 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                 &source_dir,
                 &style,
                 verbose,
-                &proven,
+                &proven_set,
                 key_source,
             )
         }

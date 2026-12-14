@@ -81,7 +81,10 @@ pub fn bound_inference<F: FieldBackend>(
         };
     }
 
-    // Step 2: rewrite IsLt/IsLe to bounded variants when both operands have bounds.
+    // Step 2: rewrite IsLt/IsLe to bounded variants when both operands have bounds
+    // within the prime field's safe comparison cap (`modulus_bit_size - 2`, ensuring
+    // `2^(bitwidth + 1) <= p` so `b - a + 2^bitwidth - 1` cannot wrap mod p).
+    let max_cmp_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(2);
     let mut rewritten = 0;
     let mut unbounded = Vec::new();
 
@@ -90,13 +93,17 @@ pub fn bound_inference<F: FieldBackend>(
             Instruction::IsLt { result, lhs, rhs } => {
                 if let (Some(&ba), Some(&bb)) = (bounds.get(lhs), bounds.get(rhs)) {
                     let bitwidth = ba.max(bb);
-                    *inst = Instruction::IsLtBounded {
-                        result: *result,
-                        lhs: *lhs,
-                        rhs: *rhs,
-                        bitwidth,
-                    };
-                    rewritten += 1;
+                    if bitwidth <= max_cmp_bits {
+                        *inst = Instruction::IsLtBounded {
+                            result: *result,
+                            lhs: *lhs,
+                            rhs: *rhs,
+                            bitwidth,
+                        };
+                        rewritten += 1;
+                    } else {
+                        unbounded.push((*result, *lhs, *rhs));
+                    }
                 } else {
                     unbounded.push((*result, *lhs, *rhs));
                 }
@@ -104,13 +111,17 @@ pub fn bound_inference<F: FieldBackend>(
             Instruction::IsLe { result, lhs, rhs } => {
                 if let (Some(&ba), Some(&bb)) = (bounds.get(lhs), bounds.get(rhs)) {
                     let bitwidth = ba.max(bb);
-                    *inst = Instruction::IsLeBounded {
-                        result: *result,
-                        lhs: *lhs,
-                        rhs: *rhs,
-                        bitwidth,
-                    };
-                    rewritten += 1;
+                    if bitwidth <= max_cmp_bits {
+                        *inst = Instruction::IsLeBounded {
+                            result: *result,
+                            lhs: *lhs,
+                            rhs: *rhs,
+                            bitwidth,
+                        };
+                        rewritten += 1;
+                    } else {
+                        unbounded.push((*result, *lhs, *rhs));
+                    }
                 } else {
                     unbounded.push((*result, *lhs, *rhs));
                 }

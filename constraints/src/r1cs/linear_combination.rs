@@ -193,12 +193,37 @@ impl<F: FieldBackend> LinearCombination<F> {
         self.terms.truncate(write);
     }
 
+    /// Returns `true` if `self.terms` is already in post-[`Self::simplify`]
+    /// canonical form: strictly ascending variable indices and no zero
+    /// coefficients.
+    ///
+    /// Verified in `formal/Achronyme/R1CS/Simplify.lean`
+    /// (`simplify_of_isSimplified`): when this returns `true`, `self.simplify()`
+    /// is an exact no-op.
+    #[inline]
+    pub fn is_simplified(&self) -> bool {
+        let mut prev: Option<usize> = None;
+        for (var, coeff) in &self.terms {
+            if coeff.is_zero() || prev.is_some_and(|p| var.0 <= p) {
+                return false;
+            }
+            prev = Some(var.0);
+        }
+        true
+    }
+
     /// Returns true if this LC only references `Variable::ONE` (i.e., it's a pure constant).
     pub fn is_constant(&self) -> bool {
         match self.terms.as_slice() {
             [] => return true,
             [(var, _)] => return *var == Variable::ONE,
-            _ => {}
+            _ => {
+                if self.is_simplified() {
+                    // Strictly ascending non-zero terms with len >= 2: at least
+                    // terms[1] has index >= 1 != Variable::ONE.
+                    return false;
+                }
+            }
         }
         self.simplify()
             .terms
@@ -218,7 +243,11 @@ impl<F: FieldBackend> LinearCombination<F> {
                     None
                 };
             }
-            _ => {}
+            _ => {
+                if self.is_simplified() {
+                    return None;
+                }
+            }
         }
         let simplified = self.simplify();
         if !simplified
@@ -245,6 +274,9 @@ impl<F: FieldBackend> LinearCombination<F> {
             if *var != Variable::ONE && *coeff == FieldElement::<F>::one() {
                 return Some(*var);
             }
+            return None;
+        }
+        if self.terms.len() >= 2 && self.is_simplified() {
             return None;
         }
         let simplified = self.simplify();

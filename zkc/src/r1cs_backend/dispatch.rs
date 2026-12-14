@@ -1,5 +1,6 @@
 use super::counters::record_r1cs_kind_profile;
 use super::*;
+use crate::r1cs_gadgets::one_minus_var;
 
 impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
     type Error = R1CSError;
@@ -42,6 +43,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     }
                 };
                 self.cache_lc(*result, LinearCombination::from_variable(var));
+                if matches!(visibility, IrVisibility::Witness) {
+                    self.fresh_unconstrained_ssa.insert(*result);
+                }
             }
             IrInstruction::Add { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
@@ -82,7 +86,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let else_lc = self.lookup_lc(if_false)?;
 
                 // Skip boolean enforcement if cond is proven boolean or already enforced
-                if !self.proven_boolean.contains(cond) && self.bool_enforced.insert(*cond) {
+                if !self.proven_boolean.contains(*cond) && self.bool_enforced.insert(*cond) {
                     BC_MUX_COND.fetch_add(1, Ordering::Relaxed);
                     let one = LinearCombination::from_constant(FieldElement::<F>::one());
                     let one_minus_cond = one - cond_lc.clone();
@@ -99,14 +103,17 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 result, lhs, rhs, ..
             } => {
                 let lhs_was_used = self.is_ssa_used(*lhs);
+                let lhs_is_fresh_private = self.fresh_unconstrained_ssa.remove(*lhs);
                 let a = self.lookup_lc_untracked(lhs)?;
                 let b = self.lookup_lc(rhs)?;
                 if self.forward_assert_eq_collapse
                     && !lhs_was_used
+                    && lhs_is_fresh_private
                     && a.as_single_variable()
                         .map(|var| var.index() > self.cs.num_pub_inputs())
                         .unwrap_or(false)
                 {
+                    self.mark_ssa_used(*lhs);
                     self.cache_lc(*lhs, b.clone());
                 } else {
                     self.mark_ssa_used(*lhs);
@@ -119,6 +126,16 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 operand,
                 bits,
             } => {
+                let max_range_bits = self.prime_id.modulus_bit_size().saturating_sub(1);
+                if *bits > max_range_bits {
+                    return Err(R1CSError::UnsupportedOperation(
+                        format!(
+                            "RangeCheck bit width {} exceeds field safe maximum {} (2^n must be < p for {})",
+                            bits, max_range_bits, self.prime_id
+                        ),
+                        None,
+                    ));
+                }
                 let lc = self.lookup_lc(operand)?;
                 // Boolean decomposition: x = sum(b_i * 2^i), each b_i boolean
                 // Cost: bits boolean constraints + 1 sum equality = bits+1 total
@@ -131,11 +148,10 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     BC_RANGE_CHECK.fetch_add(1, Ordering::Relaxed);
                     self.cs.enforce(
                         LinearCombination::from_variable(bit_var),
-                        LinearCombination::from_constant(FieldElement::<F>::one())
-                            - LinearCombination::from_variable(bit_var),
+                        one_minus_var(bit_var),
                         LinearCombination::zero(),
                     );
-                    sum = sum + LinearCombination::from_variable(bit_var) * coeff;
+                    sum.add_term(bit_var, coeff);
                     coeff = coeff.mul(&two);
                     self.push_witness_op(WitnessOp::BitExtract {
                         target: bit_var,
@@ -144,15 +160,18 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     });
                 }
                 self.cs.enforce_equal(lc.clone(), sum);
-                // Record proven bound for IsLt/IsLe optimization
-                self.range_bounds.insert(*operand, *bits);
+                // Record tightest proven bound for IsLt/IsLe optimization
+                self.range_bounds
+                    .entry(*operand)
+                    .and_modify(|e| *e = (*e).min(*bits))
+                    .or_insert(*bits);
                 self.cache_lc(*result, lc);
             }
             IrInstruction::Not { result, operand } => {
                 let op_lc = self.lookup_lc(operand)?;
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
                 // Skip boolean enforcement if proven boolean or already enforced
-                if !self.proven_boolean.contains(operand) && self.bool_enforced.insert(*operand) {
+                if !self.proven_boolean.contains(*operand) && self.bool_enforced.insert(*operand) {
                     BC_NOT.fetch_add(1, Ordering::Relaxed);
                     self.cs.enforce(
                         op_lc.clone(),
@@ -167,7 +186,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
-                if !self.proven_boolean.contains(lhs) && self.bool_enforced.insert(*lhs) {
+                if !self.proven_boolean.contains(*lhs) && self.bool_enforced.insert(*lhs) {
                     BC_AND_LHS.fetch_add(1, Ordering::Relaxed);
                     self.cs.enforce(
                         a.clone(),
@@ -175,7 +194,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                         LinearCombination::zero(),
                     );
                 }
-                if !self.proven_boolean.contains(rhs) && self.bool_enforced.insert(*rhs) {
+                if !self.proven_boolean.contains(*rhs) && self.bool_enforced.insert(*rhs) {
                     BC_AND_RHS.fetch_add(1, Ordering::Relaxed);
                     self.cs
                         .enforce(b.clone(), one - b.clone(), LinearCombination::zero());
@@ -188,7 +207,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
-                if !self.proven_boolean.contains(lhs) && self.bool_enforced.insert(*lhs) {
+                if !self.proven_boolean.contains(*lhs) && self.bool_enforced.insert(*lhs) {
                     BC_OR_LHS.fetch_add(1, Ordering::Relaxed);
                     self.cs.enforce(
                         a.clone(),
@@ -196,7 +215,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                         LinearCombination::zero(),
                     );
                 }
-                if !self.proven_boolean.contains(rhs) && self.bool_enforced.insert(*rhs) {
+                if !self.proven_boolean.contains(*rhs) && self.bool_enforced.insert(*rhs) {
                     BC_OR_RHS.fetch_add(1, Ordering::Relaxed);
                     self.cs
                         .enforce(b.clone(), one - b.clone(), LinearCombination::zero());
@@ -257,12 +276,12 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let default_bits = self.default_range_bits();
 
                 let effective_bits = match (bound_a, bound_b) {
-                    (Some(ba), Some(bb)) => ba.max(bb),
+                    (Some(ba), Some(bb)) if ba <= default_bits && bb <= default_bits => ba.max(bb),
                     _ => {
-                        if bound_a.is_none() {
+                        if bound_a.is_none_or(|ba| ba > default_bits) {
                             self.enforce_default_range(&a);
                         }
-                        if bound_b.is_none() {
+                        if bound_b.is_none_or(|bb| bb > default_bits) {
                             self.enforce_default_range(&b);
                         }
                         default_bits
@@ -284,12 +303,12 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let default_bits = self.default_range_bits();
 
                 let effective_bits = match (bound_a, bound_b) {
-                    (Some(ba), Some(bb)) => ba.max(bb),
+                    (Some(ba), Some(bb)) if ba <= default_bits && bb <= default_bits => ba.max(bb),
                     _ => {
-                        if bound_a.is_none() {
+                        if bound_a.is_none_or(|ba| ba > default_bits) {
                             self.enforce_default_range(&a);
                         }
-                        if bound_b.is_none() {
+                        if bound_b.is_none_or(|bb| bb > default_bits) {
                             self.enforce_default_range(&b);
                         }
                         default_bits
@@ -309,6 +328,16 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 rhs,
                 bitwidth,
             } => {
+                let max_cmp_bits = self.default_range_bits();
+                if *bitwidth > max_cmp_bits {
+                    return Err(R1CSError::UnsupportedOperation(
+                        format!(
+                            "IsLtBounded bitwidth {} exceeds field safe maximum {} (2^(n+1) must be <= p for {})",
+                            bitwidth, max_cmp_bits, self.prime_id
+                        ),
+                        None,
+                    ));
+                }
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
                 let offset = power_of_two_generic::<F>(*bitwidth).sub(&FieldElement::<F>::one());
@@ -322,6 +351,16 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 rhs,
                 bitwidth,
             } => {
+                let max_cmp_bits = self.default_range_bits();
+                if *bitwidth > max_cmp_bits {
+                    return Err(R1CSError::UnsupportedOperation(
+                        format!(
+                            "IsLeBounded bitwidth {} exceeds field safe maximum {} (2^(n+1) must be <= p for {})",
+                            bitwidth, max_cmp_bits, self.prime_id
+                        ),
+                        None,
+                    ));
+                }
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
                 let offset = power_of_two_generic::<F>(*bitwidth).sub(&FieldElement::<F>::one());
@@ -336,7 +375,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let op_lc = self.lookup_lc(operand)?;
                 let one = LinearCombination::from_constant(FieldElement::<F>::one());
                 // Skip boolean enforcement if proven boolean or already enforced
-                if !self.proven_boolean.contains(operand) && self.bool_enforced.insert(*operand) {
+                if !self.proven_boolean.contains(*operand) && self.bool_enforced.insert(*operand) {
                     BC_ASSERT.fetch_add(1, Ordering::Relaxed);
                     self.cs.enforce(
                         op_lc.clone(),
@@ -389,6 +428,26 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 operand,
                 num_bits,
             } => {
+                let max_range_bits = self.prime_id.modulus_bit_size().saturating_sub(1);
+                if *num_bits > max_range_bits {
+                    return Err(R1CSError::UnsupportedOperation(
+                        format!(
+                            "Decompose bit width {} exceeds field safe maximum {} (2^n must be < p for {})",
+                            num_bits, max_range_bits, self.prime_id
+                        ),
+                        None,
+                    ));
+                }
+                if bit_results.len() != *num_bits as usize {
+                    return Err(R1CSError::UnsupportedOperation(
+                        format!(
+                            "Decompose bit_results length ({}) does not match num_bits ({})",
+                            bit_results.len(),
+                            num_bits
+                        ),
+                        None,
+                    ));
+                }
                 let lc = self.lookup_lc(operand)?;
                 // Materialize source to avoid cloning large LC num_bits times.
                 let src_var = self.materialize_lc(&lc);
@@ -407,13 +466,12 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     }
                     self.cs.enforce(
                         LinearCombination::from_variable(bit_var),
-                        LinearCombination::from_constant(FieldElement::<F>::one())
-                            - LinearCombination::from_variable(bit_var),
+                        one_minus_var(bit_var),
                         LinearCombination::zero(),
                     );
                     // Track as bool-enforced so Mux/And/Or won't emit duplicate enforcement
                     self.bool_enforced.insert(*bit_ssa);
-                    sum = sum + LinearCombination::from_variable(bit_var) * coeff;
+                    sum.add_term(bit_var, coeff);
                     coeff = coeff.mul(&two);
                     self.push_witness_op(WitnessOp::BitExtract {
                         target: bit_var,
@@ -424,7 +482,10 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.cache_lc(*bit_ssa, LinearCombination::from_variable(bit_var));
                 }
                 self.cs.enforce_equal(src_lc, sum);
-                self.range_bounds.insert(*operand, *num_bits);
+                self.range_bounds
+                    .entry(*operand)
+                    .and_modify(|e| *e = (*e).min(*num_bits))
+                    .or_insert(*num_bits);
                 self.cache_lc(*result, lc);
             }
             IrInstruction::IntDiv {
@@ -459,6 +520,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     let out_var = self.cs.alloc_witness();
                     output_vars.push(out_var);
                     self.cache_lc(*out_ssa, LinearCombination::from_variable(out_var));
+                    self.fresh_unconstrained_ssa.insert(*out_ssa);
                 }
                 let interned = self.intern_artik_program(&call.program_bytes);
                 self.push_witness_op(WitnessOp::ArtikCall {

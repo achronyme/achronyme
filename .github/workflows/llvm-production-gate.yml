@@ -14,24 +14,30 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            os: ubuntu-24.04
+            os: self-hosted
           - arch: aarch64
             os: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.96.0
+      - name: Ensure a Rust toolchain is on PATH (self-hosted)
+        if: matrix.os == 'self-hosted'
+        uses: ./.github/actions/setup-rust
+
+      - name: Install Rust 1.96.0 (hosted)
+        if: matrix.os != 'self-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.96.0
 
-      - name: Cache Rust build artifacts
+      - name: Cache Rust build artifacts (hosted)
+        if: matrix.os != 'self-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: llvm-gate-${{ matrix.arch }}
 
-      - name: Install LLVM 21
+      - name: Set up LLVM (21..=23)
         uses: ./.github/actions/setup-llvm
         with:
           install: "true"

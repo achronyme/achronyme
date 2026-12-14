@@ -65,11 +65,6 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         self.system.add_copy(running_sum.unwrap(), cell);
     }
 
-    /// Enforce that `cell` holds a value in [0, 2^252).
-    fn enforce_252_range(&mut self, cell: CellRef) {
-        self.enforce_n_range(cell, 252);
-    }
-
     /// Returns a cell that is 1 if a < b, 0 otherwise.
     /// When `bound_bits` is Some(k), both operands are assumed to be in [0, 2^k)
     /// (from prior RangeCheck), so range checks are skipped and decomposition
@@ -80,11 +75,24 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         b: CellRef,
         bound_bits: Option<u32>,
     ) -> Result<CellRef, PlonkishError> {
-        let effective_bits = bound_bits.unwrap_or_else(|| {
-            self.enforce_252_range(a);
-            self.enforce_252_range(b);
-            252
-        });
+        let max_cmp_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(2);
+        let effective_bits = match bound_bits {
+            Some(bits) => {
+                if bits > max_cmp_bits {
+                    return Err(PlonkishError::MissingInput(format!(
+                        "IsLtBounded/IsLeBounded bitwidth {bits} exceeds field safe maximum {max_cmp_bits} \
+                         (2^(n+1) must be <= p for {})",
+                        F::PRIME_ID
+                    )));
+                }
+                bits
+            }
+            None => {
+                self.enforce_n_range(a, max_cmp_bits);
+                self.enforce_n_range(b, max_cmp_bits);
+                max_cmp_bits
+            }
+        };
         let num_bits = effective_bits + 1;
         let offset = compute_power_of_two::<F>(effective_bits).sub(&FieldElement::<F>::one());
 
@@ -240,6 +248,14 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         operand: CellRef,
         num_bits: u32,
     ) -> Result<Vec<CellRef>, PlonkishError> {
+        let max_range_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(1);
+        if num_bits > max_range_bits {
+            return Err(PlonkishError::MissingInput(format!(
+                "Decompose bit width {num_bits} exceeds field safe maximum {max_range_bits} \
+                 (2^n must be < p for {})",
+                F::PRIME_ID
+            )));
+        }
         let mut bit_cells = Vec::with_capacity(num_bits as usize);
         let mut running_sum: Option<CellRef> = None;
 

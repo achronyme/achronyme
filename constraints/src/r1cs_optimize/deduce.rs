@@ -29,10 +29,7 @@ use rustc_hash::FxHashMap;
 
 use memory::{FieldBackend, FieldElement};
 
-use super::linear_cluster::{
-    optimize_linear_clustered as optimize_linear,
-    optimize_linear_clustered_with_protected as optimize_linear_with_protected,
-};
+use super::linear_cluster::optimize_linear_clustered as optimize_linear;
 use super::predicates::lc_fingerprint;
 use super::substitution::apply_substitution_in_place;
 use super::types::{R1CSOptimizeResult, SubstitutionMap};
@@ -238,9 +235,12 @@ fn deduce_linear_from_quadratic<F: FieldBackend>(
 pub(super) fn decompose_for_deduce_tracked<F: FieldBackend>(
     constraints: &mut Vec<Constraint<F>>,
     aux_wire_indices: &mut HashSet<usize>,
+    min_aux_base: usize,
 ) {
-    // Find max variable index to allocate beyond it
-    let mut max_var: usize = 0;
+    // Allocate auxiliary wire indices strictly above every variable in
+    // `constraints` AND `min_aux_base` (which covers `num_pub_inputs` and all
+    // previously eliminated keys/references in `all_subs`).
+    let mut max_var: usize = min_aux_base;
     for c in constraints.iter() {
         for &(var, _) in
             c.a.terms
@@ -375,35 +375,48 @@ where
     let mut total_rounds = o1_stats.rounds;
     let mut all_round_details: Vec<(usize, usize)> = o1_stats.round_details;
 
-    // Step 2: Decompose + DEDUCE + protected O1 + cleanup O1
+    // Step 2: Decompose (scratch copy) + DEDUCE + back-substitute aux wires + O1.
     //
-    // 1. Decompose multi-term A/B in quadratic constraints into auxiliary wires
-    // 2. DEDUCE finds linear constraints from the simplified monomials
-    // 3. O1 runs with auxiliary wires PROTECTED (so DEDUCE structure is preserved)
-    //    -> this only eliminates variables from deduced + existing constraints
-    // 4. Second O1 run WITHOUT protection eliminates auxiliary wires
-    // 5. Repeat until no improvement
+    // Aux wires live ONLY inside the scratch `decomposed` copy used to expose
+    // shared quadratic monomials to DEDUCE. Because each aux wire satisfies
+    // `w_k = E_k(V)` over original wires `V`, substituting `aux_definitions`
+    // back into every deduced linear combination `L_j(V, W) = 0` yields a
+    // linear constraint `L'_j(V) = 0` purely over original wires `V` that is
+    // 100% logically implied by `constraints`.
+    //
+    // Running O1 on `constraints ∪ {L'_j(V) = 0}` guarantees:
+    //   1. No aux wire ever enters `constraints` or `all_subs` (zero index
+    //      collisions with O1-eliminated keys, zero out-of-bounds witness
+    //      indices, zero self-loops in `all_subs`).
+    //   2. Rollback on `candidate.len() >= count_before` is atomic: neither
+    //      `constraints`, `all_subs`, nor any stats counter is mutated until
+    //      a strict reduction is confirmed.
     for _outer in 0..50 {
         let count_before = constraints.len();
-        let saved = constraints.clone();
 
-        // Step 1: Decompose + record aux wire definitions
+        // Compute a safe floor above public inputs and all keys/terms in `all_subs`.
+        let mut min_aux_base = num_pub_inputs;
+        for (&k, expr) in &all_subs {
+            min_aux_base = min_aux_base.max(k);
+            for &(var, _) in &expr.terms {
+                min_aux_base = min_aux_base.max(var.index());
+            }
+        }
+
+        // Step 1: Decompose a scratch copy + record aux wire definitions
+        let mut decomposed = constraints.clone();
         let mut aux_wire_indices: HashSet<usize> = HashSet::new();
         let mut aux_definitions: FxHashMap<usize, LinearCombination<F>> = FxHashMap::default();
         {
-            // Capture definitions before decomposition modifies constraints
-            let pre_count = constraints.len();
-            decompose_for_deduce_tracked(constraints, &mut aux_wire_indices);
+            let pre_count = decomposed.len();
+            decompose_for_deduce_tracked(&mut decomposed, &mut aux_wire_indices, min_aux_base);
             // Extract definitions from new linear constraints: 1 x (LC - w) = 0 -> w = LC
-            for c in &constraints[pre_count..] {
+            for c in &decomposed[pre_count..] {
                 let b = c.b.simplify();
-                // Find the aux wire term (negative coefficient, index in aux_wire_indices)
                 for (var, coeff) in &b.terms {
                     if aux_wire_indices.contains(&var.index()) {
-                        // w = (remaining terms) / (-coeff)
-                        let inv = match coeff.neg().inv() {
-                            Some(inv) => inv,
-                            None => continue,
+                        let Some(inv) = coeff.neg().inv() else {
+                            continue;
                         };
                         let mut def = LinearCombination::zero();
                         for (v2, c2) in &b.terms {
@@ -418,28 +431,46 @@ where
             }
         }
 
-        // Step 2: DEDUCE on decomposed system
-        let deduced = deducer(constraints);
-
+        // Step 2: DEDUCE on decomposed scratch system
+        let deduced = deducer(&decomposed);
         if deduced.is_empty() {
-            *constraints = saved;
             break;
         }
 
-        // Add deduced constraints
-        for lc in &deduced {
-            constraints.push(Constraint {
-                a: LinearCombination::from_constant(FieldElement::one()),
-                b: lc.clone(),
-                c: LinearCombination::zero(),
-            });
+        // Step 3: Back-substitute aux wires into deduced linear relations and
+        // append them to a candidate copy of the original constraints.
+        let mut candidate = constraints.clone();
+        let mut pushed_any = false;
+        for mut lc in deduced {
+            if !aux_definitions.is_empty() {
+                apply_substitution_in_place(&mut lc, &aux_definitions);
+            }
+            if !lc.terms.is_empty() {
+                candidate.push(Constraint {
+                    a: LinearCombination::from_constant(FieldElement::one()),
+                    b: lc,
+                    c: LinearCombination::zero(),
+                });
+                pushed_any = true;
+            }
+        }
+        if !pushed_any {
+            break;
         }
 
-        // Step 3: O1 with auxiliary wires PROTECTED -- processes deductions
-        // without destroying the decomposition wire structure
-        let (new_subs, stats) =
-            optimize_linear_with_protected(constraints, num_pub_inputs, &aux_wire_indices);
+        // Step 4: Run O1 on `candidate` (purely over original wires)
+        let (new_subs, stats) = optimize_linear(&mut candidate, num_pub_inputs);
 
+        // Commit atomically ONLY on strict improvement
+        if candidate.len() >= count_before {
+            break;
+        }
+
+        debug_assert!(
+            new_subs.keys().all(|k| !all_subs.contains_key(k)),
+            "O2 iteration re-eliminated a key already in all_subs"
+        );
+        *constraints = candidate;
         total_vars_eliminated += stats.variables_eliminated;
         total_trivial_removed += stats.trivial_removed;
         total_duplicates_removed += stats.duplicates_removed;
@@ -450,37 +481,6 @@ where
             apply_substitution_in_place(expr, &new_subs);
         }
         all_subs.extend(new_subs);
-
-        // Step 4: O1 WITHOUT protection -- eliminates auxiliary wires
-        let (cleanup_subs, cleanup_stats) = optimize_linear(constraints, num_pub_inputs);
-
-        total_vars_eliminated += cleanup_stats.variables_eliminated;
-        total_trivial_removed += cleanup_stats.trivial_removed;
-        total_duplicates_removed += cleanup_stats.duplicates_removed;
-        total_rounds += cleanup_stats.rounds;
-        all_round_details.extend(cleanup_stats.round_details);
-
-        for expr in all_subs.values_mut() {
-            apply_substitution_in_place(expr, &cleanup_subs);
-        }
-        all_subs.extend(cleanup_subs);
-
-        // Resolve any remaining auxiliary wire references in substitution map.
-        // Protected O1 may have used deduced constraints containing aux wires,
-        // and cleanup O1 may not have eliminated all of them.
-        let aux_subs: SubstitutionMap<F> = aux_definitions.clone();
-        for expr in all_subs.values_mut() {
-            apply_substitution_in_place(expr, &aux_subs);
-        }
-        // Remove aux wire entries from the substitution map (they don't exist
-        // in the original witness vector)
-        all_subs.retain(|k, _| !aux_wire_indices.contains(k));
-
-        if constraints.len() >= count_before {
-            // No improvement -- revert
-            *constraints = saved;
-            break;
-        }
     }
 
     let result = R1CSOptimizeResult {

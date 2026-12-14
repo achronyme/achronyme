@@ -17,8 +17,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             prime_id: PrimeId::Bn254,
             poseidon_params: None,
             witness_ops: SegmentedVec::new(),
-            proven_boolean: std::collections::HashSet::new(),
-            bool_enforced: std::collections::HashSet::new(),
+            proven_boolean: DenseVarSet::new(),
+            bool_enforced: DenseVarSet::new(),
             constraint_origins: Vec::new(),
             track_constraint_origins: true,
             track_input_metadata: true,
@@ -30,6 +30,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             lc_map: LcMap::new(),
             lc_cache_term_limit: None,
             used_ssa: UsedSsaSet::new(),
+            fresh_unconstrained_ssa: DenseVarSet::new(),
             range_bounds: HashMap::new(),
             divmod_cache: HashMap::new(),
             artik_program_intern: Vec::new(),
@@ -188,6 +189,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     }
 
     pub(super) fn cache_lc(&mut self, result: SsaVar, lc: LinearCombination<F>) {
+        // Any definition or rewrite clears fresh-unconstrained eligibility;
+        // unconstrained private wire producers (`Input(Witness)` / `WitnessCall`)
+        // opt in explicitly immediately after `cache_lc`.
+        self.fresh_unconstrained_ssa.remove(result);
         let lc = match self.lc_cache_term_limit {
             Some(limit)
                 if lc.terms().len() > limit
@@ -267,6 +272,12 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Set the proven-boolean set from bool_prop analysis.
     /// Variables in this set skip redundant boolean enforcement constraints.
     pub fn set_proven_boolean(&mut self, set: std::collections::HashSet<ir::types::SsaVar>) {
+        self.proven_boolean = set.into_iter().collect();
+    }
+
+    /// Set the proven-boolean set directly from a dense bitset, avoiding
+    /// `HashSet<SsaVar>` allocation and cloning on large circuits.
+    pub fn set_proven_boolean_dense(&mut self, set: DenseVarSet) {
         self.proven_boolean = set;
     }
 
@@ -419,6 +430,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     {
         self.lc_map.clear();
         self.used_ssa.clear();
+        self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
         <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program)
@@ -439,6 +451,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     {
         self.lc_map.clear();
         self.used_ssa.clear();
+        self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
         <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions)

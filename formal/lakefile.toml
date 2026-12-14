@@ -1,0 +1,15 @@
+name = "achronyme_formal"
+version = "0.1.0"
+defaultTargets = ["Achronyme", "spec-check"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Achronyme"
+
+[[lean_exe]]
+name = "spec-check"
+root = "SpecCheckMain"

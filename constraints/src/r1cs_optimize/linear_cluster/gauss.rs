@@ -44,34 +44,67 @@ pub(in crate::r1cs_optimize) fn build_clusters_by_signal<F: FieldBackend>(
     protected: &HashSet<usize>,
 ) -> Vec<Vec<usize>> {
     let n = linear_constraints.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let mut uf = UnionFind::new(n);
 
-    // For each signal index, remember the first constraint that owns
-    // it; subsequent owners union with that first. Signal extraction
-    // may run in parallel, but this merge stays in original constraint
-    // index order so Union-Find shape and output order are fixed.
-    let mut first_owner: FxHashMap<usize, usize> = FxHashMap::default();
-    for (idx, signals) in linear_signal_entries_ordered(linear_constraints, protected) {
-        for sig in signals {
-            match first_owner.get(&sig) {
-                Some(&owner) => uf.union(idx, owner),
-                None => {
-                    first_owner.insert(sig, idx);
+    // Signal extraction may run in parallel, but the merge stays in original
+    // constraint index order so Union-Find shape and output order are fixed.
+    let entries = linear_signal_entries_ordered(linear_constraints, protected);
+    let max_sig = entries
+        .iter()
+        .flat_map(|(_, sigs)| sigs.iter().copied())
+        .max()
+        .unwrap_or(0);
+
+    // Use a dense `Vec<u32>` when signal indices are reasonably compact (always
+    // true for compiler-allocated wires), falling back to FxHashMap for sparse
+    // synthetic wire indices.
+    if max_sig <= n.saturating_mul(8).max(4096) && n < u32::MAX as usize {
+        let mut first_owner: Vec<u32> = vec![u32::MAX; max_sig + 1];
+        for (idx, signals) in entries {
+            let idx_u32 = idx as u32;
+            for sig in signals {
+                let slot = &mut first_owner[sig];
+                if *slot == u32::MAX {
+                    *slot = idx_u32;
+                } else {
+                    uf.union(idx, *slot as usize);
+                }
+            }
+        }
+    } else {
+        let mut first_owner: FxHashMap<usize, usize> = FxHashMap::default();
+        for (idx, signals) in entries {
+            for sig in signals {
+                match first_owner.get(&sig) {
+                    Some(&owner) => uf.union(idx, owner),
+                    None => {
+                        first_owner.insert(sig, idx);
+                    }
                 }
             }
         }
     }
 
-    // Bucket by root. Pushing in 0..n order keeps each cluster vec
-    // sorted ascending.
-    let mut by_root: std::collections::BTreeMap<usize, Vec<usize>> =
-        std::collections::BTreeMap::new();
+    // Bucket by root in a single dense pass. Because `idx` runs strictly
+    // ascending `0..n`, each cluster's first element is its smallest member,
+    // each cluster vec is strictly ascending, and clusters are created in
+    // strictly ascending order of `c[0]` — identical to BTreeMap + sort_by_key
+    // with zero tree allocations and zero sorting.
+    let mut root_to_cluster: Vec<u32> = vec![u32::MAX; n];
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
     for idx in 0..n {
         let root = uf.find(idx);
-        by_root.entry(root).or_default().push(idx);
+        let slot = &mut root_to_cluster[root];
+        if *slot == u32::MAX {
+            *slot = clusters.len() as u32;
+            clusters.push(vec![idx]);
+        } else {
+            clusters[*slot as usize].push(idx);
+        }
     }
-    let mut clusters: Vec<Vec<usize>> = by_root.into_values().collect();
-    clusters.sort_by_key(|c| c[0]);
     clusters
 }
 

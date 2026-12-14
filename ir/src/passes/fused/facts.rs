@@ -13,7 +13,7 @@
 //! fold pass's in-flight map, which also carries `RangeCheck`
 //! propagations).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
 use memory::{FieldBackend, FieldElement};
@@ -112,78 +112,100 @@ impl<'a, F: FieldBackend> Resolver<'a, F> {
         self.const_of(rhs) == Some(FieldElement::<F>::one())
     }
 
-    /// Mirror of `bit_pattern::sum::decompose_sum`.
-    fn decompose_sum(&self, var: u64, booleans: &DenseVarSet) -> Option<Vec<(u64, u32)>> {
+    /// Allocation-free recursive walk mirroring `bit_pattern::sum::decompose_sum`
+    /// and `try_extract_weighted_sum`. Records seen bit positions in a stack
+    /// `[u64; 4]` bitset (positions `< 256`, falling back to `seen_high` only if a
+    /// position `>= 256` ever appears) and aborts immediately on duplicate or
+    /// non-bit-sum subexpressions.
+    fn collect_weighted_sum(
+        &self,
+        var: u64,
+        booleans: &DenseVarSet,
+        acc: &mut WeightedSumAcc,
+    ) -> bool {
         match self.def_view(var) {
-            DefView::Absent => {
-                if booleans.contains(SsaVar(var)) {
-                    Some(vec![(var, 0)])
-                } else {
-                    None
-                }
-            }
+            DefView::Absent => booleans.contains(SsaVar(var)) && acc.record(0),
             DefView::Add(lhs, rhs) => {
-                let mut left = self.decompose_sum(lhs, booleans)?;
-                let right = self.decompose_sum(rhs, booleans)?;
-                left.extend(right);
-                Some(left)
+                self.collect_weighted_sum(lhs, booleans, acc)
+                    && self.collect_weighted_sum(rhs, booleans, acc)
             }
             DefView::Mul(lhs, rhs) => {
                 if booleans.contains(SsaVar(lhs)) {
                     if let Some(val) = self.const_of(rhs) {
                         if let Some(exp) = is_power_of_two(&val) {
-                            return Some(vec![(lhs, exp)]);
+                            return acc.record(exp);
                         }
                     }
                 }
                 if booleans.contains(SsaVar(rhs)) {
                     if let Some(val) = self.const_of(lhs) {
                         if let Some(exp) = is_power_of_two(&val) {
-                            return Some(vec![(rhs, exp)]);
+                            return acc.record(exp);
                         }
                     }
                 }
-                None
+                false
             }
-            DefView::Const(value) => {
-                if value.is_zero() {
-                    Some(vec![])
-                } else {
-                    None
-                }
-            }
-            DefView::Sub(..) | DefView::Other => {
-                if booleans.contains(SsaVar(var)) {
-                    Some(vec![(var, 0)])
-                } else {
-                    None
-                }
-            }
+            DefView::Const(value) => value.is_zero(),
+            DefView::Sub(..) | DefView::Other => booleans.contains(SsaVar(var)) && acc.record(0),
         }
     }
 
     /// Mirror of `bit_pattern::sum::try_extract_weighted_sum`.
     fn extract_weighted_sum(&self, var: u64, booleans: &DenseVarSet) -> Option<u32> {
-        let terms = self.decompose_sum(var, booleans)?;
-        if terms.is_empty() {
+        let mut acc = WeightedSumAcc::new();
+        if !self.collect_weighted_sum(var, booleans, &mut acc) {
             return None;
         }
-        let mut positions: HashSet<u32> = HashSet::new();
-        for &(_, pos) in &terms {
-            if !positions.insert(pos) {
-                return None;
+        if acc.count == 0 || acc.min_pos != 0 || acc.max_pos != acc.count - 1 {
+            return None;
+        }
+        Some(acc.count)
+    }
+}
+
+struct WeightedSumAcc {
+    seen_low: [u64; 4],
+    seen_high: Vec<u32>,
+    count: u32,
+    min_pos: u32,
+    max_pos: u32,
+}
+
+impl WeightedSumAcc {
+    fn new() -> Self {
+        Self {
+            seen_low: [0u64; 4],
+            seen_high: Vec::new(),
+            count: 0,
+            min_pos: u32::MAX,
+            max_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, pos: u32) -> bool {
+        if pos < 256 {
+            let word = (pos >> 6) as usize;
+            let mask = 1u64 << (pos & 63);
+            if (self.seen_low[word] & mask) != 0 {
+                return false;
             }
+            self.seen_low[word] |= mask;
+        } else {
+            if self.seen_high.contains(&pos) {
+                return false;
+            }
+            self.seen_high.push(pos);
         }
-        let n = terms.len() as u32;
-        let max_pos = positions.iter().copied().max().unwrap_or(0);
-        if max_pos != n - 1 {
-            return None;
+        self.count += 1;
+        if pos < self.min_pos {
+            self.min_pos = pos;
         }
-        let min_pos = positions.iter().copied().min().unwrap_or(1);
-        if min_pos != 0 {
-            return None;
+        if pos > self.max_pos {
+            self.max_pos = pos;
         }
-        Some(n)
+        true
     }
 }
 
@@ -354,12 +376,13 @@ pub(super) fn analyze<F: FieldBackend>(
             *entry = bits;
         }
     }
+    let max_cmp_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(2);
     let mut rewrites: FxHashMap<u32, u32> = FxHashMap::default();
     let mut rewritten = 0usize;
     let mut unbounded = Vec::new();
     for site in &scan.cmps {
         match (bounds.get(&site.lhs), bounds.get(&site.rhs)) {
-            (Some(&ba), Some(&bb)) => {
+            (Some(&ba), Some(&bb)) if ba.max(bb) <= max_cmp_bits => {
                 rewrites.insert(site.event, ba.max(bb));
                 rewritten += 1;
             }

@@ -1,6 +1,9 @@
 use memory::{Bn254Fr, FieldBackend, FieldElement};
+use rayon::prelude::*;
 
 use super::{ConstraintError, LinearCombination, Variable};
+
+const PARALLEL_VERIFY_THRESHOLD: usize = 4096;
 
 /// A single R1CS constraint: A * B = C
 ///
@@ -381,6 +384,41 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         // witness[0] must be 1
         if witness[0] != FieldElement::<F>::one() {
             return Err(ConstraintError::BadConstantWire);
+        }
+
+        if self.constraints.len() >= PARALLEL_VERIFY_THRESHOLD {
+            const CHUNK: usize = 2048;
+            let first_err = self
+                .constraints
+                .par_chunks(CHUNK)
+                .enumerate()
+                .filter_map(|(chunk_idx, chunk)| {
+                    let base = chunk_idx * CHUNK;
+                    for (offset, constraint) in chunk.iter().enumerate() {
+                        let i = base + offset;
+                        let a_val = match constraint.a.evaluate(witness) {
+                            Ok(v) => v,
+                            Err(e) => return Some((i, e)),
+                        };
+                        let b_val = match constraint.b.evaluate(witness) {
+                            Ok(v) => v,
+                            Err(e) => return Some((i, e)),
+                        };
+                        let c_val = match constraint.c.evaluate(witness) {
+                            Ok(v) => v,
+                            Err(e) => return Some((i, e)),
+                        };
+                        if a_val.mul(&b_val) != c_val {
+                            return Some((i, ConstraintError::ConstraintUnsatisfied(i)));
+                        }
+                    }
+                    None
+                })
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b });
+            return match first_err {
+                Some((_, e)) => Err(e),
+                None => Ok(()),
+            };
         }
 
         for (i, constraint) in self.constraints.iter().enumerate() {

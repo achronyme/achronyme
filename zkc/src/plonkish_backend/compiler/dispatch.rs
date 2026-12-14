@@ -255,6 +255,13 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for PlonkishCompiler<F> 
                 operand,
                 num_bits,
             } => {
+                if bit_results.len() != *num_bits as usize {
+                    return Err(PlonkishError::MissingInput(format!(
+                        "Decompose bit_results length ({}) does not match num_bits ({})",
+                        bit_results.len(),
+                        num_bits
+                    )));
+                }
                 let op_val = self.lookup_val(operand)?;
                 let op_cell = self.materialize_val(&op_val)?;
                 // Use the same range check path (bit decomposition) but also

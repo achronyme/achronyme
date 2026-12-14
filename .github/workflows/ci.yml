@@ -38,7 +38,7 @@ jobs:
       - name: Ensure a Rust toolchain is on PATH
         uses: ./.github/actions/setup-rust
 
-      - name: Ensure LLVM 21 tools are on PATH
+      - name: Ensure LLVM tools (21..=23) are on PATH
         uses: ./.github/actions/setup-llvm
 
       - name: Build
@@ -52,6 +52,28 @@ jobs:
 
       - name: Integration tests
         run: bash test/run_tests.sh
+
+  formal:
+    name: Formal Verification (Lean 4)
+    runs-on: [self-hosted, lean4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure a Rust toolchain is on PATH
+        uses: ./.github/actions/setup-rust
+
+      - name: Ensure Lean 4 toolchain is on PATH
+        shell: bash
+        run: |
+          elan_bin="${ELAN_HOME:-$HOME/.elan}/bin"
+          if [ -x "$elan_bin/lake" ]; then
+            echo "$elan_bin" >> "$GITHUB_PATH"
+          fi
+          "$elan_bin/lake" --version
+          "$elan_bin/lean" --version
+
+      - name: Verify Lean 4 proofs and Rust translation validation
+        run: bash formal/check.sh --with-rust
 
   proving:
     name: Proving conformance

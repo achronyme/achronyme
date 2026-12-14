@@ -151,17 +151,37 @@ fn ir_is_lt_const_fold_limb_2_192() {
 }
 
 #[test]
-fn ir_is_lt_const_fold_near_modulus() {
-    // p - 2 < p - 1 (near the BN254 scalar field modulus)
-    // p - 1 = 21888242871839275222246405745257275088548364400416034343698204186575808495616
-    // p - 2 = 21888242871839275222246405745257275088548364400416034343698204186575808495615
-    const_fold_verify("assert(21888242871839275222246405745257275088548364400416034343698204186575808495615 < 21888242871839275222246405745257275088548364400416034343698204186575808495616)");
+fn ir_is_lt_const_fold_near_max_range() {
+    // 2^252 - 2 < 2^252 - 1 (maximum valid 252-bit comparison range on BN254;
+    // exercises limb[3] comparison ordering while agreeing with unoptimized R1CS).
+    const_fold_verify("assert(7237005577332262213973186563042994240829374041602535252466099000494570602494 < 7237005577332262213973186563042994240829374041602535252466099000494570602495)");
 }
 
 #[test]
-fn ir_is_le_const_fold_near_modulus() {
-    // p - 1 <= p - 1
-    const_fold_verify("assert(21888242871839275222246405745257275088548364400416034343698204186575808495616 <= 21888242871839275222246405745257275088548364400416034343698204186575808495616)");
+fn ir_is_le_const_fold_near_max_range() {
+    // 2^252 - 1 <= 2^252 - 1
+    const_fold_verify("assert(7237005577332262213973186563042994240829374041602535252466099000494570602495 <= 7237005577332262213973186563042994240829374041602535252466099000494570602495)");
+}
+
+#[test]
+fn ir_is_lt_const_fold_above_max_range_not_unsoundly_folded() {
+    // p - 2 and p - 1 exceed 2^252 - 1, so unoptimized R1CS rejects IsLt(p - 2, p - 1)
+    // as UNSAT via its 252-bit range check. `const_fold` must NOT fold this into SAT.
+    for source in [
+        "assert(21888242871839275222246405745257275088548364400416034343698204186575808495615 < 21888242871839275222246405745257275088548364400416034343698204186575808495616)",
+        "assert(21888242871839275222246405745257275088548364400416034343698204186575808495616 <= 21888242871839275222246405745257275088548364400416034343698204186575808495616)",
+    ] {
+        let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &[]).unwrap();
+        ir::passes::optimize(&mut program);
+        let mut compiler = R1CSCompiler::<Bn254Fr>::new();
+        compiler.compile_ir(&program).unwrap();
+        let gen = WitnessGenerator::from_compiler(&compiler);
+        let w = gen.generate(&HashMap::new()).unwrap();
+        assert!(
+            compiler.cs.verify(&w).is_err(),
+            "out-of-range comparison >= 2^252 must stay UNSAT after const_fold"
+        );
+    }
 }
 
 #[test]
