@@ -1,6 +1,6 @@
 name = "achronyme_formal"
 version = "0.1.0"
-defaultTargets = ["Achronyme", "spec-check"]
+defaultTargets = ["Achronyme", "spec-check", "opt-check"]
 
 [leanOptions]
 autoImplicit = false
@@ -13,3 +13,7 @@ name = "Achronyme"
 [[lean_exe]]
 name = "spec-check"
 root = "SpecCheckMain"
+
+[[lean_exe]]
+name = "opt-check"
+root = "OptCheckMain"

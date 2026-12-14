@@ -26,3 +26,4 @@ import Achronyme.Gadgets.IntDivMod
 import Achronyme.Gadgets.Plonkish
 import Achronyme.Gadgets.Poseidon
 import Achronyme.Bridge.SpecCheck
+import Achronyme.Bridge.OptCheck
