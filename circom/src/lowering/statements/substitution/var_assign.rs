@@ -184,11 +184,31 @@ pub(super) fn lower_var_assign<'a>(
     // can reference them (e.g., `var nseg = (s < n-1) ? 249 : last;`).
     // Use param_values (not known_constants) to avoid affecting Ident
     // resolution in lower_expr — vars like `lc1` may be modified later.
-    if let Some(val) = crate::lowering::utils::const_eval_ctx(value, ctx, env) {
+    // When const evaluation succeeds, emit `CircuitExpr::Const(val)` directly
+    // (mirroring `lower_var_decl`) instead of lowering a redundant runtime
+    // expression (e.g. `((nBits - 1) \ 4) + 1` → dead `IntDiv(max_bits=254)`).
+    //
+    // IMPORTANT: lower the RHS *before* evicting stale entries for `name` so
+    // self-referencing assignments like `x = x + sig` still see `x`'s old value.
+    let lowered = if let Some(val) = crate::lowering::utils::const_eval_ctx(value, ctx, env) {
         ctx.param_values.insert(name.clone(), val);
-    }
-
-    let lowered = lower_expr(value, env, ctx)?;
+        env.bound_const_vars.insert(name.clone(), val);
+        CircuitExpr::Const(val)
+    } else {
+        let lowered = lower_expr(value, env, ctx)?;
+        if let Some(val) = crate::lowering::const_fold::try_fold_const(&lowered) {
+            ctx.param_values.insert(name.clone(), val);
+            env.bound_const_vars.insert(name.clone(), val);
+        } else {
+            // Reassigned to a runtime/signal expression — evict any stale
+            // compile-time value so subsequent const_eval_ctx lookups don't
+            // fold to the pre-reassignment constant.
+            ctx.param_values.remove(&name);
+            env.known_constants.remove(&name);
+            env.bound_const_vars.remove(&name);
+        }
+        lowered
+    };
     nodes.push(CircuitNode::Let {
         name,
         value: lowered,

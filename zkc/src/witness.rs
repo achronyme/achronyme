@@ -5,7 +5,7 @@ mod op;
 mod poseidon;
 mod u256;
 
-pub(crate) use artik::dispatch_artik_call;
+pub(crate) use artik::dispatch_artik_call_with_scratch;
 pub use error::WitnessError;
 pub use generator::WitnessGenerator;
 pub use op::WitnessOp;

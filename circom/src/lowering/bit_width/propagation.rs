@@ -42,7 +42,11 @@ pub(super) fn propagate_let_in_node(
                 signal_widths: Some(widths),
             };
             let w = infer_expr(value, &ctx);
-            if !matches!(w, BitWidth::Field) {
+            if matches!(w, BitWidth::Field) {
+                // Reassignment to a full-field expression must evict any
+                // stale narrow width from an earlier binding.
+                widths.remove(name);
+            } else {
                 widths.insert(name.clone(), w);
             }
         }
@@ -56,11 +60,22 @@ pub(super) fn propagate_let_in_node(
             else_body,
             ..
         } => {
+            let mut then_widths = widths.clone();
             for n in then_body {
-                propagate_let_in_node(n, widths);
+                propagate_let_in_node(n, &mut then_widths);
             }
+            let mut else_widths = widths.clone();
             for n in else_body {
-                propagate_let_in_node(n, widths);
+                propagate_let_in_node(n, &mut else_widths);
+            }
+            widths.clear();
+            for (name, tw) in then_widths {
+                if let Some(&ew) = else_widths.get(&name) {
+                    let joined = tw.join(ew);
+                    if !matches!(joined, BitWidth::Field) {
+                        widths.insert(name, joined);
+                    }
+                }
             }
         }
         _ => {}

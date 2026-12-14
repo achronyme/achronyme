@@ -239,8 +239,9 @@ fn lower_not() {
 #[test]
 fn lower_double_not() {
     let insts = lower("!!x", &[], &["x"]);
-    // Double NOT cancels out — no Not instruction
-    assert_eq!(count(&insts, |i| matches!(i, Instruction::Not { .. })), 0);
+    // Double NOT must NOT cancel out: `!x` constrains `x ∈ {0, 1}` in circuits,
+    // so collapsing `!!x` to `x` would silently drop boolean enforcement.
+    assert_eq!(count(&insts, |i| matches!(i, Instruction::Not { .. })), 2);
 }
 
 #[test]

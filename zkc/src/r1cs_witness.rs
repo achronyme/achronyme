@@ -1,4 +1,5 @@
 use memory::{FieldBackend, FieldElement};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 use constraints::PoseidonParamsProvider;
@@ -76,9 +77,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// reads) between constraint emission and witness generation. Must be
     /// called after `compile_ir` / `compile_instructions` on the same
     /// instance.
-    pub fn fill_witness(
+    pub fn fill_witness<S: std::hash::BuildHasher>(
         &mut self,
-        inputs: &HashMap<String, FieldElement<F>>,
+        inputs: &HashMap<String, FieldElement<F>, S>,
     ) -> Result<Vec<FieldElement<F>>, R1CSError>
     where
         F: PoseidonParamsProvider,
@@ -105,6 +106,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         // `ArtikCall` can borrow it mutably without conflicting with the
         // immutable borrow of `witness_ops`; it is restored afterward.
         let mut artik_memo = self.artik_memo.take();
+        let mut artik_signal_buf: Vec<FieldElement<F>> = Vec::new();
+        let mut artik_slot_buf: Vec<FieldElement<F>> = Vec::new();
         for op in &self.witness_ops {
             match op {
                 WitnessOp::AssignLC { target, lc } => {
@@ -195,12 +198,14 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                     inputs,
                     program_bytes,
                 } => {
-                    crate::witness::dispatch_artik_call::<F>(
+                    crate::witness::dispatch_artik_call_with_scratch::<F>(
                         outputs,
                         inputs,
                         program_bytes,
                         &mut witness,
                         artik_memo.as_mut(),
+                        &mut artik_signal_buf,
+                        &mut artik_slot_buf,
                     )
                     .map_err(|e| R1CSError::EvalError(format!("{e}")))?;
                 }
@@ -216,10 +221,28 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         // relies on `witness_ops` staying un-pruned (the map is never used
         // as the sole source of an eliminated wire's value).
         if let Some(subs) = &self.substitution_map {
-            for (var_idx, lc) in subs {
-                witness[*var_idx] = lc
-                    .evaluate(&witness)
-                    .map_err(|e| R1CSError::EvalError(e.to_string()))?;
+            const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
+            if subs.len() >= PARALLEL_FIXUP_THRESHOLD {
+                // Every wire already holds its honest value from Step 3b, so
+                // evaluating each substitution against `&witness` in parallel
+                // produces the exact same values as the sequential loop.
+                let updates: Vec<(usize, FieldElement<F>)> = subs
+                    .par_iter()
+                    .map(|(&var_idx, lc)| {
+                        lc.evaluate(&witness)
+                            .map(|val| (var_idx, val))
+                            .map_err(|e| R1CSError::EvalError(e.to_string()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                for (var_idx, val) in updates {
+                    witness[var_idx] = val;
+                }
+            } else {
+                for (var_idx, lc) in subs {
+                    witness[*var_idx] = lc
+                        .evaluate(&witness)
+                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
+                }
             }
         }
 

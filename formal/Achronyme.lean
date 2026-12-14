@@ -12,6 +12,7 @@ import Achronyme.Optimize.Incremental
 import Achronyme.Optimize.LinearElim
 import Achronyme.Optimize.FlattenCycles
 import Achronyme.Optimize.Pipeline
+import Achronyme.Optimize.DeduceO2
 import Achronyme.Optimize.IRPasses
 import Achronyme.Gadgets.BoolOps
 import Achronyme.Gadgets.IsZero
@@ -19,4 +20,6 @@ import Achronyme.Gadgets.Mux
 import Achronyme.Gadgets.Bits
 import Achronyme.Gadgets.Compare
 import Achronyme.Gadgets.IntDivMod
+import Achronyme.Gadgets.Plonkish
+import Achronyme.Gadgets.Poseidon
 import Achronyme.Bridge.SpecCheck

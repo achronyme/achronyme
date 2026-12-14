@@ -16,7 +16,7 @@ use crate::commands::r1cs_proof::Groth16Field;
 use crate::style::{format_number, Styler};
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_r1cs_pipeline<F, H>(
+pub(super) fn run_r1cs_pipeline<F, S, H>(
     program: ir::IrProgram<F>,
     r1cs_path: &str,
     wtns_path: &str,
@@ -34,7 +34,8 @@ pub(super) fn run_r1cs_pipeline<F, H>(
 ) -> Result<(Option<ReusableProver<F>>, usize)>
 where
     F: FieldBackend + PoseidonParamsProvider + Groth16Field,
-    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HashMap<String, FieldElement<F>>>,
+    S: std::hash::BuildHasher,
+    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HashMap<String, FieldElement<F>, S>>,
 {
     // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
     // `constraint_origins`; skip populating that parallel Vec during emission.
@@ -50,52 +51,45 @@ where
     // evaluation inside the witness fill is redundant.
     compiler.set_skip_eval_validation(true);
 
-    // Count public/witness inputs from IR
-    let n_public = program
-        .iter()
-        .filter(|i| {
-            matches!(
-                i,
-                ir::Instruction::Input {
-                    visibility: ir::Visibility::Public,
-                    ..
-                }
-            )
-        })
-        .count();
-    let n_witness = program
-        .iter()
-        .filter(|i| {
-            matches!(
-                i,
-                ir::Instruction::Input {
-                    visibility: ir::Visibility::Witness,
-                    ..
-                }
-            )
-        })
-        .count();
-
     // Emit constraints, then shed everything later stages do not read.
     // The IR program is multi-GB on large circuits and is dead after
     // emission; it is kept only when its verify-failure diagnostics
     // (constraint origin -> IR instruction) can still fire, i.e. when the
     // optimizer that clears constraint origins is not about to run.
+    let stage_prof = std::env::var("ACH_STAGE_PROFILE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let t_emit = std::time::Instant::now();
     let mut program = Some(program);
     compiler
         .compile_ir(program.as_ref().expect("program present before emission"))
         .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+    let n_public = compiler.public_inputs.len();
+    let n_witness = compiler.witnesses.len();
     compiler.release_emission_state();
     // Shed the multi-GB IR program BEFORE `optimize_r1cs()` so it never
     // coexists with the optimizer's transient working set.
     if release_optimized_program && !no_optimize {
         program = None;
     }
+    if stage_prof {
+        eprintln!(
+            "[STAGE] compile_ir+drop_ir: {:.3}s",
+            t_emit.elapsed().as_secs_f64()
+        );
+    }
 
     // Bind and parse trusted key material against the optimized circuit
     // before hint evaluation or witness generation.
     if !no_optimize {
+        let t_opt = std::time::Instant::now();
         let r1cs_stats = compiler.optimize_r1cs();
+        if stage_prof {
+            eprintln!(
+                "[STAGE] optimize_r1cs: {:.3}s",
+                t_opt.elapsed().as_secs_f64()
+            );
+        }
         if verbose && r1cs_stats.variables_eliminated > 0 {
             eprintln!(
                 "    {}: {} → {} constraints ({} linear eliminated)",
@@ -117,14 +111,28 @@ where
     // input/hint env never coexists with the materialized IR and the
     // emission working set. The Artik executions it performs are handed
     // to the fill, which re-runs the same big-integer programs.
+    let t_hints = std::time::Instant::now();
     let mut artik_memo = artik::ArtikMemo::<F>::new();
     let input_map = walk_hints(&mut artik_memo)?;
+    if stage_prof {
+        eprintln!(
+            "[STAGE] walk_hints: {:.3}s",
+            t_hints.elapsed().as_secs_f64()
+        );
+    }
     compiler.set_artik_memo(artik_memo);
 
     let (witness_vec, generator) = {
+        let t_fill = std::time::Instant::now();
         let witness_vec = compiler
             .fill_witness(&input_map)
             .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+        if stage_prof {
+            eprintln!(
+                "[STAGE] fill_witness: {:.3}s",
+                t_fill.elapsed().as_secs_f64()
+            );
+        }
         // The merged input/hint env is read only by the fill above.
         drop(input_map);
 
@@ -138,6 +146,7 @@ where
             let _ = compiler.take_artik_memo();
         }
 
+        let t_ver = std::time::Instant::now();
         if let Err(e) = compiler.cs.verify(&witness_vec) {
             let mut msg = format!("witness verification failed: {e}");
             if let constraints::r1cs::ConstraintError::ConstraintUnsatisfied(idx) = &e {
@@ -175,6 +184,9 @@ where
             }
             return Err(anyhow::anyhow!("{msg}"));
         }
+        if stage_prof {
+            eprintln!("[STAGE] cs.verify: {:.3}s", t_ver.elapsed().as_secs_f64());
+        }
 
         // The witness-op trace stays pristine through optimize_r1cs, so the
         // generator captured here replays correctly for any further input set.
@@ -191,14 +203,28 @@ where
 
     // Stream `.r1cs` and `.wtns` directly to disk via buffered writers so
     // hundreds of MB of serialized buffers never coexist with `cs` and `witness`.
+    let t_exp = std::time::Instant::now();
     let r1cs_bytes = write_r1cs_to_file(&cs, prime_id, Path::new(r1cs_path))
         .with_context(|| format!("cannot write {r1cs_path}"))? as usize;
+    if stage_prof {
+        eprintln!(
+            "[STAGE] write_r1cs_to_file: {:.3}s",
+            t_exp.elapsed().as_secs_f64()
+        );
+    }
 
     {
         let witness_vec = &witness_vec;
+        let t_wtns = std::time::Instant::now();
         let wtns_bytes = write_wtns_to_file(witness_vec, prime_id, Path::new(wtns_path))
             .with_context(|| format!("cannot write {wtns_path}"))?
             as usize;
+        if stage_prof {
+            eprintln!(
+                "[STAGE] write_wtns_to_file: {:.3}s",
+                t_wtns.elapsed().as_secs_f64()
+            );
+        }
 
         if verbose {
             let nc = cs.num_constraints();

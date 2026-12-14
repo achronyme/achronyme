@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use akron::ProveResult;
@@ -48,8 +49,23 @@ pub fn generate_plonkish_proof_timed(
     compiler: PlonkishCompiler,
     cache_dir: &Path,
 ) -> Result<TimedPlonkishProof, String> {
-    let rows = compiler.num_circuit_rows();
-    let k = (((rows + 10) as f64).log2().ceil() as u32).max(4);
+    // Include `system.num_rows` (lookup tables) and `public_inputs.len()` so
+    // range tables are never truncated and instance copies stay in-bounds.
+    let instance_bridge_rows = compiler
+        .system
+        .copies
+        .iter()
+        .filter(|c| {
+            c.left.column == compiler.col_instance && c.right.column == compiler.col_instance
+        })
+        .count();
+    let rows = compiler
+        .system
+        .num_rows
+        .max(compiler.num_circuit_rows())
+        .max(compiler.public_inputs.len());
+    let total_rows = rows + instance_bridge_rows;
+    let k = (((total_rows + 10) as f64).log2().ceil() as u32).max(4);
     let mut timing = PlonkishProofTiming::default();
 
     let params = CircuitParams {
@@ -70,10 +86,12 @@ pub fn generate_plonkish_proof_timed(
     let kzg_params = load_or_create_kzg_params(k, &params_path)?;
     timing.params = started.elapsed();
 
+    let compiler = Arc::new(compiler);
     let keygen_circuit = AchronymePlonkishCircuit {
         params: params.clone(),
-        compiler: PlonkishCompiler::new(),
+        compiler: Arc::clone(&compiler),
         num_circuit_rows: rows,
+        with_witness: false,
     };
 
     let started = Instant::now();
@@ -90,6 +108,7 @@ pub fn generate_plonkish_proof_timed(
         params,
         compiler,
         num_circuit_rows: rows,
+        with_witness: true,
     };
     let mut transcript = Blake2bWrite::<Vec<u8>, G1Affine, Challenge255<G1Affine>>::init(vec![]);
     let instance_slice: &[Fr] = &instance_values;

@@ -36,6 +36,7 @@ use ir_forge::lysis_materialize::materialize_interner;
 use lysis::intern::{EmissionEvent, NodeInterner, NodeKey};
 use memory::FieldBackend;
 
+use crate::passes::dense::DenseVarSet;
 use crate::passes::OptimizeStats;
 use crate::types::{Instruction, IrProgram};
 
@@ -50,6 +51,9 @@ pub struct FusedOutcome<F: FieldBackend> {
     /// reference path (windowed interner, duplicate definitions,
     /// `Decompose`-bearing streams).
     pub used_fallback: bool,
+    /// Proven-boolean dense set matching `compute_proven_boolean_dense(&program)`
+    /// exactly when the fused fast path ran (`None` on `used_fallback`).
+    pub proven_booleans: Option<DenseVarSet>,
 }
 
 /// Optimize a lean instantiate sink without materializing the
@@ -84,7 +88,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
             )
         }
     };
-    let facts = facts::analyze(&interner, &scan, &var_types);
+    let facts = facts::analyze(&interner, &scan);
 
     // A bound rewrite that lands on a pre-existing bounded compare's
     // key (same kind, operands and bitwidth) makes the reference
@@ -123,11 +127,17 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 
     let total_after = total_before - taut_count - dead_count;
     let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
+    let mut proven_booleans = facts.booleans;
     let events = interner
         .into_emission_events()
         .unwrap_or_else(|_| unreachable!("eager-mode checked above"));
     for (e, event) in events.enumerate() {
         if dead[e] || taut[e] {
+            if dead[e] {
+                if let EmissionEvent::Pure { id, .. } = event {
+                    proven_booleans.remove(ssa_var_from_node_id(id));
+                }
+            }
             continue;
         }
         let e32 = e as u32;
@@ -174,7 +184,9 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
     program.set_instructions(instructions);
     program.set_next_var(watermark.max(next_var));
     program.var_names = var_names;
-    program.var_types = var_types;
+    // Post-Lysis SSA vars are renumbered by the interner; never attach
+    // pre-interner `var_types` onto the renumbered `IrProgram`.
+    let _ = var_types;
     program.var_spans = var_spans;
     program.input_spans = input_spans;
 
@@ -193,6 +205,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
         program,
         stats,
         used_fallback: false,
+        proven_booleans: Some(proven_booleans),
     }
 }
 
@@ -225,7 +238,9 @@ fn reference_fallback<F: FieldBackend>(
     program.set_instructions(instructions);
     program.set_next_var(watermark.max(next_var));
     program.var_names = var_names;
-    program.var_types = var_types;
+    // Post-Lysis SSA vars are renumbered by the interner; never attach
+    // pre-interner `var_types` onto the renumbered `IrProgram`.
+    let _ = var_types;
     program.var_spans = var_spans;
     program.input_spans = input_spans;
     let stats = crate::passes::optimize(&mut program);
@@ -233,5 +248,6 @@ fn reference_fallback<F: FieldBackend>(
         program,
         stats,
         used_fallback: true,
+        proven_booleans: None,
     }
 }

@@ -261,3 +261,89 @@ fn rewrite_via_arithmetic_propagation() {
         _ => panic!("expected ShiftR"),
     }
 }
+
+#[test]
+fn rewrite_preserves_shift_l_output_width_and_bitnot_window_and_intdiv_rhs() {
+    let ctx = empty_ctx();
+
+    // 1 << 5 requires 1 + 5 = 6 bits; tightening to operand width (1) would yield 0.
+    let mut shl = CircuitExpr::ShiftL {
+        operand: Box::new(CircuitExpr::Const(fc(1))),
+        shift: Box::new(CircuitExpr::Const(fc(5))),
+        num_bits: FIELD_BITS,
+    };
+    rewrite_num_bits_in_expr(&mut shl, &ctx);
+    match &shl {
+        CircuitExpr::ShiftL { num_bits, .. } => assert_eq!(*num_bits, 6),
+        _ => panic!("expected ShiftL"),
+    }
+
+    // BitNot(~0, 32) must keep its 32-bit complement window, not shrink to 0.
+    let mut bnot = CircuitExpr::BitNot {
+        operand: Box::new(CircuitExpr::Const(fc(0))),
+        num_bits: 32,
+    };
+    rewrite_num_bits_in_expr(&mut bnot, &ctx);
+    match &bnot {
+        CircuitExpr::BitNot { num_bits, .. } => assert_eq!(*num_bits, 32),
+        _ => panic!("expected BitNot"),
+    }
+
+    // IntDiv(4-bit lhs, 16-bit rhs) must tighten to max(4, 16) = 16, not 4.
+    let mut idiv = CircuitExpr::IntDiv {
+        lhs: Box::new(CircuitExpr::Const(fc(0xf))),
+        rhs: Box::new(CircuitExpr::Const(fc(0xffff))),
+        max_bits: 126,
+    };
+    rewrite_num_bits_in_expr(&mut idiv, &ctx);
+    match &idiv {
+        CircuitExpr::IntDiv { max_bits, .. } => assert_eq!(*max_bits, 16),
+        _ => panic!("expected IntDiv"),
+    }
+}
+
+#[test]
+fn scan_if_requires_bool_constraint_in_both_branches_and_propagation_evicts_field() {
+    use crate::lowering::bit_width::propagate_let_widths;
+    let prove_ir = ir_forge::types::ProveIR {
+        name: None,
+        public_inputs: vec![],
+        witness_inputs: vec![],
+        captures: vec![],
+        body: vec![
+            ir_forge::types::CircuitNode::If {
+                cond: CircuitExpr::Var("c".into()),
+                then_body: vec![
+                    make_bool_assertion("only_then"),
+                    make_bool_assertion("both"),
+                ],
+                else_body: vec![make_bool_assertion("both")],
+                span: None,
+            },
+            ir_forge::types::CircuitNode::Let {
+                name: "x".into(),
+                value: CircuitExpr::Const(fc(1)),
+                span: None,
+            },
+            ir_forge::types::CircuitNode::Let {
+                name: "x".into(),
+                value: CircuitExpr::Input("wide".into()),
+                span: None,
+            },
+        ],
+        capture_arrays: vec![],
+        component_bodies: Default::default(),
+    };
+    let scanned = scan_bool_constraints(&prove_ir);
+    assert!(
+        !scanned.contains_key("only_then"),
+        "bool constraint in only one If branch must not be trusted"
+    );
+    assert_eq!(scanned.get("both").copied(), Some(BitWidth::Exact(1)));
+
+    let propagated = propagate_let_widths(&prove_ir, scanned);
+    assert!(
+        !propagated.contains_key("x"),
+        "reassignment to Field-width expr must evict stale narrow width"
+    );
+}

@@ -71,4 +71,18 @@ impl<F: FieldBackend> SlotEnv<F> {
         }
         out
     }
+
+    /// Fast `FxHashMap` counterpart of [`Self::materialize`] for internal
+    /// callers (`cli` R1CS witness fill) that do not need SipHash DoS
+    /// protection on multi-million-entry compiler-generated signal maps.
+    pub fn materialize_fx(self) -> FxHashMap<String, FieldElement<F>> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.values.len(), Default::default());
+        let values = self.values;
+        for (name, slot) in self.slots {
+            if let Some(val) = values[slot as usize] {
+                out.insert(name, val);
+            }
+        }
+        out
+    }
 }

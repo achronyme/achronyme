@@ -273,6 +273,30 @@ impl<F: FieldBackend> Instruction<F> {
         )
     }
 
+    /// Returns true if eliminating an unused occurrence of this instruction
+    /// is guaranteed to preserve circuit satisfiability.
+    ///
+    /// Only total, unconstrained arithmetic / equality / hash instructions
+    /// may be dropped when their result is unused. Instructions with explicit
+    /// side effects OR implicit operand constraints (`Div` enforces `rhs != 0`,
+    /// `Mux`/`Not`/`And`/`Or` enforce boolean operands, `IsLt`/`IsLe`/
+    /// `IsLtBounded`/`IsLeBounded`/`IntDiv`/`IntMod` enforce range or
+    /// non-zero divisor constraints) MUST be retained by DCE so an
+    /// unsatisfiable dead computation cannot silently become satisfiable.
+    pub fn is_dce_eliminable(&self) -> bool {
+        matches!(
+            self,
+            Instruction::Const { .. }
+                | Instruction::Add { .. }
+                | Instruction::Sub { .. }
+                | Instruction::Mul { .. }
+                | Instruction::Neg { .. }
+                | Instruction::IsEq { .. }
+                | Instruction::IsNeq { .. }
+                | Instruction::PoseidonHash { .. }
+        )
+    }
+
     /// Returns the SSA variables used (read) by this instruction.
     pub fn operands(&self) -> Vec<SsaVar> {
         match self {

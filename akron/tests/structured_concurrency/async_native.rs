@@ -209,16 +209,26 @@ fn blocking_pool_applies_backpressure_when_workers_and_queue_are_full() {
     let _pool_guard = lock_async_pool_test();
     BACKPRESSURE_RELEASE_JOBS.store(false, Ordering::Release);
     BACKPRESSURE_ACTIVE_JOBS.store(0, Ordering::Release);
+    let interpret_done = std::sync::Arc::new(AtomicBool::new(false));
+    let interpret_done_releaser = std::sync::Arc::clone(&interpret_done);
     let spawns = (0..80)
         .map(|_| "spawn gated()")
         .collect::<Vec<_>>()
         .join("; ");
     let source = format!("concurrent {{ {spawns} }}");
     let mut vm = loaded_async_vm(&source, "gated", start_backpressure_gated);
-    let releaser = std::thread::spawn(|| {
+    let releaser = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while BACKPRESSURE_ACTIVE_JOBS.load(Ordering::Acquire) < 4 {
-            assert!(Instant::now() < deadline, "blocking workers did not fill");
+        // On fast multi-core hosts, `vm.interpret()` may fill the bounded queue and
+        // return `ResourceLimitExceeded` before all 4 OS worker threads wake up and
+        // increment `BACKPRESSURE_ACTIVE_JOBS`. Release as soon as either all 4
+        // workers are active OR `vm.interpret()` has finished submitting/failing.
+        while BACKPRESSURE_ACTIVE_JOBS.load(Ordering::Acquire) < 4
+            && !interpret_done_releaser.load(Ordering::Acquire)
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -226,6 +236,8 @@ fn blocking_pool_applies_backpressure_when_workers_and_queue_are_full() {
     });
 
     let result = vm.interpret();
+    interpret_done.store(true, Ordering::Release);
+    BACKPRESSURE_RELEASE_JOBS.store(true, Ordering::Release);
     releaser.join().unwrap();
     let error = result.unwrap_err();
     assert!(

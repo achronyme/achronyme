@@ -245,7 +245,15 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         self.check_arity("int_div", 3, args.len(), span)?;
         let lhs = self.compile_expr(args[0])?;
         let rhs = self.compile_expr(args[1])?;
-        let max_bits = self.extract_const_u64(args[2], span)? as u32;
+        let max_bits_u64 = self.extract_const_u64(args[2], span)?;
+        let max_bits =
+            u32::try_from(max_bits_u64).map_err(|_| ProveIrError::UnsupportedOperation {
+                description: format!(
+                    "int_div max_bits {max_bits_u64} exceeds maximum ({})",
+                    u32::MAX
+                ),
+                span: to_span(span),
+            })?;
         Ok(CircuitExpr::IntDiv {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
@@ -261,7 +269,15 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         self.check_arity("int_mod", 3, args.len(), span)?;
         let lhs = self.compile_expr(args[0])?;
         let rhs = self.compile_expr(args[1])?;
-        let max_bits = self.extract_const_u64(args[2], span)? as u32;
+        let max_bits_u64 = self.extract_const_u64(args[2], span)?;
+        let max_bits =
+            u32::try_from(max_bits_u64).map_err(|_| ProveIrError::UnsupportedOperation {
+                description: format!(
+                    "int_mod max_bits {max_bits_u64} exceeds maximum ({})",
+                    u32::MAX
+                ),
+                span: to_span(span),
+            })?;
         Ok(CircuitExpr::IntMod {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),

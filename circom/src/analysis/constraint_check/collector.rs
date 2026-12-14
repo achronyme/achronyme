@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use diagnostics::Span;
+use rustc_hash::FxHashMap;
 
 use super::expr_helpers::{
     collect_signal_refs, expr_signal_degree, extract_signal_names, is_quadratic_safe,
@@ -21,6 +22,10 @@ pub(super) struct ConstraintCollector {
     pub(super) constrained_signals: HashSet<String>,
     /// Input/output signal declarations with their spans (for W101).
     pub(super) declared_signals: HashMap<String, (SignalType, Span)>,
+    /// Incrementally maintained set of declared signal names (mirrors
+    /// `declared_signals.keys()` so `===` / `<==` degree checks don't clone
+    /// every signal name on every constraint statement).
+    declared_signal_names: HashSet<String>,
     /// All signal assignments (name → list of spans) for E101 double-assignment detection.
     pub(super) signal_assignments: HashMap<String, Vec<Span>>,
     /// `<--` assignments where the RHS is quadratic-safe (W102).
@@ -46,6 +51,7 @@ impl ConstraintCollector {
             unconstrained_assigns: HashMap::new(),
             constrained_signals: HashSet::new(),
             declared_signals: HashMap::new(),
+            declared_signal_names: HashSet::new(),
             signal_assignments: HashMap::new(),
             quadratic_safe_hints: Vec::new(),
             non_quadratic_constraints: Vec::new(),
@@ -94,37 +100,59 @@ impl ConstraintCollector {
     /// fans the same signal across both arms in practice) clears
     /// cleanly; the asymmetric case is a known niche under-approximation.
     pub(super) fn expand_var_refs(&mut self) {
-        // 1. Close var_signal_deps transitively.
-        loop {
-            let mut changed = false;
-            let snapshot: Vec<(String, HashSet<String>)> = self
-                .var_signal_deps
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (var_name, deps) in &snapshot {
-                let mut additions: HashSet<String> = HashSet::new();
+        // 1. Close var_signal_deps transitively via reverse-dependency worklist
+        //    instead of cloning the full map on every fixpoint iteration.
+        let mut reverse_deps: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut worklist: Vec<String> = Vec::new();
+        let mut in_worklist: HashSet<String> = HashSet::new();
+        for (var_name, deps) in &self.var_signal_deps {
+            for dep in deps {
+                if self.var_names.contains(dep) && self.var_signal_deps.contains_key(dep) {
+                    reverse_deps
+                        .entry(dep.clone())
+                        .or_default()
+                        .push(var_name.clone());
+                    if in_worklist.insert(var_name.clone()) {
+                        worklist.push(var_name.clone());
+                    }
+                }
+            }
+        }
+        while let Some(var_name) = worklist.pop() {
+            in_worklist.remove(&var_name);
+            let mut additions: Vec<String> = Vec::new();
+            if let Some(deps) = self.var_signal_deps.get(&var_name) {
                 for dep in deps {
                     if self.var_names.contains(dep) {
                         if let Some(inner) = self.var_signal_deps.get(dep) {
                             for inner_dep in inner {
                                 if !deps.contains(inner_dep) {
-                                    additions.insert(inner_dep.clone());
+                                    additions.push(inner_dep.clone());
                                 }
                             }
                         }
                     }
                 }
-                if !additions.is_empty() {
-                    self.var_signal_deps
-                        .entry(var_name.clone())
-                        .or_default()
-                        .extend(additions);
-                    changed = true;
-                }
             }
-            if !changed {
-                break;
+            if !additions.is_empty() {
+                for added in &additions {
+                    if self.var_names.contains(added) && self.var_signal_deps.contains_key(added) {
+                        reverse_deps
+                            .entry(added.clone())
+                            .or_default()
+                            .push(var_name.clone());
+                    }
+                }
+                if let Some(entry) = self.var_signal_deps.get_mut(&var_name) {
+                    entry.extend(additions);
+                }
+                if let Some(parents) = reverse_deps.get(&var_name) {
+                    for parent in parents {
+                        if in_worklist.insert(parent.clone()) {
+                            worklist.push(parent.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -203,9 +231,8 @@ impl ConstraintCollector {
                 collect_signal_refs(lhs, &mut self.constrained_signals);
                 collect_signal_refs(rhs, &mut self.constrained_signals);
                 // E102: check that constraint degree ≤ 2
-                let signal_set: HashSet<String> = self.declared_signals.keys().cloned().collect();
-                let degree =
-                    expr_signal_degree(lhs, &signal_set).max(expr_signal_degree(rhs, &signal_set));
+                let degree = expr_signal_degree(lhs, &self.declared_signal_names)
+                    .max(expr_signal_degree(rhs, &self.declared_signal_names));
                 if degree > 2 {
                     self.non_quadratic_constraints.push((span.clone(), degree));
                 }
@@ -228,8 +255,7 @@ impl ConstraintCollector {
                         .push(span.clone());
                 }
                 // E102: check that constraint degree ≤ 2
-                let signal_set: HashSet<String> = self.declared_signals.keys().cloned().collect();
-                let degree = expr_signal_degree(value, &signal_set);
+                let degree = expr_signal_degree(value, &self.declared_signal_names);
                 if degree > 2 {
                     self.non_quadratic_constraints.push((span.clone(), degree));
                 }
@@ -266,6 +292,7 @@ impl ConstraintCollector {
                 collect_signal_refs(value, &mut self.constrained_signals);
                 // Track the signal declaration
                 for decl in declarations {
+                    self.declared_signal_names.insert(decl.name.clone());
                     self.declared_signals
                         .entry(decl.name.clone())
                         .or_insert((*signal_type, span.clone()));
@@ -276,8 +303,7 @@ impl ConstraintCollector {
                         .push(span.clone());
                 }
                 // E102: check that constraint degree ≤ 2
-                let signal_set: HashSet<String> = self.declared_signals.keys().cloned().collect();
-                let degree = expr_signal_degree(value, &signal_set);
+                let degree = expr_signal_degree(value, &self.declared_signal_names);
                 if degree > 2 {
                     self.non_quadratic_constraints.push((span.clone(), degree));
                 }
@@ -291,6 +317,7 @@ impl ConstraintCollector {
             } => {
                 // `signal c <-- expr` — unconstrained inline init
                 for decl in declarations {
+                    self.declared_signal_names.insert(decl.name.clone());
                     self.declared_signals
                         .entry(decl.name.clone())
                         .or_insert((*signal_type, span.clone()));
@@ -318,6 +345,7 @@ impl ConstraintCollector {
             } => {
                 // Track all signal declarations for W101
                 for decl in declarations {
+                    self.declared_signal_names.insert(decl.name.clone());
                     self.declared_signals
                         .entry(decl.name.clone())
                         .or_insert((*signal_type, span.clone()));

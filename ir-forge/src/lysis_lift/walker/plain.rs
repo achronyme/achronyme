@@ -118,12 +118,16 @@ impl<F: FieldBackend> Walker<F> {
                 }
             }
 
-            // ---------- boolean / logic — desugared to arithmetic.
-            //            The operands are assumed boolean (0 or 1) by
-            //            the upstream circuit; Lysis doesn't re-check.
+            // ---------- boolean / logic — desugared to arithmetic with
+            //            explicit 1-bit range checks so operands are
+            //            soundly constrained to {0, 1}.
             Instruction::Not { result, operand } => {
                 let one = self.one()?;
                 let x = self.resolve(*operand)?;
+                self.push_op(Opcode::EmitRangeCheck {
+                    var: x,
+                    max_bits: 1,
+                });
                 let dst = self.allocator.alloc()?;
                 self.push_op(Opcode::EmitSub {
                     dst,
@@ -134,6 +138,14 @@ impl<F: FieldBackend> Walker<F> {
             }
             Instruction::And { result, lhs, rhs } => {
                 let (l, r) = self.bin(*lhs, *rhs)?;
+                self.push_op(Opcode::EmitRangeCheck {
+                    var: l,
+                    max_bits: 1,
+                });
+                self.push_op(Opcode::EmitRangeCheck {
+                    var: r,
+                    max_bits: 1,
+                });
                 let dst = self.allocator.alloc()?;
                 self.push_op(Opcode::EmitMul {
                     dst,
@@ -145,6 +157,14 @@ impl<F: FieldBackend> Walker<F> {
             Instruction::Or { result, lhs, rhs } => {
                 // x OR y = x + y - x*y (for booleans).
                 let (l, r) = self.bin(*lhs, *rhs)?;
+                self.push_op(Opcode::EmitRangeCheck {
+                    var: l,
+                    max_bits: 1,
+                });
+                self.push_op(Opcode::EmitRangeCheck {
+                    var: r,
+                    max_bits: 1,
+                });
                 let sum = self.allocator.alloc()?;
                 self.push_op(Opcode::EmitAdd {
                     dst: sum,

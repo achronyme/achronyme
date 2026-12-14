@@ -20,26 +20,27 @@
 //! processing.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use memory::FieldBackend;
 
-use super::flatten::resolve_cycles;
+use super::flatten::{resolve_cycles, SubKeyFilter};
 use super::linear_combine::{
     linear_constraint_combined, linear_constraint_combined_profiled, CombineProfile,
 };
 use super::predicates::{
-    compute_variable_frequency_sparse, count_nonlinear_constraints, lc_fingerprint,
-    retain_nontrivial_constraints,
+    compute_variable_frequency_sparse, count_nonlinear_constraints, retain_nontrivial_constraints,
 };
 use super::substitution::{
-    apply_substitution_in_place, apply_substitution_to_constraint_in_place,
-    solve_for_variable_simplified, solve_for_variable_simplified_profiled, InvCache, SolveProfile,
+    apply_substitution_in_place_filtered, apply_substitution_to_constraint_in_place_filtered,
+    solve_for_variable_simplified_profiled, solve_for_variable_simplified_with_extra, InvCache,
+    SolveProfile,
 };
 use super::timing::O1Timings;
-use super::types::{R1CSOptimizeResult, SubstitutionMap};
+use super::types::{ProtectedSet, R1CSOptimizeResult, SubstitutionMap, WireSet};
 use crate::r1cs::{Constraint, LinearCombination};
 
 const PARALLEL_DEDUP_THRESHOLD: usize = 512;
@@ -210,11 +211,25 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
     num_pub_inputs: usize,
     extra_protected: &HashSet<usize>,
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
+    let base = ProtectedSet::new(num_pub_inputs, extra_protected);
+    optimize_linear_with_protected_set(constraints, num_pub_inputs, &base)
+}
+
+/// Zero-clone inner driver for [`optimize_linear_with_protected`] that borrows
+/// the caller's outer [`WireSet`] by reference and tracks only wires eliminated
+/// within this call in a local `FxHashSet`.
+pub(super) fn optimize_linear_with_protected_set<F: FieldBackend, P: WireSet>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+    base_protected: &P,
+) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
     let constraints_before = constraints.len();
 
-    // Protected: ONE (0) + public inputs (1..=num_pub_inputs) + extra
-    let mut protected: HashSet<usize> = (0..=num_pub_inputs).collect();
-    protected.extend(extra_protected);
+    // Local claimed set: public inputs (when `num_pub_inputs > 0` and caller
+    // didn't already put them in `base_protected`) plus every wire eliminated
+    // in any round of THIS call. `base_protected` is queried by immutable ref
+    // with zero cloning.
+    let mut claimed: FxHashSet<usize> = (0..=num_pub_inputs).collect();
 
     let mut all_subs: SubstitutionMap<F> = FxHashMap::default();
     let mut rounds = 0usize;
@@ -242,22 +257,12 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
         let mut remove_mask = vec![false; constraints.len()];
         let mut linear_eliminated = 0usize;
 
-        // Also protect variables already substituted in previous rounds
-        let mut round_protected = protected.clone();
-        for var_idx in all_subs.keys() {
-            round_protected.insert(*var_idx);
-        }
-
         // Count non-linear constraints before this round (for instrumentation)
         let nonlinear_before = timings.time(1, || count_nonlinear_constraints(constraints));
 
-        // `round_protected` is mutated in place as new substitutions are
-        // claimed: once a variable is chosen this round, no later constraint
-        // may solve for it again. Cloning the set per iteration (and
-        // re-inserting `round_subs.keys()` each time) made the loop quadratic
-        // in the number of claimed variables — for circuits like
-        // EscalarMulAny(254) where ~3 000 vars are eliminated in a single
-        // round, that dominated O1 runtime.
+        // `claimed` is mutated in place as new substitutions are claimed: once
+        // a variable is chosen in any round, no later constraint may solve for
+        // it again.
         timings.time(2, || {
             if let Some(stats) = scan_stats.as_mut() {
                 stats.record_round_rows(constraints.len());
@@ -266,12 +271,13 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
                         stats.record_linear_candidate(candidate.profile, &candidate.combined);
                         if let Some((var, expr, profile)) = solve_for_variable_simplified_profiled(
                             &candidate.combined,
-                            &round_protected,
+                            base_protected,
+                            Some(&claimed),
                             &var_freq,
                             &mut inv_cache,
                         ) {
                             stats.record_solved_profile(profile);
-                            round_protected.insert(var.index());
+                            claimed.insert(var.index());
                             round_subs.insert(var.index(), expr);
                             remove_mask[idx] = true;
                             linear_eliminated += 1;
@@ -281,13 +287,14 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
             } else {
                 for (idx, constraint) in constraints.iter().enumerate() {
                     if let Some(combined) = linear_constraint_combined(constraint) {
-                        if let Some((var, expr)) = solve_for_variable_simplified(
+                        if let Some((var, expr)) = solve_for_variable_simplified_with_extra(
                             &combined,
-                            &round_protected,
+                            base_protected,
+                            Some(&claimed),
                             &var_freq,
                             &mut inv_cache,
                         ) {
-                            round_protected.insert(var.index());
+                            claimed.insert(var.index());
                             round_subs.insert(var.index(), expr);
                             remove_mask[idx] = true;
                             linear_eliminated += 1;
@@ -306,6 +313,7 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
         // the survivors. Two-cursor compaction over the existing Vec so
         // we avoid allocating a fresh Vec<Constraint> per round.
         let n = constraints.len();
+        let round_filter = SubKeyFilter::from_subs(&round_subs);
         if n >= PARALLEL_GREEDY_SUBSTITUTION_THRESHOLD {
             timings.time(3, || {
                 constraints
@@ -313,7 +321,11 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
                     .zip(remove_mask.par_iter())
                     .for_each(|(constraint, remove)| {
                         if !*remove {
-                            apply_substitution_to_constraint_in_place(constraint, &round_subs);
+                            apply_substitution_to_constraint_in_place_filtered(
+                                constraint,
+                                &round_subs,
+                                &round_filter,
+                            );
                         }
                     });
             });
@@ -329,7 +341,11 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
                     constraints.swap(write, read);
                 }
                 if n < PARALLEL_GREEDY_SUBSTITUTION_THRESHOLD {
-                    apply_substitution_to_constraint_in_place(&mut constraints[write], &round_subs);
+                    apply_substitution_to_constraint_in_place_filtered(
+                        &mut constraints[write],
+                        &round_subs,
+                        &round_filter,
+                    );
                 }
                 write += 1;
             }
@@ -350,10 +366,21 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
         // expressions in place. Avoids the prior allocation of a fresh
         // LC per substitution-map entry per round.
         timings.time(7, || {
-            for expr in all_subs.values_mut() {
-                apply_substitution_in_place(expr, &round_subs);
+            if all_subs.is_empty() {
+                all_subs = round_subs;
+            } else {
+                if all_subs.len() >= 4096 {
+                    all_subs.par_iter_mut().for_each(|(_, expr)| {
+                        apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
+                    });
+                } else {
+                    for expr in all_subs.values_mut() {
+                        apply_substitution_in_place_filtered(expr, &round_subs, &round_filter);
+                    }
+                }
+                all_subs.reserve(round_subs.len());
+                all_subs.extend(round_subs);
             }
-            all_subs.extend(round_subs);
         });
     }
 
@@ -423,45 +450,171 @@ pub(super) fn optimize_linear_with_protected<F: FieldBackend>(
     (all_subs, result)
 }
 
-/// Remove duplicate constraints (same A, B, C after simplification).
-/// Also removes commuted duplicates (A*B=C == B*A=C).
+/// Remove duplicate constraints (same A, B, C after simplification), preserving
+/// deterministic first-seen order. Also removes commuted duplicates
+/// (`A*B=C == B*A=C`).
+///
+/// Uses canonical 64-bit hashes over internal canonical field representations
+/// (avoiding millions of Montgomery reductions and per-constraint `Vec<u8>`
+/// allocations), followed by exact canonical term equality checks on hash
+/// matches so hash collisions can never drop distinct constraints.
 pub(super) fn deduplicate_constraints<F: FieldBackend>(constraints: &mut Vec<Constraint<F>>) {
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(constraints.len());
-    if constraints.len() >= PARALLEL_DEDUP_THRESHOLD {
-        let keys: Vec<Vec<u8>> = constraints.par_iter().map(constraint_fingerprint).collect();
-        let mut write = 0usize;
-        for (read, key) in keys.into_iter().enumerate() {
-            if !seen.insert(key) {
-                continue;
-            }
-            if write != read {
-                constraints.swap(write, read);
-            }
-            write += 1;
-        }
-        constraints.truncate(write);
+    let n = constraints.len();
+    if n <= 1 {
         return;
     }
 
-    constraints.retain(|c| seen.insert(constraint_fingerprint(c)));
+    if n < PARALLEL_DEDUP_THRESHOLD {
+        let mut first_by_hash: FxHashMap<u64, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut overflow: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+        let mut keep = vec![true; n];
+        for idx in 0..n {
+            let h = constraint_hash64(&constraints[idx]);
+            if let Some(&first) = first_by_hash.get(&h) {
+                if constraints_canon_eq(&constraints[first], &constraints[idx]) {
+                    keep[idx] = false;
+                    continue;
+                }
+                let extras = overflow.entry(h).or_default();
+                if extras
+                    .iter()
+                    .any(|&prev| constraints_canon_eq(&constraints[prev], &constraints[idx]))
+                {
+                    keep[idx] = false;
+                } else {
+                    extras.push(idx);
+                }
+            } else {
+                first_by_hash.insert(h, idx);
+            }
+        }
+        compact_by_keep(constraints, &keep);
+        return;
+    }
+
+    const NUM_SHARDS: usize = 64;
+    let hashes: Vec<u64> = constraints.par_iter().map(constraint_hash64).collect();
+
+    // Bucket indices in ascending order so each shard keeps the earliest index
+    // of every equivalence class, matching sequential first-seen order exactly.
+    let mut shards: Vec<Vec<(u64, usize)>> = (0..NUM_SHARDS)
+        .map(|_| Vec::with_capacity(n / NUM_SHARDS + 16))
+        .collect();
+    for (idx, &h) in hashes.iter().enumerate() {
+        let shard = ((h >> 32) as usize) & (NUM_SHARDS - 1);
+        shards[shard].push((h, idx));
+    }
+    drop(hashes);
+
+    let constraints_ref: &[Constraint<F>] = constraints;
+    let dup_indices: Vec<usize> = shards
+        .into_par_iter()
+        .map(|shard| {
+            let mut dups = Vec::new();
+            let mut first_by_hash: FxHashMap<u64, usize> =
+                FxHashMap::with_capacity_and_hasher(shard.len(), Default::default());
+            let mut overflow: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+            for (h, idx) in shard {
+                if let Some(&first) = first_by_hash.get(&h) {
+                    if constraints_canon_eq(&constraints_ref[first], &constraints_ref[idx]) {
+                        dups.push(idx);
+                        continue;
+                    }
+                    let extras = overflow.entry(h).or_default();
+                    if extras.iter().any(|&prev| {
+                        constraints_canon_eq(&constraints_ref[prev], &constraints_ref[idx])
+                    }) {
+                        dups.push(idx);
+                    } else {
+                        extras.push(idx);
+                    }
+                } else {
+                    first_by_hash.insert(h, idx);
+                }
+            }
+            dups
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if dup_indices.is_empty() {
+        return;
+    }
+
+    let mut keep = vec![true; n];
+    for idx in dup_indices {
+        keep[idx] = false;
+    }
+    compact_by_keep(constraints, &keep);
 }
 
-fn constraint_fingerprint<F: FieldBackend>(constraint: &Constraint<F>) -> Vec<u8> {
-    let fa = lc_fingerprint(&constraint.a);
-    let fb = lc_fingerprint(&constraint.b);
-    let fc = lc_fingerprint(&constraint.c);
+fn compact_by_keep<F: FieldBackend>(constraints: &mut Vec<Constraint<F>>, keep: &[bool]) {
+    let mut write = 0usize;
+    for (read, &kept) in keep.iter().enumerate().take(constraints.len()) {
+        if !kept {
+            continue;
+        }
+        if write != read {
+            constraints.swap(write, read);
+        }
+        write += 1;
+    }
+    constraints.truncate(write);
+}
 
-    // Canonical key: sort A,B to handle commutativity (A*B=C == B*A=C).
-    // Length-prefix each section so no field-element byte value (e.g. 0xFF
-    // in Secp256r1) can collide with a section boundary.
-    let (fa, fb) = if fa <= fb { (fa, fb) } else { (fb, fa) };
+#[inline]
+fn lc_hash64<F: FieldBackend>(lc: &LinearCombination<F>) -> u64 {
+    let mut hasher = FxHasher::default();
+    if lc.is_simplified() {
+        let terms = lc.terms();
+        terms.len().hash(&mut hasher);
+        for (var, coeff) in terms {
+            var.index().hash(&mut hasher);
+            coeff.hash(&mut hasher);
+        }
+    } else {
+        let simplified = lc.simplify();
+        let terms = simplified.terms();
+        terms.len().hash(&mut hasher);
+        for (var, coeff) in terms {
+            var.index().hash(&mut hasher);
+            coeff.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
 
-    let mut key = Vec::with_capacity(fa.len() + fb.len() + fc.len() + 12);
-    key.extend_from_slice(&(fa.len() as u32).to_le_bytes());
-    key.extend_from_slice(&fa);
-    key.extend_from_slice(&(fb.len() as u32).to_le_bytes());
-    key.extend_from_slice(&fb);
-    key.extend_from_slice(&(fc.len() as u32).to_le_bytes());
-    key.extend_from_slice(&fc);
-    key
+#[inline]
+fn constraint_hash64<F: FieldBackend>(c: &Constraint<F>) -> u64 {
+    let ha = lc_hash64(&c.a);
+    let hb = lc_hash64(&c.b);
+    let hc = lc_hash64(&c.c);
+    let (h1, h2) = if ha <= hb { (ha, hb) } else { (hb, ha) };
+    let mut hasher = FxHasher::default();
+    h1.hash(&mut hasher);
+    h2.hash(&mut hasher);
+    hc.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+fn lc_canon_eq<F: FieldBackend>(a: &LinearCombination<F>, b: &LinearCombination<F>) -> bool {
+    match (a.is_simplified(), b.is_simplified()) {
+        (true, true) => a.terms() == b.terms(),
+        (true, false) => a.terms() == b.simplify().terms(),
+        (false, true) => a.simplify().terms() == b.terms(),
+        (false, false) => a.simplify().terms() == b.simplify().terms(),
+    }
+}
+
+#[inline]
+fn constraints_canon_eq<F: FieldBackend>(c1: &Constraint<F>, c2: &Constraint<F>) -> bool {
+    if !lc_canon_eq(&c1.c, &c2.c) {
+        return false;
+    }
+    (lc_canon_eq(&c1.a, &c2.a) && lc_canon_eq(&c1.b, &c2.b))
+        || (lc_canon_eq(&c1.a, &c2.b) && lc_canon_eq(&c1.b, &c2.a))
 }

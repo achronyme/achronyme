@@ -43,6 +43,9 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             operand,
             num_bits,
         });
+        for &b in &bit_vars {
+            self.proven_bool.insert(b);
+        }
         Ok(bit_vars)
     }
 

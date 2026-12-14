@@ -30,7 +30,16 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     let arg_vals: Vec<&Expr> = args.iter().map(|a| &a.value).collect();
                     self.check_arity("decompose", 2, arg_vals.len(), span)?;
                     let compiled_value = self.compile_expr(arg_vals[0])?;
-                    let num_bits = self.extract_const_u64(arg_vals[1], span)? as u32;
+                    let num_bits_u64 = self.extract_const_u64(arg_vals[1], span)?;
+                    let num_bits = u32::try_from(num_bits_u64).map_err(|_| {
+                        ProveIrError::UnsupportedOperation {
+                            description: format!(
+                                "decompose bit count {num_bits_u64} exceeds maximum ({})",
+                                u32::MAX
+                            ),
+                            span: to_span(span),
+                        }
+                    })?;
 
                     let elem_names: Vec<String> =
                         (0..num_bits).map(|i| format!("{name}_{i}")).collect();

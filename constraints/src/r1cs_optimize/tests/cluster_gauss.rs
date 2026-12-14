@@ -23,7 +23,7 @@ fn cluster_gauss_singleton_no_substitution() {
     let var_freq = compute_variable_frequency(&constraints);
 
     let mut inv_cache = rustc_hash::FxHashMap::default();
-    let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr>(
+    let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr, _>(
         &constraints,
         &protected,
         &var_freq,
@@ -68,7 +68,7 @@ fn cluster_gauss_chain_match_greedy() {
     let mut inv_cache = rustc_hash::FxHashMap::default();
     for cluster in &clusters {
         let cluster_cons: Vec<_> = cluster.iter().map(|i| constraints[*i].clone()).collect();
-        let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr>(
+        let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr, _>(
             &cluster_cons,
             &protected,
             &var_freq,
@@ -446,7 +446,7 @@ fn cluster_gauss_high_degree_variable() {
         .map(|i| constraints[*i].clone())
         .collect();
     let mut inv_cache = rustc_hash::FxHashMap::default();
-    let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr>(
+    let (subs, residual) = solve_cluster_linear::<memory::Bn254Fr, _>(
         &cluster_cons,
         &protected,
         &var_freq,

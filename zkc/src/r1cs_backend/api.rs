@@ -324,11 +324,19 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// op present — eliminated or not — with the substitution fixup
     /// applied only after the full replay.
     fn install_finalize_substitutions(&mut self, finalize_subs: SubstitutionMap<F>) {
+        // Compose any incremental-collapse substitutions first, then any prior
+        // `self.substitution_map` (e.g., `optimize_r1cs()` followed by `optimize_r1cs_o2()`).
         let subs = match self.cs.take_collapse_substitution_map() {
             Some(collapse_subs) => {
                 constraints::r1cs_optimize::compose_substitution_maps(collapse_subs, &finalize_subs)
             }
             None => finalize_subs,
+        };
+        let subs = match self.substitution_map.take() {
+            Some(prev_subs) => {
+                constraints::r1cs_optimize::compose_substitution_maps(prev_subs, &subs)
+            }
+            None => subs,
         };
 
         if !subs.is_empty() {

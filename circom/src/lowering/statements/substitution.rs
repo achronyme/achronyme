@@ -144,7 +144,10 @@ pub(super) fn lower_substitution<'a>(
             maybe_trigger_inline(target, nodes, ctx, pending, span, env, Some(&lowered_ref))?;
         }
 
-        // `target <-- expr` → WitnessHint or WitnessHintIndexed
+        // `target <-- expr` → WitnessHint or WitnessHintIndexed.
+        // Never insert into `env.known_constants` or `const_wired`: `<--`
+        // emits zero constraints, so a malicious prover may supply any
+        // witness value regardless of the hint expression.
         AssignOp::SignalAssign => {
             let assign_target = extract_assign_target_ctx(target, ctx, env).ok_or_else(|| {
                 LoweringError::new(
@@ -154,13 +157,8 @@ pub(super) fn lower_substitution<'a>(
                 )
             })?;
             let lowered = lower_expr(value, env, ctx)?;
-            let lowered_ref = lowered.clone();
             match assign_target {
                 AssignTarget::Scalar(name) => {
-                    // Track constant witness for intra-template propagation
-                    if let Some(fc) = super::super::const_fold::try_fold_const(&lowered) {
-                        env.known_constants.insert(name.clone(), fc);
-                    }
                     nodes.push(CircuitNode::WitnessHint {
                         name,
                         hint: lowered,
@@ -169,18 +167,6 @@ pub(super) fn lower_substitution<'a>(
                 }
                 AssignTarget::Indexed { array, index } => {
                     let idx_expr = lower_expr(&index, env, ctx)?;
-                    // Track constant indexed witness for intra-template propagation
-                    if let (Some(idx_fc), Some(val_fc)) = (
-                        super::super::const_fold::try_fold_const(&idx_expr),
-                        super::super::const_fold::try_fold_const(&lowered),
-                    ) {
-                        if let Some(idx) = idx_fc.to_u64() {
-                            env.known_constants.insert(format!("{array}_{idx}"), val_fc);
-                            propagate_indexed_const_to_pending(
-                                target, idx, val_fc, env, ctx, pending,
-                            );
-                        }
-                    }
                     nodes.push(CircuitNode::WitnessHintIndexed {
                         array,
                         index: idx_expr,
@@ -198,7 +184,7 @@ pub(super) fn lower_substitution<'a>(
                     });
                 }
             }
-            maybe_trigger_inline(target, nodes, ctx, pending, span, env, Some(&lowered_ref))?;
+            maybe_trigger_inline(target, nodes, ctx, pending, span, env, None)?;
         }
 
         // RConstraintAssign (==>) and RSignalAssign (-->) are desugared

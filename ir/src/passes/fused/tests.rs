@@ -118,6 +118,15 @@ fn assert_parity(
         s.bit_pattern_booleans, ref_stats.bit_pattern_booleans,
         "bp booleans"
     );
+    if let Some(fused_bools) = &outcome.proven_booleans {
+        let ref_bools = crate::passes::bool_prop::compute_proven_boolean_dense(&ref_program);
+        let fused_vec: Vec<_> = fused_bools.iter().collect();
+        let ref_vec: Vec<_> = ref_bools.iter().collect();
+        assert_eq!(
+            fused_vec, ref_vec,
+            "fused proven_booleans diverged from compute_proven_boolean_dense"
+        );
+    }
     outcome.stats
 }
 
@@ -515,4 +524,61 @@ fn soundness_guards_const_fold_and_bound_cap_parity() {
     assert_eq!(stats.bound_inference.rewritten, 0);
     assert_eq!(stats.bound_inference.unbounded.len(), 1);
     assert_eq!(stats.const_fold_converted, 2); // only and_b and mux_b fold
+}
+
+#[test]
+fn dce_retains_unused_constraint_bearing_ops_parity() {
+    // Unused Div / Mux / IsLt / IntDiv must survive in BOTH reference and fused DCE.
+    let stats = assert_parity(
+        |sink| {
+            let x = input(sink, "x");
+            let c0 = konst(sink, 0);
+            let c2 = konst(sink, 2);
+            let _div = sink.intern_pure(InstructionKind::Div {
+                result: NodeId::PLACEHOLDER,
+                lhs: x,
+                rhs: c0,
+            });
+            let _mux = sink.intern_pure(InstructionKind::Mux {
+                result: NodeId::PLACEHOLDER,
+                cond: c2,
+                if_true: x,
+                if_false: c0,
+            });
+            let _lt = sink.intern_pure(InstructionKind::IsLt {
+                result: NodeId::PLACEHOLDER,
+                lhs: x,
+                rhs: c2,
+            });
+            let _dead_add = sink.intern_pure(InstructionKind::Add {
+                result: NodeId::PLACEHOLDER,
+                lhs: x,
+                rhs: c2,
+            });
+        },
+        false,
+    );
+    // Only the unconstrained unused Add is eliminated; Div, Mux, IsLt stay live.
+    assert_eq!(stats.dce_eliminated, 1);
+}
+
+#[test]
+fn used_tautological_assert_eq_falls_back_with_parity() {
+    // A tautological AssertEq(x, x) whose result is read downstream must
+    // survive in both pipelines (fused poisons and delegates to reference).
+    assert_parity(
+        |sink| {
+            let x = input(sink, "x");
+            let c1 = konst(sink, 1);
+            let taut = sink.fresh_id();
+            sink.emit_effect(InstructionKind::AssertEq {
+                result: taut,
+                lhs: x,
+                rhs: x,
+                message: None,
+            });
+            assert_eq_effect(sink, taut, c1);
+        },
+        true,
+    );
 }

@@ -106,7 +106,7 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
     /// Pad lookup tables and finalize `num_rows`. Called once per
     /// `compile_ir` after every instruction has been emitted.
     fn finalize_lookup_tables(&mut self) {
-        let mut final_rows = self.current_row;
+        let mut final_rows = self.current_row.max(self.instance_row);
         for table in &self.system.lookup_tables {
             final_rows = final_rows.max(table.values.len());
         }

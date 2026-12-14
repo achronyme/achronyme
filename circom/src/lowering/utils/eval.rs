@@ -245,7 +245,7 @@ pub fn eval_expr<L: VarLookup>(
         Expr::UnaryOp { op, operand, .. } => {
             let val = eval_expr(operand, vars, arrays, functions, depth)?;
             match op {
-                ast::UnaryOp::Neg => Some(val.neg()),
+                ast::UnaryOp::Neg => Some(val.field_neg()),
                 ast::UnaryOp::Not => Some(if val.is_zero() {
                     BigVal::ONE
                 } else {
@@ -314,8 +314,16 @@ fn eval_binop(l: BigVal, op: ast::BinOp, r: BigVal) -> Option<BigVal> {
             }
             Some(l.pow(exp as u32))
         }
-        ast::BinOp::Eq => Some(if l == r { BigVal::ONE } else { BigVal::ZERO }),
-        ast::BinOp::Neq => Some(if l != r { BigVal::ONE } else { BigVal::ZERO }),
+        ast::BinOp::Eq => Some(if l.to_field_canonical() == r.to_field_canonical() {
+            BigVal::ONE
+        } else {
+            BigVal::ZERO
+        }),
+        ast::BinOp::Neq => Some(if l.to_field_canonical() != r.to_field_canonical() {
+            BigVal::ONE
+        } else {
+            BigVal::ZERO
+        }),
         ast::BinOp::Lt => Some(if l.cmp_field_signed(r) == Ordering::Less {
             BigVal::ONE
         } else {
@@ -362,10 +370,11 @@ fn eval_binop(l: BigVal, op: ast::BinOp, r: BigVal) -> Option<BigVal> {
 
 fn apply_compound_op(current: BigVal, op: CompoundOp, rhs: BigVal) -> Option<BigVal> {
     match op {
-        CompoundOp::Add => Some(current.add(rhs)),
-        CompoundOp::Sub => Some(current.sub(rhs)),
-        CompoundOp::Mul => Some(current.mul(rhs)),
-        CompoundOp::Div | CompoundOp::IntDiv => current.div(rhs),
+        CompoundOp::Add => Some(current.field_add(rhs)),
+        CompoundOp::Sub => Some(current.field_sub(rhs)),
+        CompoundOp::Mul => Some(current.field_mul(rhs)),
+        CompoundOp::Div => current.field_div(rhs),
+        CompoundOp::IntDiv => current.div(rhs),
         CompoundOp::Mod => current.rem(rhs),
         CompoundOp::Pow => {
             let exp = rhs.to_u64()?;

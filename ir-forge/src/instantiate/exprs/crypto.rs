@@ -78,6 +78,10 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             operand,
             bits,
         });
+        if bits == 1 {
+            self.proven_bool.insert(operand);
+            self.proven_bool.insert(v);
+        }
         Ok(v)
     }
 
@@ -157,6 +161,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             rhs: root_var,
             message: None,
         });
-        Ok(v)
+        // Return Const(1) rather than AssertEq.result: Lysis does not bind
+        // AssertEq results to registers, and DCE may drop tautological asserts.
+        Ok(self.emit_const(FieldElement::<F>::one()))
     }
 }

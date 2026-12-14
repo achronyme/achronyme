@@ -161,7 +161,13 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     // var snapshot. For non-mixed strategies it stays empty — that path
     // drives `env.known_constants` directly and never consults `cte`.
     let mut cte = if is_mixed {
-        CompileTimeEnv::from_constants(&ctx.param_values, &env.known_constants)
+        let mut env_cte = CompileTimeEnv::from_constants(&ctx.param_values, &env.known_constants);
+        for (k, &fc) in &env.bound_const_vars {
+            if !env_cte.contains(k) {
+                env_cte.insert(k.clone(), BigVal::from_field_const(fc));
+            }
+        }
+        env_cte
     } else {
         CompileTimeEnv::new()
     };

@@ -493,3 +493,70 @@ fn rejects_symbolic_array_read_when_index_not_const_foldable() {
         "got {err:?}"
     );
 }
+
+#[test]
+fn lazy_sym_slot_persists_across_per_iter_loop_rollback() {
+    // Regression: an unbound lazy slot synthesized on iter 0 via
+    // SymbolicIndexedEffect and read on iter 1 via SymbolicArrayRead
+    // (same slot `ssa(99)`) must NOT be wiped by `ssa_to_reg` rollback
+    // and re-synthesized as a second independent witness wire.
+    let body = vec![
+        plain(Instruction::Const {
+            result: ssa(1),
+            value: FieldElement::from_u64(42),
+        }),
+        ExtendedInstruction::LoopUnroll {
+            iter_var: ssa(2),
+            start: 0,
+            end: 2,
+            body: vec![
+                // Iter 0 and iter 1 both map to the same unbound slot ssa(99).
+                ExtendedInstruction::SymbolicIndexedEffect {
+                    kind: IndexedEffectKind::Let,
+                    array_slots: vec![ssa(99), ssa(99)],
+                    index_var: ssa(2),
+                    value_var: Some(ssa(1)),
+                    span: None,
+                },
+                ExtendedInstruction::SymbolicArrayRead {
+                    result_var: ssa(10),
+                    array_slots: vec![ssa(99), ssa(99)],
+                    index_var: ssa(2),
+                    span: None,
+                },
+                plain(Instruction::AssertEq {
+                    result: ssa(11),
+                    lhs: ssa(10),
+                    rhs: ssa(1),
+                    message: None,
+                }),
+            ],
+        },
+        // Post-loop read of the same lazy slot also reuses the single
+        // synthesized wire via heap fault-in (and prevents uniform-loop
+        // template extraction from capturing the unbound slot).
+        plain(Instruction::AssertEq {
+            result: ssa(12),
+            lhs: ssa(99),
+            rhs: ssa(1),
+            message: None,
+        }),
+    ];
+    let out = run(&body);
+    let sym_inputs: Vec<_> = out
+        .iter()
+        .filter_map(|i| match i {
+            lysis::InstructionKind::Input { name, result, .. }
+                if name.starts_with("__lysis_sym_slot_") =>
+            {
+                Some((*result, name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sym_inputs.len(),
+        1,
+        "lazy slot ssa(99) must be synthesized ONCE across loop iterations, got {sym_inputs:?}"
+    );
+}

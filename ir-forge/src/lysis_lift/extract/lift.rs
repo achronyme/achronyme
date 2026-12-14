@@ -133,6 +133,27 @@ fn pad_to(bs: &FixedBitSet, len: usize) -> FixedBitSet {
     out
 }
 
+fn collect_symbolic_array_slots<F: FieldBackend>(
+    body: &[ExtendedInstruction<F>],
+    out: &mut HashSet<SsaVar>,
+) {
+    for inst in body {
+        match inst {
+            ExtendedInstruction::SymbolicArrayRead { array_slots, .. }
+            | ExtendedInstruction::SymbolicIndexedEffect { array_slots, .. } => {
+                out.extend(array_slots.iter().copied());
+            }
+            ExtendedInstruction::LoopUnroll { body: nested, .. }
+            | ExtendedInstruction::TemplateBody { body: nested, .. } => {
+                collect_symbolic_array_slots(nested, out);
+            }
+            ExtendedInstruction::Plain(_)
+            | ExtendedInstruction::TemplateCall { .. }
+            | ExtendedInstruction::SymbolicShift { .. } => {}
+        }
+    }
+}
+
 fn lift_one<F: FieldBackend>(
     inst: ExtendedInstruction<F>,
     registry: &mut TemplateRegistry<F>,
@@ -183,7 +204,13 @@ fn lift_one<F: FieldBackend>(
                         ExtendedInstruction::LoopUnroll { body, .. } => body.as_slice(),
                         _ => unreachable!("loop_unroll constructed above as LoopUnroll"),
                     };
-                    let body_defined = super::super::walker::collect_defined_ssa_vars(body_inner);
+                    let mut body_defined =
+                        super::super::walker::collect_defined_ssa_vars(body_inner);
+                    // Symbolic array ops may lazily synthesize unbound
+                    // `__lysis_sym_slot_*` witness wires on demand; treat
+                    // their `array_slots` as potentially loop-defined so an
+                    // escaping lazy slot isn't sealed inside a TemplateCall.
+                    collect_symbolic_array_slots(body_inner, &mut body_defined);
                     let intersects = body_defined.iter().any(|v| {
                         let idx = v.0 as usize;
                         idx < outer_refs.len() && outer_refs.contains(idx)

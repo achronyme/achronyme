@@ -151,15 +151,19 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         operand: &Expr,
         _span: &Span,
     ) -> Result<CircuitExpr, ProveIrError> {
-        // Double negation / double NOT cancellation: --x → x, !!x → x
-        if let Expr::UnaryOp {
-            op: inner_op,
-            operand: inner_operand,
-            ..
-        } = operand
-        {
-            if inner_op == op {
-                return self.compile_expr(inner_operand);
+        // Double negation cancellation: --x → x.
+        // Do NOT cancel !!x → x: `!x` constrains x ∈ {0, 1} in circuits,
+        // so stripping `!!` would silently drop boolean enforcement on `x`.
+        if matches!(op, UnaryOp::Neg) {
+            if let Expr::UnaryOp {
+                op: inner_op,
+                operand: inner_operand,
+                ..
+            } = operand
+            {
+                if inner_op == op {
+                    return self.compile_expr(inner_operand);
+                }
             }
         }
 

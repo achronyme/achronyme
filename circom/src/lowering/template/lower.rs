@@ -186,6 +186,16 @@ pub(crate) fn lower_template_with_ctx<'a>(
         env.strides.insert(name, strides);
     }
 
+    // Remove reassigned vars from `ctx.param_values` before body lowering so
+    // accumulators / mutated vars never read their initial precomputed value
+    // as a compile-time constant after being updated (signal strides above
+    // still see precomputed dims like `nBlocks`).
+    for name in &reassigned {
+        if !captures.contains_key(name) {
+            ctx.param_values.remove(name);
+        }
+    }
+
     // 3. Lower body statements
     let body = lower_stmts(&template.body.stmts, &mut env, ctx)?;
 

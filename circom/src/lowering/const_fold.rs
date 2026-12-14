@@ -39,9 +39,13 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
             match op {
                 CircuitUnaryOp::Neg => Some(FieldConst::from_field(val.neg())),
                 CircuitUnaryOp::Not => {
-                    // Boolean NOT: 1 - val
+                    // Boolean NOT: 1 - val, valid ONLY for val ∈ {0, 1}.
                     let one = FieldElement::<Bn254Fr>::one();
-                    Some(FieldConst::from_field(one.sub(&val)))
+                    if val.is_zero() || val == one {
+                        Some(FieldConst::from_field(one.sub(&val)))
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -109,17 +113,21 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
             Some(FieldConst::from_u64(l % r))
         }
 
-        // Mux with constant condition → select branch
+        // Mux with constant boolean condition → select branch.
+        // Non-boolean conditions (not 0 or 1) must NOT fold so the runtime
+        // Mux boolean check rejects them as UNSAT.
         CircuitExpr::Mux {
             cond,
             if_true,
             if_false,
         } => {
-            let c = try_fold_const(cond)?;
-            if !c.is_zero() {
+            let c = to_fe(try_fold_const(cond)?)?;
+            if c == FieldElement::<Bn254Fr>::one() {
                 try_fold_const(if_true)
-            } else {
+            } else if c.is_zero() {
                 try_fold_const(if_false)
+            } else {
+                None
             }
         }
 
@@ -130,6 +138,80 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
         CircuitExpr::LoopVar(_) => None,
 
         // Anything else (Var, Input, Capture, ArrayIndex, etc.) → not constant
+        _ => None,
+    }
+}
+
+/// Soundly extract a proven constant binding `var == val` from an emitted
+/// equality constraint `lhs === rhs`.
+///
+/// Only fires when the constraint itself mathematically forces a unique value
+/// for a leaf `CircuitExpr::Var(name)` in BN254 (e.g., `x === c`, `x * k === c`
+/// with `k != 0`, `x + k === c`, `x - k === c`, `k - x === c`, `-x === c`).
+/// Never trusts unconstrained `<--` hints: callers must ONLY invoke this
+/// alongside an actually emitted `CircuitNode::AssertEq { lhs, rhs }`.
+pub fn try_extract_linear_const_eq(
+    lhs: &CircuitExpr,
+    rhs: &CircuitExpr,
+) -> Option<(String, FieldConst)> {
+    extract_linear_one_way(lhs, rhs).or_else(|| extract_linear_one_way(rhs, lhs))
+}
+
+fn extract_linear_one_way(
+    expr_side: &CircuitExpr,
+    const_side: &CircuitExpr,
+) -> Option<(String, FieldConst)> {
+    let b = to_fe(try_fold_const(const_side)?)?;
+    match expr_side {
+        CircuitExpr::Var(name) => Some((name.clone(), FieldConst::from_field(b))),
+        CircuitExpr::UnaryOp {
+            op: CircuitUnaryOp::Neg,
+            operand,
+        } => {
+            if let CircuitExpr::Var(name) = operand.as_ref() {
+                Some((name.clone(), FieldConst::from_field(b.neg())))
+            } else {
+                None
+            }
+        }
+        CircuitExpr::BinOp { op, lhs, rhs } => match op {
+            CircuitBinOp::Mul => {
+                if let CircuitExpr::Var(name) = lhs.as_ref() {
+                    let k = to_fe(try_fold_const(rhs)?)?;
+                    let val = b.div(&k)?; // fails (None) if k == 0
+                    Some((name.clone(), FieldConst::from_field(val)))
+                } else if let CircuitExpr::Var(name) = rhs.as_ref() {
+                    let k = to_fe(try_fold_const(lhs)?)?;
+                    let val = b.div(&k)?; // fails (None) if k == 0
+                    Some((name.clone(), FieldConst::from_field(val)))
+                } else {
+                    None
+                }
+            }
+            CircuitBinOp::Add => {
+                if let CircuitExpr::Var(name) = lhs.as_ref() {
+                    let k = to_fe(try_fold_const(rhs)?)?;
+                    Some((name.clone(), FieldConst::from_field(b.sub(&k))))
+                } else if let CircuitExpr::Var(name) = rhs.as_ref() {
+                    let k = to_fe(try_fold_const(lhs)?)?;
+                    Some((name.clone(), FieldConst::from_field(b.sub(&k))))
+                } else {
+                    None
+                }
+            }
+            CircuitBinOp::Sub => {
+                if let CircuitExpr::Var(name) = lhs.as_ref() {
+                    let k = to_fe(try_fold_const(rhs)?)?;
+                    Some((name.clone(), FieldConst::from_field(b.add(&k))))
+                } else if let CircuitExpr::Var(name) = rhs.as_ref() {
+                    let k = to_fe(try_fold_const(lhs)?)?;
+                    Some((name.clone(), FieldConst::from_field(k.sub(&b))))
+                } else {
+                    None
+                }
+            }
+            CircuitBinOp::Div => None,
+        },
         _ => None,
     }
 }
@@ -367,5 +449,82 @@ mod tests {
         let fe = to_fe(result).unwrap();
         let two = FieldElement::<Bn254Fr>::from_u64(2);
         assert!(fe.add(&two).is_zero());
+    }
+
+    #[test]
+    fn fold_rejects_non_boolean_not_and_mux() {
+        let not_two = CircuitExpr::UnaryOp {
+            op: CircuitUnaryOp::Not,
+            operand: Box::new(c(2)),
+        };
+        assert_eq!(
+            try_fold_const(&not_two),
+            None,
+            "Not(2) must not fold — operand is not boolean"
+        );
+
+        let mux_two = CircuitExpr::Mux {
+            cond: Box::new(c(2)),
+            if_true: Box::new(c(10)),
+            if_false: Box::new(c(20)),
+        };
+        assert_eq!(
+            try_fold_const(&mux_two),
+            None,
+            "Mux(2, 10, 20) must not fold — condition is not boolean"
+        );
+    }
+
+    #[test]
+    fn circom_signal_assign_hint_does_not_leak_const_and_mismatched_const_eq_stays_unsat() {
+        // 1. `1 === 0` must NOT be dropped as "both const" — it must emit AssertEq(1, 0).
+        let src_unsat = r#"
+            pragma circom 2.0.0;
+            template Bad() {
+                signal input x;
+                signal output out;
+                out <== x;
+                1 === 0;
+            }
+            component main = Bad();
+        "#;
+        let compiled = crate::compile_to_prove_ir(src_unsat).expect("compile");
+        let has_assert = compiled
+            .prove_ir
+            .body
+            .iter()
+            .any(|n| matches!(n, ir_forge::types::CircuitNode::AssertEq { .. }));
+        assert!(
+            has_assert,
+            "mismatched constant constraint `1 === 0` must not be dropped"
+        );
+
+        // 2. Unconstrained `t <-- 5` must NOT fold `out <== t` into `Const(5)`.
+        let src_hint = r#"
+            pragma circom 2.0.0;
+            template HintOnly() {
+                signal input x;
+                signal t;
+                signal output out;
+                t <-- 5;
+                t * 0 === 0;
+                out <== t + x;
+            }
+            component main = HintOnly();
+        "#;
+        let compiled_hint = crate::compile_to_prove_ir(src_hint).expect("compile");
+        let out_let = compiled_hint.prove_ir.body.iter().find_map(|n| match n {
+            ir_forge::types::CircuitNode::Let { name, value, .. } if name == "out" => Some(value),
+            _ => None,
+        });
+        match out_let {
+            Some(CircuitExpr::BinOp { lhs, .. }) => {
+                assert!(
+                    matches!(lhs.as_ref(), CircuitExpr::Var(v) if v == "t"),
+                    "unconstrained `<--` hint must stay Var(\"t\"), not fold to Const(5); got {lhs:?}"
+                );
+            }
+            other => panic!("expected BinOp for `out <== t + x`, got {other:?}"),
+        }
     }
 }

@@ -8,13 +8,15 @@ use std::collections::HashSet;
 use memory::{FieldBackend, FieldElement};
 
 use super::dense::{ConstIndex, DefIndex, DenseVarSet};
-use crate::types::{Instruction, IrProgram, IrType, SsaVar};
+use crate::types::{Instruction, IrProgram, SsaVar};
 
 /// Forward pass that computes the set of SSA variables proven to be boolean
 /// (i.e., their value is always 0 or 1).
 ///
-/// Seeds: `Const(0)`, `Const(1)`, `IsEq`, `IsNeq`, `IsLt`, `IsLe` results,
-/// `Decompose` bit results, and any variable annotated as `Bool` via `program.var_types`.
+/// Seeds (strictly from emitted IR constraints, never from unverified metadata):
+/// `Const(0)`, `Const(1)`, `IsEq`, `IsNeq`, `IsLt`, `IsLe`, `IsLtBounded`,
+/// `IsLeBounded` results, `RangeCheck(_, 1)` operands & results, `Assert`
+/// operands & results, and `Decompose` bit results.
 ///
 /// Pattern detection:
 /// - `AssertEq(Mul(v, Sub(v, 1)), 0)`: Circom-style boolean enforcement `v*(v-1)=0`
@@ -26,15 +28,17 @@ use crate::types::{Instruction, IrProgram, IrType, SsaVar};
 /// - `Mux(_, t, f)`: if both branches are boolean, result is boolean
 ///
 /// ```
-/// use ir::types::{IrProgram, IrType, Instruction, SsaVar, Visibility};
+/// use ir::types::{IrProgram, Instruction, Visibility};
 /// use ir::passes::bool_prop::compute_proven_boolean;
 ///
 /// let mut prog: IrProgram = IrProgram::new();
 /// let v = prog.fresh_var();
 /// prog.push(Instruction::Input { result: v, name: "b".into(), visibility: Visibility::Witness });
-/// prog.set_type(v, IrType::Bool);
+/// let rc = prog.fresh_var();
+/// prog.push(Instruction::RangeCheck { result: rc, operand: v, bits: 1 });
 /// let booleans = compute_proven_boolean(&prog);
-/// assert!(booleans.contains(&v), "annotated Bool var should be in proven_boolean set");
+/// assert!(booleans.contains(&v), "1-bit range-checked var should be in proven_boolean set");
+/// assert!(booleans.contains(&rc), "RangeCheck(1) result should be in proven_boolean set");
 /// ```
 pub fn compute_proven_boolean<F: FieldBackend>(program: &IrProgram<F>) -> HashSet<SsaVar> {
     compute_proven_boolean_dense(program).iter().collect()
@@ -60,12 +64,10 @@ pub(crate) fn proven_boolean_dense<F: FieldBackend>(
 ) -> DenseVarSet {
     let mut booleans = DenseVarSet::with_capacity(program.next_var as usize);
 
-    // Seed from type annotations: any variable annotated as Bool is proven boolean
-    for (var, ty) in &program.var_types {
-        if *ty == IrType::Bool {
-            booleans.insert(*var);
-        }
-    }
+    // Do NOT seed from `program.var_types`: type annotations are non-enforcing
+    // metadata (and become stale after SSA renumbering in Lysis). Every typed
+    // `: Bool` input / let / return already emits `RangeCheck { bits: 1 }`,
+    // which unconditionally constrains the wire to {0, 1} below.
 
     for inst in &program.instructions {
         match inst {
@@ -107,8 +109,13 @@ pub(crate) fn proven_boolean_dense<F: FieldBackend>(
                     booleans.insert(*result);
                 }
             }
-            Instruction::RangeCheck { result, bits, .. } => {
+            Instruction::RangeCheck {
+                result,
+                operand,
+                bits,
+            } => {
                 if *bits == 1 {
+                    booleans.insert(*operand);
                     booleans.insert(*result);
                 }
             }

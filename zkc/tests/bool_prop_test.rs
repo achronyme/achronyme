@@ -211,9 +211,10 @@ assert(neg)
         with < without,
         "bool_prop should reduce constraints: without={without}, with={with}"
     );
-    // Verify: the Not(IsEq) result is also boolean, so Assert skips its check too
-    // Expected savings: Not skips 1 boolean check + Assert skips 1 boolean check = 2 saved
-    assert_eq!(without - with, 2, "expected 2 fewer constraints");
+    // Without bool_prop: 2 (IsEq) + 1 (Not bool) + 1 (Assert eq1; neg already bool_enforced) = 4
+    // With bool_prop: IsEq result is proven boolean, Not skips its check = 3
+    assert_eq!(without - with, 1, "expected 1 fewer constraint");
+    assert_eq!(with, 3, "expected 3 constraints with bool_prop");
 }
 
 #[test]
@@ -239,8 +240,10 @@ assert(both)
         with < without,
         "bool_prop should reduce constraints: without={without}, with={with}"
     );
-    // And skips 2 bool checks + Assert skips 1 = 3 saved
-    assert_eq!(without - with, 3, "expected 3 fewer constraints");
+    // Without bool_prop: 2 (IsEq) + 2 (IsEq) + 2 (And bool) + 1 (And mul) + 1 (Assert; both bool_enforced) = 8
+    // With bool_prop: And skips 2 bool checks = 6
+    assert_eq!(without - with, 2, "expected 2 fewer constraints");
+    assert_eq!(with, 6, "expected 6 constraints with bool_prop");
 }
 
 #[test]
@@ -307,21 +310,31 @@ fn bool_prop_range_check_1_bit_is_boolean() {
         "RangeCheck(x, 1) result should be proven boolean"
     );
     assert!(
-        !set.contains(&a),
-        "the unchecked operand should NOT be boolean"
+        set.contains(&a),
+        "RangeCheck(x, 1) unconditionally constrains its operand to {{0, 1}}"
     );
 
-    // RangeCheck with bits > 1 should NOT be boolean
+    // RangeCheck with bits > 1 on an independent input should NOT be boolean
+    let b = p.fresh_var();
+    p.push(Instruction::Input {
+        result: b,
+        name: "b".into(),
+        visibility: Visibility::Witness,
+    });
     let rc8 = p.fresh_var();
     p.push(Instruction::RangeCheck {
         result: rc8,
-        operand: a,
+        operand: b,
         bits: 8,
     });
     let set2 = compute_proven_boolean(&p);
     assert!(
         !set2.contains(&rc8),
         "RangeCheck(x, 8) should NOT be boolean"
+    );
+    assert!(
+        !set2.contains(&b),
+        "RangeCheck(x, 8) operand should NOT be boolean"
     );
 }
 
@@ -347,6 +360,88 @@ fn bool_prop_assert_marks_operand_boolean() {
         set.contains(&assert_r),
         "Assert result should be proven boolean"
     );
+}
+
+#[test]
+fn bool_prop_ignores_untrusted_var_types_metadata() {
+    // Regression: setting IrType::Bool in `program.var_types` without an
+    // enforcing IR instruction (RangeCheck(1), Assert, v*(v-1)=0) must NEVER
+    // mark an arbitrary witness wire as proven_boolean.
+    let mut p = IrProgram::<Bn254Fr>::new();
+    let x = p.fresh_var();
+    p.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: Visibility::Witness,
+    });
+    p.set_type(x, ir::IrType::Bool);
+
+    let set = compute_proven_boolean(&p);
+    assert!(
+        !set.contains(&x),
+        "unverified var_types annotation must not seed proven_boolean"
+    );
+}
+
+#[test]
+fn ir_forge_not_and_or_double_not_reject_non_boolean_witnesses() {
+    // Regression: ir-forge previously lowered Not/And/Or to unchecked field
+    // Sub/Mul/Add and stripped `!!x` → `x`, allowing non-boolean witnesses
+    // (like x = 2, y = 2^-1) to forge `x && y == 1` or `!!x == 2`.
+    let cases: &[(&str, Vec<(&str, FieldElement<Bn254Fr>)>)] = &[
+        (
+            "circuit c(out: Public, x: Witness) { assert_eq(!!x, out) }",
+            vec![
+                ("x", FieldElement::from_u64(2)),
+                ("out", FieldElement::from_u64(2)),
+            ],
+        ),
+        (
+            "circuit c(out: Public, x: Witness, y: Witness) { assert_eq(x && y, out) }",
+            vec![
+                ("x", FieldElement::from_u64(2)),
+                (
+                    "y",
+                    FieldElement::ONE.div(&FieldElement::from_u64(2)).unwrap(),
+                ),
+                ("out", FieldElement::ONE),
+            ],
+        ),
+        (
+            "circuit c(out: Public, x: Witness) { assert_eq(!x, out) }",
+            vec![
+                ("x", FieldElement::from_u64(2)),
+                ("out", FieldElement::ONE.sub(&FieldElement::from_u64(2))),
+            ],
+        ),
+        (
+            "circuit c(out: Public) { assert_eq(!2, out) }",
+            vec![("out", FieldElement::ZERO)],
+        ),
+    ];
+
+    for (src, inputs) in cases {
+        let prove_ir = ir_forge::ProveIrCompiler::<Bn254Fr>::compile_circuit(src, None).unwrap();
+        let mut prog = prove_ir
+            .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+            .unwrap();
+        ir::passes::optimize(&mut prog);
+        let proven = compute_proven_boolean(&prog);
+        let mut compiler = R1CSCompiler::<Bn254Fr>::new();
+        compiler.set_proven_boolean(proven);
+        compiler.compile_ir(&prog).unwrap();
+        let wg = WitnessGenerator::from_compiler(&compiler);
+        let input_map: HashMap<String, FieldElement<Bn254Fr>> =
+            inputs.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+        let verified = wg
+            .generate(&input_map)
+            .ok()
+            .and_then(|w| compiler.cs.verify(&w).ok());
+        assert!(
+            verified.is_none(),
+            "non-boolean witness must be rejected for circuit: {src}"
+        );
+    }
 }
 
 #[path = "bool_prop_test/soundness.rs"]

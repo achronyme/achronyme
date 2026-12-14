@@ -17,6 +17,7 @@ ir = { path = "../ir" }
 ir-core = { path = "../ir-core" }
 ir-forge = { path = "../ir-forge" }
 artik = { path = "../artik" }
+rayon = "1.10"
 # `sha2` is only used inside `zkc::test_support` for canonical-multiset
 # hashing in frozen-baseline regression tests (Phase 2.B). Gated as
 # optional + activated by the `test-support` feature so production

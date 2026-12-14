@@ -56,14 +56,20 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
     // Constrain zero: uses dedicated col_zero fixed column (always zero)
     // ========================================================================
 
-    /// Constrain an advice cell to zero using the dedicated col_zero fixed column.
-    /// Unlike `constrain_constant`, this never conflicts with other constants on
-    /// the same row because it uses a separate fixed column.
+    /// Constrain a freshly allocated helper advice cell to zero using `col_zero`,
+    /// also recording `SetConstant(0)` so witness generation fills the cell.
     pub(super) fn constrain_zero(&mut self, cell: CellRef) {
         self.witness_ops.push(PlonkWitnessOp::SetConstant {
             cell,
             value: FieldElement::<F>::zero(),
         });
+        self.enforce_cell_is_zero(cell);
+    }
+
+    /// Constrain an *existing* operand cell to zero using `col_zero` WITHOUT
+    /// emitting `SetConstant(0)` (so an invalid non-zero witness is preserved
+    /// and rejected by the copy constraint rather than silently overwritten).
+    pub(super) fn enforce_cell_is_zero(&mut self, cell: CellRef) {
         // col_zero defaults to zero everywhere — no need to set it
         self.system.add_copy(
             cell,
