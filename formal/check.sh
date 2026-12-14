@@ -153,7 +153,8 @@ print(f"OK: audited {checked} theorem(s) — only standard Lean axioms used.")
 PY
 
 if [[ "${1:-}" == "--with-rust" ]]; then
-    echo "==> [4/4] Running Rust <-> Lean translation validation harness..."
+    echo "==> [4/4] Running Rust <-> Lean translation validation harnesses..."
     export PATH="${HOME}/.cargo/bin:${PATH}"
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p zkc --test formal_translation_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p constraints --test formal_optimizer_validation)
 fi
