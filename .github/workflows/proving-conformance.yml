@@ -2,6 +2,12 @@ name: Proving Conformance
 
 on:
   workflow_call:
+    inputs:
+      use_self_hosted:
+        description: Allow job on trusted self-hosted runner (never for fork PRs or releases)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -10,13 +16,33 @@ permissions:
 jobs:
   conformance:
     name: Trusted setup and proof interoperability
-    runs-on: self-hosted
+    # Never schedule untrusted fork PRs or releases on the self-hosted workstation.
+    runs-on: ${{ (inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'self-hosted' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure a Rust toolchain is on PATH
+      - name: Ensure a Rust toolchain is on PATH (self-hosted)
+        if: inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: ./.github/actions/setup-rust
+
+      - name: Install Rust 1.96.0 (hosted)
+        if: "!(inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache Rust build artifacts (hosted)
+        if: "!(inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: proving-conformance
+
+      - name: Set up Node.js (hosted)
+        if: "!(inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))"
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Verify Node.js runtime
         shell: bash

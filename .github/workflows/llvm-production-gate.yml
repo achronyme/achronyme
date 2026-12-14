@@ -2,7 +2,16 @@ name: LLVM Production Gate
 
 on:
   workflow_call:
+    inputs:
+      use_self_hosted:
+        description: Allow x86_64 gate on trusted self-hosted runner (never for fork PRs or releases)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   llvm:
@@ -14,7 +23,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            os: self-hosted
+            os: ${{ (inputs.use_self_hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'self-hosted' || 'ubuntu-24.04' }}
           - arch: aarch64
             os: ubuntu-24.04-arm
 

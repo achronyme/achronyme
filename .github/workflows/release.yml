@@ -11,7 +11,8 @@ permissions:
 jobs:
   metadata:
     name: Verify release metadata
-    runs-on: self-hosted
+    # Release pipelines run exclusively on clean, ephemeral GitHub-hosted runners.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -34,11 +35,15 @@ jobs:
     name: LLVM production gate
     needs: metadata
     uses: ./.github/workflows/llvm-production-gate.yml
+    with:
+      use_self_hosted: false
 
   proving:
     name: Proving conformance
     needs: metadata
     uses: ./.github/workflows/proving-conformance.yml
+    with:
+      use_self_hosted: false
 
   build:
     name: Build (${{ matrix.target }})
