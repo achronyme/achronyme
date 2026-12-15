@@ -87,24 +87,36 @@ fn cse_key<F: FieldBackend>(inst: &Instruction<F>) -> Option<CseKey> {
 /// first occurrence. The duplicate instruction is retained but becomes dead
 /// (unreferenced) and will be removed by a subsequent DCE pass.
 pub fn common_subexpression_elimination<F: FieldBackend>(program: &mut IrProgram<F>) -> usize {
-    // Map: CseKey → first result variable that computed this expression.
-    let mut seen: FxHashMap<CseKey, SsaVar> = FxHashMap::default();
+    cse_traced(program, None)
+}
+
+/// Core CSE implementation with optional trace emission for translation
+/// validation (`(dup_idx, dup_var, canon_var, canon_idx)` in discovery order).
+pub(crate) fn cse_traced<F: FieldBackend>(
+    program: &mut IrProgram<F>,
+    mut trace: Option<&mut Vec<(usize, SsaVar, SsaVar, usize)>>,
+) -> usize {
+    // Map: CseKey → (first result variable, instruction index) that computed this expression.
+    let mut seen: FxHashMap<CseKey, (SsaVar, usize)> = FxHashMap::default();
     // Map: old result var → replacement var (from first occurrence).
     let mut replacements: FxHashMap<SsaVar, SsaVar> = FxHashMap::default();
     let mut eliminated = 0;
 
     // Pass 1: identify duplicates
-    for inst in &program.instructions {
+    for (idx, inst) in program.instructions.iter().enumerate() {
         if let Some(key) = cse_key(inst) {
             // Canonicalize the key through existing replacements so that
             // chains of substitutions are handled correctly.
             let canon_key = canonicalize_key(&key, &replacements);
             let result = inst.result_var();
-            if let Some(&existing) = seen.get(&canon_key) {
+            if let Some(&(existing, canon_idx)) = seen.get(&canon_key) {
                 replacements.insert(result, existing);
+                if let Some(ref mut log) = trace {
+                    log.push((idx, result, existing, canon_idx));
+                }
                 eliminated += 1;
             } else {
-                seen.insert(canon_key, result);
+                seen.insert(canon_key, (result, idx));
             }
         }
     }
