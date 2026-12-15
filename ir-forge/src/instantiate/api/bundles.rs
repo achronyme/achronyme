@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use lysis::InterningSink;
 use memory::FieldBackend;
 
-use ir_core::SsaVar;
+use ir_core::{SlotCatalog, SsaVar};
 
 /// Side-data carried alongside a populated [`InterningSink<F>`] when
 /// the lifter splits the pipeline at the post-execute boundary. The
@@ -25,6 +25,10 @@ pub struct LysisSinkBundle<F: FieldBackend> {
     pub var_types: HashMap<SsaVar, ir_core::IrType>,
     pub var_spans: HashMap<SsaVar, diagnostics::SpanRange>,
     pub input_spans: HashMap<String, diagnostics::SpanRange>,
+    /// Populated on slotted proving paths (`instantiate_lysis_lean_sink_slotted_with_outputs`)
+    /// to resolve `SideEffect::InputSlot(SlotId)` back to component signal names
+    /// on demand and drive zero-string `SlottedWitnessEnv` hint replay.
+    pub slot_catalog: Option<SlotCatalog>,
 }
 
 /// Output of the chunk-draining entry point

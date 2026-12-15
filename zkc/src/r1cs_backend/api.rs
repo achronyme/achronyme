@@ -17,6 +17,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             compact_input_bindings: false,
             compact_input_names: Vec::new(),
             compact_input_records: Vec::new(),
+            compact_slot_records: Vec::new(),
+            slot_catalog: None,
             compact_pub_count: 0,
             compact_wit_count: 0,
             prime_id: PrimeId::Bn254,
@@ -29,6 +31,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             track_input_metadata: true,
             forward_assert_eq_collapse: false,
             direct_linear_mul: false,
+            peephole_mul_assert_eq: false,
+            pending_mul: None,
+            const_witness_wires: HashMap::new(),
             record_witness_ops: true,
             skip_eval_validation: false,
             substitution_map: None,
@@ -91,12 +96,13 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Create an R1CS compiler for proving paths that need named input
     /// metadata and witness ops, but do not need inspector provenance.
     ///
-    /// This preserves the default constraint surface and witness-generation
-    /// behavior while skipping `constraint_origins`, which are unused by
-    /// native proving and expensive on large circuits.
+    /// Enables the Lean-verified zero-fill-in `Mul + AssertEq(deg1)` peephole
+    /// and constant-wire deduplication while preserving tracked input metadata
+    /// and witness generation.
     pub fn new_prover() -> Self {
         let mut c = Self::new();
         c.track_constraint_origins = false;
+        c.peephole_mul_assert_eq = true;
         c
     }
 
@@ -219,7 +225,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         }
     }
 
-    pub(super) fn cache_lc(&mut self, result: SsaVar, lc: LinearCombination<F>) {
+    pub(crate) fn cache_lc(&mut self, result: SsaVar, lc: LinearCombination<F>) {
         // Any definition or rewrite clears fresh-unconstrained eligibility;
         // unconstrained private wire producers (`Input(Witness)` / `WitnessCall`)
         // opt in explicitly immediately after `cache_lc`.
@@ -482,12 +488,16 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     where
         F: PoseidonParamsProvider,
     {
+        self.pending_mul = None;
+        self.const_witness_wires.clear();
         self.lc_map.clear();
         self.used_ssa.clear();
         self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
-        <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program)
+        let res = <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program);
+        self.flush_pending_mul();
+        res
     }
 
     /// Streaming counterpart of [`compile_ir`](Self::compile_ir): consume
@@ -503,12 +513,100 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         F: PoseidonParamsProvider,
         I: IntoIterator<Item = IrInstruction<F>>,
     {
+        self.pending_mul = None;
+        self.const_witness_wires.clear();
         self.lc_map.clear();
         self.used_ssa.clear();
         self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
-        <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions)
+        let res =
+            <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions);
+        self.flush_pending_mul();
+        res
+    }
+
+    /// Compile a single slotted internal input (`SlotId(u32)`) directly without
+    /// constructing a mangled `String`, recording `(slot_id, packed_var)` in
+    /// `compact_slot_records`.
+    pub fn compile_input_slot(
+        &mut self,
+        result: SsaVar,
+        slot: ir::SlotId,
+        visibility: IrVisibility,
+    ) {
+        if self.pending_mul.is_some() {
+            self.flush_pending_mul();
+        }
+        let var = match visibility {
+            IrVisibility::Public => {
+                let v = self.cs.alloc_input();
+                if self.track_input_metadata {
+                    let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                    self.compact_slot_records
+                        .push((slot.0, raw_var | (1u32 << 31)));
+                    self.compact_pub_count += 1;
+                }
+                v
+            }
+            IrVisibility::Witness => {
+                let v = self.cs.alloc_witness();
+                if self.track_input_metadata {
+                    let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                    self.compact_slot_records.push((slot.0, raw_var));
+                    self.compact_wit_count += 1;
+                }
+                v
+            }
+        };
+        self.cache_lc(result, LinearCombination::from_variable(var));
+        if visibility == IrVisibility::Witness && !self.track_input_metadata {
+            self.fresh_unconstrained_ssa.insert(result);
+        }
+    }
+
+    /// Consume a [`ir::passes::fused::FusedInstructionStream`] directly into
+    /// this R1CS compiler: slotted internal inputs go through
+    /// [`Self::compile_input_slot`] with zero `String` allocations while all
+    /// other instructions dispatch through `compile_instruction`.
+    pub fn compile_fused_stream(
+        &mut self,
+        stream: ir::passes::fused::FusedInstructionStream<F>,
+        slot_catalog: Option<Arc<ir::SlotCatalog>>,
+    ) -> Result<(), R1CSError>
+    where
+        F: PoseidonParamsProvider,
+    {
+        self.pending_mul = None;
+        self.const_witness_wires.clear();
+        self.lc_map.clear();
+        self.used_ssa.clear();
+        self.fresh_unconstrained_ssa.clear();
+        self.range_bounds.clear();
+        self.divmod_cache.clear();
+        self.slot_catalog = slot_catalog;
+        let mut ir_idx = 0usize;
+        let res = stream.for_each_stream_item(|item| {
+            let r = match item {
+                ir::passes::fused::FusedStreamItem::Inst(inst) => {
+                    <Self as constraints::ConstraintBackend<F>>::compile_instruction(
+                        self, ir_idx, &inst,
+                    )
+                }
+                ir::passes::fused::FusedStreamItem::InputSlot {
+                    result,
+                    slot,
+                    visibility,
+                } => {
+                    self.compile_input_slot(result, slot, visibility);
+                    Ok(())
+                }
+            };
+            ir_idx += 1;
+            r
+        });
+        self.flush_pending_mul();
+        res
     }
 
     /// Multi-batch counterpart of
@@ -544,6 +642,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         F: PoseidonParamsProvider,
         I: IntoIterator<Item = IrInstruction<F>>,
     {
-        <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions)
+        let res =
+            <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions);
+        self.flush_pending_mul();
+        res
     }
 }

@@ -6,6 +6,21 @@
 
 use std::num::NonZeroU64;
 
+/// Compact 32-bit handle for a synthetic internal signal/hint slot registered
+/// in a `SlotCatalog` (eliminating millions of heap-allocated 70-90 byte
+/// mangled component `String`s across Lysis, Fused IR, R1CSCompiler, and
+/// witness hint replay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct SlotId(pub u32);
+
+impl SlotId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Opaque 64-bit handle for an emitted IR node.
 ///
 /// `NonZeroU64` means `Option<NodeId>` is the same size as `NodeId`,

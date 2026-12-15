@@ -67,6 +67,22 @@ impl<F: FieldBackend> WitnessGenerator<F> {
                 }
                 start = end;
             }
+            if !compiler.compact_slot_records.is_empty() {
+                let catalog = compiler
+                    .slot_catalog
+                    .as_deref()
+                    .expect("compact_slot_records requires slot_catalog");
+                for &(slot_u32, packed_var) in &compiler.compact_slot_records {
+                    let name = catalog.format_name(ir::SlotId(slot_u32));
+                    let is_pub = (packed_var & (1u32 << 31)) != 0;
+                    let var = Variable((packed_var & !(1u32 << 31)) as usize);
+                    if is_pub {
+                        pubs.push((name, var));
+                    } else {
+                        wits.push((name, var));
+                    }
+                }
+            }
             (pubs, wits)
         } else {
             let pubs: Vec<(String, Variable)> = compiler

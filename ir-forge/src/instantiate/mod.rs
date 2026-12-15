@@ -95,6 +95,7 @@ pub(super) enum InstEnvValue {
 pub(super) struct CompFrame<'a> {
     pub(super) comp_name: &'a str,
     pub(super) full_prefix: String,
+    pub(super) comp_id: u32,
     pub(super) param_subs: &'a [(String, CircuitExpr)],
     pub(super) locals: FxHashMap<Cow<'a, str>, InstEnvValue>,
     pub(super) children: FxHashMap<&'a str, FxHashMap<Cow<'a, str>, InstEnvValue>>,
@@ -115,6 +116,10 @@ pub(super) struct Instantiator<'a, F: FieldBackend> {
     /// Temporarily stepped down to `k - 1` when evaluating a `param_subs`
     /// argument expression in its caller's scope.
     pub(super) active_depth: usize,
+    /// Optional run-coalesced `SlotCatalog` enabled on slotted direct-sink
+    /// proving paths to emit compact `SlotId(u32)` inputs with zero heap
+    /// `String` allocations for internal Circom component signals.
+    pub(super) slot_catalog: Option<ir_core::SlotCatalog>,
     /// Concrete capture values (provided by caller).
     pub(super) captures: FxHashMap<String, FieldElement<F>>,
     /// Current source span context — set when entering a CircuitNode,
@@ -274,6 +279,15 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             s.push('.');
             s.push_str(name);
             s
+        }
+    }
+
+    #[inline]
+    pub(super) fn active_comp_id(&self) -> u32 {
+        if self.active_depth == 0 {
+            ir_core::slot_catalog::ROOT_COMP
+        } else {
+            self.comp_stack[self.active_depth - 1].comp_id
         }
     }
 

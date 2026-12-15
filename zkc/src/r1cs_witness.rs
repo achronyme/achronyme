@@ -113,12 +113,41 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         full_num_vars: usize,
         wire_gather: Option<&[usize]>,
         release_bindings: bool,
-        mut lookup: L,
+        lookup: L,
         on_inputs_loaded: FDrop,
     ) -> Result<Vec<FieldElement<F>>, R1CSError>
     where
         F: PoseidonParamsProvider,
         L: FnMut(&str) -> Option<FieldElement<F>>,
+        FDrop: FnOnce(),
+    {
+        self.fill_witness_slotted_and_compacted(
+            full_num_vars,
+            wire_gather,
+            release_bindings,
+            lookup,
+            |_slot| None,
+            on_inputs_loaded,
+        )
+    }
+
+    /// Slotted counterpart of [`Self::fill_witness_seeded_and_compacted`]:
+    /// seeds named inputs (`21..320`) via `lookup_name` and slotted internal
+    /// signals (`1.515M` on ECDSAVerify) via `lookup_slot` in `O(1)` dense
+    /// array indexing with zero UTF-8 slicing or string hashing.
+    pub fn fill_witness_slotted_and_compacted<LN, LS, FDrop>(
+        &mut self,
+        full_num_vars: usize,
+        wire_gather: Option<&[usize]>,
+        release_bindings: bool,
+        mut lookup_name: LN,
+        mut lookup_slot: LS,
+        on_inputs_loaded: FDrop,
+    ) -> Result<Vec<FieldElement<F>>, R1CSError>
+    where
+        F: PoseidonParamsProvider,
+        LN: FnMut(&str) -> Option<FieldElement<F>>,
+        LS: FnMut(ir::SlotId) -> Option<FieldElement<F>>,
         FDrop: FnOnce(),
     {
         // 3. Allocate the witness vector at the pre-compaction wire width
@@ -135,21 +164,36 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 let name = std::str::from_utf8(&self.compact_input_names[start..end])
                     .expect("compact input names are valid UTF-8");
                 let var_idx = (packed_var & !(1u32 << 31)) as usize;
-                let val = lookup(name)
+                let val = lookup_name(name)
                     .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
                 witness[var_idx] = val;
                 start = end;
             }
+            for &(slot_u32, packed_var) in &self.compact_slot_records {
+                let slot = ir::SlotId(slot_u32);
+                let var_idx = (packed_var & !(1u32 << 31)) as usize;
+                let val = lookup_slot(slot).ok_or_else(|| {
+                    let name = self
+                        .slot_catalog
+                        .as_deref()
+                        .map(|c| c.format_name(slot))
+                        .unwrap_or_else(|| format!("__slot_{slot_u32}"));
+                    R1CSError::EvalError(format!("missing input `{name}`"))
+                })?;
+                witness[var_idx] = val;
+            }
             if release_bindings {
                 self.compact_input_names = Vec::new();
                 self.compact_input_records = Vec::new();
+                self.compact_slot_records = Vec::new();
+                self.slot_catalog = None;
             }
         } else {
             for name in self.public_inputs.iter().chain(self.witnesses.iter()) {
                 let var = self.bindings.get(name).ok_or_else(|| {
                     R1CSError::EvalError(format!("unbound input signal `{name}`"))
                 })?;
-                let val = lookup(name)
+                let val = lookup_name(name)
                     .ok_or_else(|| R1CSError::EvalError(format!("missing input `{name}`")))?;
                 witness[var.index()] = val;
             }

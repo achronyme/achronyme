@@ -179,15 +179,21 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                     // The actual value is provided externally by the prover
                     // (computed from the hint expression off-circuit).
                     let v = self.fresh_var();
-                    let full = self.qualify_full_name(name);
-                    if self.keeps_metadata() {
-                        self.set_name(v, full.clone());
+                    let comp_id = self.active_comp_id();
+                    if let Some(catalog) = self.slot_catalog.as_mut() {
+                        let slot = catalog.alloc_local(comp_id, name);
+                        self.sink.push_input_slot(v, slot, Visibility::Witness);
+                    } else {
+                        let full = self.qualify_full_name(name);
+                        if self.keeps_metadata() {
+                            self.set_name(v, full.clone());
+                        }
+                        self.push_inst(Instruction::Input {
+                            result: v,
+                            name: full,
+                            visibility: Visibility::Witness,
+                        });
                     }
-                    self.push_inst(Instruction::Input {
-                        result: v,
-                        name: full,
-                        visibility: Visibility::Witness,
-                    });
                     self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Scalar(v));
                 }
             }
@@ -201,23 +207,67 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 }
 
                 let mut elem_vars = Vec::with_capacity(size);
-                for i in 0..size {
-                    let elem_name = super::super::utils::join_indexed(name, i);
-                    if let Some(pub_var) = self.output_pub_var(&elem_name) {
-                        elem_vars.push(pub_var);
-                    } else {
-                        let v = self.fresh_var();
-                        let full = self.qualify_full_name(&elem_name);
-                        if self.keeps_metadata() {
-                            self.set_name(v, full.clone());
+                // Fast slotted path when no element in this scope can collide
+                // with a top-level public output (true for 100% of internal
+                // component arrays and any non-output array).
+                let can_batch_slot = self.slot_catalog.is_some()
+                    && (self.output_pub_vars.is_empty()
+                        || (self.active_depth > 0 && !self.has_dotted_output_pub));
+                if can_batch_slot {
+                    let comp_id = self.active_comp_id();
+                    let mut fallback = Vec::new();
+                    let batch_base = self.slot_catalog.as_mut().unwrap().alloc_array_range(
+                        comp_id,
+                        name,
+                        size as u32,
+                        &mut fallback,
+                    );
+                    if let Some(base) = batch_base {
+                        for i in 0..size {
+                            let v = self.fresh_var();
+                            self.sink.push_input_slot(
+                                v,
+                                ir_core::SlotId(base + i as u32),
+                                Visibility::Witness,
+                            );
+                            let elem_name = super::super::utils::join_indexed(name, i);
+                            self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
+                            elem_vars.push(v);
                         }
-                        self.push_inst(Instruction::Input {
-                            result: v,
-                            name: full,
-                            visibility: Visibility::Witness,
-                        });
-                        self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
-                        elem_vars.push(v);
+                    } else {
+                        for (i, &slot) in fallback.iter().enumerate() {
+                            let v = self.fresh_var();
+                            self.sink.push_input_slot(v, slot, Visibility::Witness);
+                            let elem_name = super::super::utils::join_indexed(name, i);
+                            self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
+                            elem_vars.push(v);
+                        }
+                    }
+                } else {
+                    for i in 0..size {
+                        let elem_name = super::super::utils::join_indexed(name, i);
+                        if let Some(pub_var) = self.output_pub_var(&elem_name) {
+                            elem_vars.push(pub_var);
+                        } else {
+                            let v = self.fresh_var();
+                            let comp_id = self.active_comp_id();
+                            if let Some(catalog) = self.slot_catalog.as_mut() {
+                                let slot = catalog.alloc_elem(comp_id, name, i as u32);
+                                self.sink.push_input_slot(v, slot, Visibility::Witness);
+                            } else {
+                                let full = self.qualify_full_name(&elem_name);
+                                if self.keeps_metadata() {
+                                    self.set_name(v, full.clone());
+                                }
+                                self.push_inst(Instruction::Input {
+                                    result: v,
+                                    name: full,
+                                    visibility: Visibility::Witness,
+                                });
+                            }
+                            self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
+                            elem_vars.push(v);
+                        }
                     }
                 }
                 self.env_insert_local(Cow::Borrowed(name.as_str()), InstEnvValue::Array(elem_vars));
@@ -319,12 +369,27 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                         span: None,
                     }
                 })?;
-                let full_prefix = self.qualify_full_name(comp_name);
+                let parent_id = self.active_comp_id();
+                let (full_prefix, comp_id) = if let Some(catalog) = self.slot_catalog.as_mut() {
+                    let cid = catalog.get_or_create_child(parent_id, comp_name);
+                    let fp = if self.has_dotted_output_pub {
+                        self.qualify_full_name(comp_name)
+                    } else {
+                        String::new()
+                    };
+                    (fp, cid)
+                } else {
+                    (
+                        self.qualify_full_name(comp_name),
+                        ir_core::slot_catalog::ROOT_COMP,
+                    )
+                };
                 let prev_depth = self.active_depth;
                 debug_assert_eq!(prev_depth, self.comp_stack.len());
                 self.comp_stack.push(CompFrame {
                     comp_name: comp_name.as_str(),
                     full_prefix,
+                    comp_id,
                     param_subs: param_subs.as_slice(),
                     locals: FxHashMap::default(),
                     children: FxHashMap::default(),

@@ -51,7 +51,7 @@
 
 use memory::field::{Bn254Fr, FieldBackend, FieldElement};
 
-use crate::node::NodeId;
+use crate::node::{NodeId, SlotId};
 
 /// Whether a signal is public (verifier-visible) or witness
 /// (prover-private). Mirrors `ir::Visibility`.
@@ -100,6 +100,11 @@ pub enum InstructionKind<F: FieldBackend = Bn254Fr> {
     Input {
         result: NodeId,
         name: String,
+        visibility: Visibility,
+    },
+    InputSlot {
+        result: NodeId,
+        slot: SlotId,
         visibility: Visibility,
     },
 
@@ -257,6 +262,7 @@ impl<F: FieldBackend> InstructionKind<F> {
         match self {
             Self::Const { result, .. }
             | Self::Input { result, .. }
+            | Self::InputSlot { result, .. }
             | Self::Add { result, .. }
             | Self::Sub { result, .. }
             | Self::Mul { result, .. }
@@ -295,6 +301,7 @@ impl<F: FieldBackend> InstructionKind<F> {
         matches!(
             self,
             Self::Input { .. }
+                | Self::InputSlot { .. }
                 | Self::AssertEq { .. }
                 | Self::Assert { .. }
                 | Self::RangeCheck { .. }
@@ -421,6 +428,7 @@ impl<F: FieldBackend> InstructionKind<F> {
                 max_bits,
             },
             Self::Input { .. }
+            | Self::InputSlot { .. }
             | Self::AssertEq { .. }
             | Self::Assert { .. }
             | Self::RangeCheck { .. }

@@ -146,6 +146,7 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         var_types,
         var_spans,
         input_spans,
+        slot_catalog: None,
     })
 }
 pub(super) fn lower_extended_through_lysis<F: FieldBackend>(

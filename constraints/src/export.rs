@@ -137,10 +137,15 @@ pub fn write_r1cs<F: FieldBackend>(cs: &ConstraintSystem<F>, _prime_id: PrimeId)
 
     // ── Section 2: Constraints ─────────────────────────────────────────
     let mut constraints_buf = Vec::new();
-    for c in cs.constraints() {
-        write_lc(&mut constraints_buf, &c.a);
-        write_lc(&mut constraints_buf, &c.b);
-        write_lc(&mut constraints_buf, &c.c);
+    if let Some(ref pool) = cs.pool {
+        pool.nonlinear.append_r1cs_section2(&mut constraints_buf);
+        pool.linear.append_r1cs_section2(&mut constraints_buf);
+    } else {
+        for c in cs.constraints() {
+            write_lc(&mut constraints_buf, &c.a);
+            write_lc(&mut constraints_buf, &c.b);
+            write_lc(&mut constraints_buf, &c.c);
+        }
     }
 
     write_u32(&mut buf, 2); // section type
@@ -201,35 +206,40 @@ pub fn write_r1cs_to_file<F: FieldBackend>(
     let sec2_len_pos = 12 + 12 + header_len + 4;
     w.write_all(&0u64.to_le_bytes())?;
     let mut sec2_bytes = 0u64;
-    let constraints = cs.constraints();
-    if constraints.len() >= PARALLEL_R1CS_EXPORT_THRESHOLD {
-        // Format constraints in bounded parallel super-batches so Montgomery
-        // reductions (`to_le_bytes`) scale across cores while keeping transient
-        // serialization memory small (~35 MiB instead of the full file size).
-        for batch in constraints.chunks(R1CS_EXPORT_SUPER_BATCH) {
-            let chunk_bufs: Vec<Vec<u8>> = batch
-                .par_chunks(R1CS_EXPORT_CHUNK)
-                .map(|chunk| {
-                    let est = chunk.len() * 256;
-                    let mut buf = Vec::with_capacity(est);
-                    for c in chunk {
-                        write_lc(&mut buf, &c.a);
-                        write_lc(&mut buf, &c.b);
-                        write_lc(&mut buf, &c.c);
-                    }
-                    buf
-                })
-                .collect();
-            for buf in chunk_bufs {
-                w.write_all(&buf)?;
-                sec2_bytes += buf.len() as u64;
-            }
-        }
+    if let Some(ref pool) = cs.pool {
+        sec2_bytes += pool.nonlinear.write_r1cs_section2(&mut w)?;
+        sec2_bytes += pool.linear.write_r1cs_section2(&mut w)?;
     } else {
-        for c in constraints {
-            sec2_bytes += write_lc_to(&mut w, &c.a)?;
-            sec2_bytes += write_lc_to(&mut w, &c.b)?;
-            sec2_bytes += write_lc_to(&mut w, &c.c)?;
+        let constraints = cs.constraints();
+        if constraints.len() >= PARALLEL_R1CS_EXPORT_THRESHOLD {
+            // Format constraints in bounded parallel super-batches so Montgomery
+            // reductions (`to_le_bytes`) scale across cores while keeping transient
+            // serialization memory small (~35 MiB instead of the full file size).
+            for batch in constraints.chunks(R1CS_EXPORT_SUPER_BATCH) {
+                let chunk_bufs: Vec<Vec<u8>> = batch
+                    .par_chunks(R1CS_EXPORT_CHUNK)
+                    .map(|chunk| {
+                        let est = chunk.len() * 256;
+                        let mut buf = Vec::with_capacity(est);
+                        for c in chunk {
+                            write_lc(&mut buf, &c.a);
+                            write_lc(&mut buf, &c.b);
+                            write_lc(&mut buf, &c.c);
+                        }
+                        buf
+                    })
+                    .collect();
+                for buf in chunk_bufs {
+                    w.write_all(&buf)?;
+                    sec2_bytes += buf.len() as u64;
+                }
+            }
+        } else {
+            for c in constraints {
+                sec2_bytes += write_lc_to(&mut w, &c.a)?;
+                sec2_bytes += write_lc_to(&mut w, &c.b)?;
+                sec2_bytes += write_lc_to(&mut w, &c.c)?;
+            }
         }
     }
 

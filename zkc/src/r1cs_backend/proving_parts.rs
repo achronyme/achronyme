@@ -29,6 +29,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// `compile_instructions_streaming` must not call this between batches:
     /// operand lookup state has to survive until the last batch is emitted.
     pub fn release_emission_state(&mut self) {
+        self.flush_pending_mul();
+        self.const_witness_wires = HashMap::new();
         self.lc_map.clear();
         self.used_ssa.clear();
         self.fresh_unconstrained_ssa = DenseVarSet::new();

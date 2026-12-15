@@ -213,24 +213,24 @@ impl<B: FieldBackend, AF: PrimeField> ConstraintSynthesizer<AF> for AchronymeCir
         }
 
         // Convert each (A, B, C) constraint
-        for constraint in self.cs.constraints() {
-            let a = convert_lc::<B, AF>(&constraint.a, &var_map);
-            let b = convert_lc::<B, AF>(&constraint.b, &var_map);
-            let c = convert_lc::<B, AF>(&constraint.c, &var_map);
-            ark_cs.enforce_constraint(a, b, c)?;
-        }
+        self.cs.try_for_each_constraint_terms(|a_t, b_t, c_t| {
+            let a = convert_terms::<B, AF>(a_t, &var_map);
+            let b = convert_terms::<B, AF>(b_t, &var_map);
+            let c = convert_terms::<B, AF>(c_t, &var_map);
+            ark_cs.enforce_constraint(a, b, c)
+        })?;
 
         Ok(())
     }
 }
 
-/// Convert an Achronyme `LinearCombination` to an ark `LinearCombination`.
-fn convert_lc<B: FieldBackend, AF: PrimeField>(
-    lc: &constraints::r1cs::LinearCombination<B>,
+/// Convert Achronyme LC terms to an ark `LinearCombination`.
+fn convert_terms<B: FieldBackend, AF: PrimeField>(
+    terms: &[(constraints::r1cs::Variable, FieldElement<B>)],
     var_map: &[ArkVariable],
 ) -> ark_relations::r1cs::LinearCombination<AF> {
     let mut ark_lc = ark_relations::r1cs::LinearCombination::zero();
-    for (var, coeff) in lc.terms() {
+    for (var, coeff) in terms {
         ark_lc += (fe_to_ark::<B, AF>(coeff), var_map[var.index()]);
     }
     ark_lc

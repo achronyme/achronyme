@@ -151,6 +151,7 @@ impl<F: FieldBackend> NodeKey<F> {
 
             // Side-effects: caller must route through `SideEffect`.
             K::Input { .. }
+            | K::InputSlot { .. }
             | K::AssertEq { .. }
             | K::Assert { .. }
             | K::RangeCheck { .. }

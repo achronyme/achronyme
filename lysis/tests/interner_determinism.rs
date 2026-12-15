@@ -177,7 +177,7 @@ fn materialize_preserves_operand_ordering() {
 fn operands(instr: &InstructionKind<Bn254Fr>) -> Vec<NodeId> {
     use InstructionKind as K;
     match instr {
-        K::Const { .. } | K::Input { .. } => vec![],
+        K::Const { .. } | K::Input { .. } | K::InputSlot { .. } => vec![],
         K::Add { lhs, rhs, .. }
         | K::Sub { lhs, rhs, .. }
         | K::Mul { lhs, rhs, .. }

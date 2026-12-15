@@ -180,6 +180,27 @@ impl<F: FieldBackend> SlotEnv<F> {
         self.set(s, val);
     }
 
+    /// Iterate over all populated `(name, value)` pairs without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, FieldElement<F>)> {
+        self.name_ends
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, &end_u32)| {
+                if !self.is_present(slot) {
+                    return None;
+                }
+                let start = if slot == 0 {
+                    0
+                } else {
+                    self.name_ends[slot - 1] as usize
+                };
+                let end = end_u32 as usize;
+                let name = std::str::from_utf8(&self.names[start..end])
+                    .expect("SlotEnv names are valid UTF-8");
+                Some((name, self.values[slot]))
+            })
+    }
+
     /// Flatten into the walk's public result shape. Interned names
     /// that never received a value (reads of absent signals, loops
     /// that ran zero iterations) are dropped — the reference env never

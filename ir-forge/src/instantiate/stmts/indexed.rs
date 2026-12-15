@@ -53,15 +53,21 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             // env already has the public wire — nothing to do.
         } else {
             let v = self.fresh_var();
-            let full = self.qualify_full_name(&elem_name);
-            if self.keeps_metadata() {
-                self.set_name(v, full.clone());
+            let comp_id = self.active_comp_id();
+            if let Some(catalog) = self.slot_catalog.as_mut() {
+                let slot = catalog.alloc_elem(comp_id, array, idx as u32);
+                self.sink.push_input_slot(v, slot, Visibility::Witness);
+            } else {
+                let full = self.qualify_full_name(&elem_name);
+                if self.keeps_metadata() {
+                    self.set_name(v, full.clone());
+                }
+                self.push_inst(Instruction::Input {
+                    result: v,
+                    name: full,
+                    visibility: Visibility::Witness,
+                });
             }
-            self.push_inst(Instruction::Input {
-                result: v,
-                name: full,
-                visibility: Visibility::Witness,
-            });
             self.env_insert_local(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
             self.ensure_array_slot(array, idx, v);
         }

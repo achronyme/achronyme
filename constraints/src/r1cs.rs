@@ -11,10 +11,12 @@
 mod compact;
 mod error;
 mod linear_combination;
+pub mod pool;
 mod system;
 
 pub use error::ConstraintError;
 pub use linear_combination::{LinearCombination, Variable};
+pub use pool::{ArmRef, ConstraintPool};
 pub use system::{Constraint, ConstraintSystem};
 
 #[cfg(test)]

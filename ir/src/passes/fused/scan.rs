@@ -489,7 +489,7 @@ pub(super) fn scan<F: FieldBackend>(interner: &NodeInterner<F>) -> Result<Scan<F
             }
             EmissionEventRef::Effect(eff) => match eff {
                 SideEffect::Decompose { .. } => return Err(ScanPoison::Decompose),
-                SideEffect::Input { output, .. } => {
+                SideEffect::Input { output, .. } | SideEffect::InputSlot { output, .. } => {
                     out.define(idx(*output), e32)?;
                 }
                 SideEffect::AssertEq {

@@ -11,7 +11,7 @@ use diagnostics::SpanRange;
 use lysis::InterningSink;
 use memory::{FieldBackend, FieldElement};
 
-use ir_core::{Instruction, IrProgram, IrType, SsaVar};
+use ir_core::{Instruction, IrProgram, IrType, SlotCatalog, SlotId, SsaVar, Visibility};
 
 use crate::extended::{IndexedEffectKind, ShiftDirection};
 use crate::lysis_materialize::materialize_interning_sink;
@@ -22,7 +22,7 @@ use super::super::InstrSink;
 use super::direct_core::DirectInternState;
 use super::errors::LysisInstantiateError;
 use super::lowering::ssa_watermark;
-use super::walk::run_walk;
+use super::walk::{run_walk, run_walk_with_catalog};
 
 /// [`InstrSink`] that feeds the instantiate walk straight into an
 /// interner. Borrows entry-owned state (the `ExtendedSink` pattern)
@@ -75,6 +75,14 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
             self.state.feed_plain(self.interner, inst);
         }
         var
+    }
+
+    fn push_input_slot(&mut self, result: SsaVar, slot: SlotId, visibility: Visibility) -> SsaVar {
+        if !*self.poisoned {
+            self.state
+                .feed_input_slot(self.interner, result, slot, visibility);
+        }
+        result
     }
 
     fn set_name(&mut self, _var: SsaVar, _name: String) {}
@@ -179,6 +187,36 @@ pub(super) fn instantiate_direct_lean_sink<F: FieldBackend>(
         return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
     }
     Ok(Some((interner, next_var)))
+}
+
+/// Slotted counterpart of [`instantiate_direct_lean_sink`]: allocates compact
+/// `SlotId(u32)` handles in a run-coalesced [`SlotCatalog`] instead of
+/// formatting millions of mangled component `String`s.
+pub(super) fn instantiate_direct_lean_sink_slotted<F: FieldBackend>(
+    prove_ir: &ProveIR,
+    captures: &HashMap<String, FieldElement<F>>,
+    output_names: Option<&HashSet<String>>,
+) -> Result<Option<(InterningSink<F>, u64, SlotCatalog)>, LysisInstantiateError> {
+    let mut interner = InterningSink::<F>::without_span_tracking();
+    let mut state = DirectInternState::new();
+    let mut next_var = 0u64;
+    let mut poisoned = false;
+    let catalog = {
+        let sink =
+            InterningDirectSink::new(&mut state, &mut interner, &mut next_var, &mut poisoned);
+        run_walk_with_catalog::<F>(prove_ir, captures, Box::new(sink), output_names, true)?
+    };
+    if poisoned {
+        return Ok(None);
+    }
+    if let Some(err) = state.take_error() {
+        return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
+    }
+    Ok(Some((
+        interner,
+        next_var,
+        catalog.expect("slotted walk returns SlotCatalog"),
+    )))
 }
 
 /// Materializing wrapper over [`instantiate_direct_lean_sink`]: the

@@ -57,7 +57,9 @@ use ir_core::IrProgram;
 pub use bundles::{LysisDrainBundle, LysisSinkBundle};
 pub use errors::LysisInstantiateError;
 
-use direct_sink::{instantiate_direct_lean, instantiate_direct_lean_sink};
+use direct_sink::{
+    instantiate_direct_lean, instantiate_direct_lean_sink, instantiate_direct_lean_sink_slotted,
+};
 use drain::lower_extended_with_chunk_drain;
 use lowering::{
     lower_extended_through_lysis, lower_extended_through_lysis_lean, lower_extended_to_sink,
@@ -253,6 +255,36 @@ impl ProveIR {
                 var_types: HashMap::new(),
                 var_spans: HashMap::new(),
                 input_spans: HashMap::new(),
+                slot_catalog: None,
+            });
+        }
+        let extended = self.instantiate_with_outputs_extended_lean::<F>(captures, output_names)?;
+        lower_extended_to_sink(extended, false)
+    }
+
+    /// Slotted counterpart of [`Self::instantiate_lysis_lean_sink_with_outputs`]:
+    /// on all-Plain direct walks (e.g. `ECDSAVerify(64,4)`, `EdDSAPoseidon`),
+    /// emits compact `SlotId(u32)` handles backed by a run-coalesced
+    /// [`ir_core::SlotCatalog`] instead of allocating millions of mangled
+    /// component `String`s. Falls back cleanly to the standard extended path
+    /// (`slot_catalog: None`) when symbolic constructs are encountered.
+    pub fn instantiate_lysis_lean_sink_slotted_with_outputs<F: FieldBackend>(
+        &self,
+        captures: &HashMap<String, FieldElement<F>>,
+        output_names: &HashSet<String>,
+    ) -> Result<LysisSinkBundle<F>, LysisInstantiateError> {
+        let names = (!output_names.is_empty()).then_some(output_names);
+        if let Some((sink, next_var, catalog)) =
+            instantiate_direct_lean_sink_slotted::<F>(self, captures, names)?
+        {
+            return Ok(LysisSinkBundle {
+                sink,
+                next_var,
+                var_names: HashMap::new(),
+                var_types: HashMap::new(),
+                var_spans: HashMap::new(),
+                input_spans: HashMap::new(),
+                slot_catalog: Some(catalog),
             });
         }
         let extended = self.instantiate_with_outputs_extended_lean::<F>(captures, output_names)?;
@@ -275,6 +307,7 @@ impl ProveIR {
                 var_types: HashMap::new(),
                 var_spans: HashMap::new(),
                 input_spans: HashMap::new(),
+                slot_catalog: None,
             });
         }
         let extended = self.instantiate_extended_lean::<F>(captures)?;

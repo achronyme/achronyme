@@ -27,7 +27,10 @@
 //! `ir-forge`.
 
 pub mod error;
+pub mod slot_catalog;
 pub mod types;
 
 pub use error::{span_box, IrError, OptSpan};
+pub use lysis_types::SlotId;
+pub use slot_catalog::SlotCatalog;
 pub use types::{Instruction, IrProgram, IrType, SsaVar, Visibility, WitnessCallBody};

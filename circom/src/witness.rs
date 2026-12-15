@@ -30,6 +30,7 @@ pub mod profile;
 mod replay;
 mod replay_eval;
 mod slot_env;
+mod slotted;
 mod template;
 
 pub use compute::{
@@ -39,6 +40,7 @@ pub use compute::{
 };
 pub use error::WitnessError;
 pub use slot_env::SlotEnv;
+pub use slotted::{compute_witness_hints_slotted, SlottedWitnessEnv};
 
 #[cfg(test)]
 mod tests;

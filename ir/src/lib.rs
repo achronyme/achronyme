@@ -1,4 +1,4 @@
-pub use ir_core::{error, types};
+pub use ir_core::{error, slot_catalog, types, SlotCatalog, SlotId};
 pub use ir_forge::{module_loader, resolver_adapter};
 
 pub mod eval;

@@ -2,6 +2,19 @@ use super::counters::record_r1cs_kind_profile;
 use super::*;
 use crate::r1cs_gadgets::one_minus_var;
 
+/// Returns `true` iff `lc` is canonically zero (`[]` or `[(_, 0)]`), the
+/// zero-fill-in `Mul + AssertEq(m, 0)` case accounting for 98.45% of all
+/// degree-1 rows while keeping post-O1 pivot counts and constraint density
+/// identical to the uncollapsed system.
+#[inline]
+fn is_zero_rhs<F: FieldBackend>(lc: &LinearCombination<F>) -> bool {
+    match lc.terms() {
+        [] => true,
+        [(_, coeff)] => coeff.is_zero(),
+        _ => false,
+    }
+}
+
 impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
     type Error = R1CSError;
 
@@ -13,6 +26,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
     where
         F: PoseidonParamsProvider,
     {
+        if self.pending_mul.is_some() && !matches!(inst, IrInstruction::AssertEq { .. }) {
+            self.flush_pending_mul();
+        }
         let constraints_before = self.cs.num_constraints();
 
         match inst {
@@ -89,8 +105,15 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
             IrInstruction::Mul { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
-                let out = self.multiply_lcs(&a, &b);
-                self.cache_lc(*result, out);
+                if self.peephole_mul_assert_eq
+                    && !self.direct_linear_mul
+                    && !self.track_constraint_origins
+                {
+                    self.multiply_lcs_deferred(*result, &a, &b);
+                } else {
+                    let out = self.multiply_lcs(&a, &b);
+                    self.cache_lc(*result, out);
+                }
             }
             IrInstruction::Div { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
@@ -125,6 +148,42 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
             IrInstruction::AssertEq {
                 result, lhs, rhs, ..
             } => {
+                // Zero-fill-in 1-instruction `Mul + AssertEq(m, deg1_rhs)` peephole
+                // (proven equisatisfiable in `Achronyme/Optimize/MulAssertEqCollapse.lean`).
+                if let Some(p_res) = self.pending_mul.as_ref().map(|p| p.result) {
+                    let matched_other = if p_res == *lhs && *rhs != p_res {
+                        Some(*rhs)
+                    } else if p_res == *rhs && *lhs != p_res {
+                        Some(*lhs)
+                    } else {
+                        None
+                    };
+                    if let Some(other_ssa) = matched_other {
+                        let other_lc = self.lookup_lc_untracked(&other_ssa)?;
+                        if is_zero_rhs(&other_lc) {
+                            let pending = self.pending_mul.take().unwrap();
+                            self.mark_ssa_used(*lhs);
+                            self.mark_ssa_used(*rhs);
+                            let rhs_canon = match other_lc.terms() {
+                                [(_, c)] if c.is_zero() => LinearCombination::zero(),
+                                _ => other_lc,
+                            };
+                            self.cs
+                                .enforce(pending.a_mat, pending.b_mat, rhs_canon.clone());
+                            // Downstream uses of `%m` (if any) resolve to `rhs_canon`
+                            // (proven in `mulAssertEq_downstream_equisatisfiable`).
+                            self.cache_lc(pending.result, rhs_canon.clone());
+                            self.cache_lc(*result, rhs_canon);
+                            // Early-return skips the fallback AssertEq path; note
+                            // track_constraint_origins is always false when pending_mul is set.
+                            let constraints_after = self.cs.num_constraints();
+                            record_r1cs_kind_profile(inst, constraints_after - constraints_before);
+                            return Ok(());
+                        }
+                    }
+                    self.flush_pending_mul();
+                }
+
                 let lhs_was_used = self.is_ssa_used(*lhs);
                 let lhs_is_fresh_private = self.fresh_unconstrained_ssa.remove(*lhs);
                 let a = self.lookup_lc_untracked(lhs)?;
@@ -138,6 +197,12 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 {
                     self.mark_ssa_used(*lhs);
                     self.cache_lc(*lhs, b.clone());
+                } else if self.peephole_mul_assert_eq
+                    && a.constant_value().is_some()
+                    && a.constant_value() == b.constant_value()
+                {
+                    // Trivial constant tautology `c == c` (`0 == 0`): 0 constraints.
+                    self.mark_ssa_used(*lhs);
                 } else {
                     self.mark_ssa_used(*lhs);
                     self.cs.enforce_equal(a, b.clone());

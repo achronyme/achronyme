@@ -103,7 +103,7 @@ fn ecdsa_verify_boss_fight() {
             use lysis::InstructionKind as K;
             let idx = match inst {
                 K::Const { .. } => 0,
-                K::Input { .. } => 1,
+                K::Input { .. } | K::InputSlot { .. } => 1,
                 K::Add { .. } => 2,
                 K::Sub { .. } => 3,
                 K::Mul { .. } => 4,

@@ -42,6 +42,17 @@ pub struct ConstraintOrigin {
     pub result_var: SsaVar,
 }
 
+/// Deferred non-constant `Mul` awaiting the next instruction to check for the
+/// zero-fill-in `Mul + AssertEq(m, deg1_rhs)` peephole (`A * B = rhs` directly,
+/// avoiding allocating the intermediate wire `m`, `WitnessOp::MulVars`, and
+/// the linear equality row `m = rhs`). Proven equisatisfiable in Lean 4
+/// (`Achronyme/Optimize/MulAssertEqCollapse.lean`).
+pub(crate) struct PendingMul<F: FieldBackend> {
+    pub(crate) result: SsaVar,
+    pub(crate) a_mat: LinearCombination<F>,
+    pub(crate) b_mat: LinearCombination<F>,
+}
+
 /// Maximum LC term count before auto-materialization.
 ///
 /// Without this, chains of Add/Sub (e.g. MDS in Poseidon partial rounds)
@@ -67,6 +78,12 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     /// Packed `(name_end_byte_offset, wire_index_with_pub_bit)` records.
     /// Top bit (`1u32 << 31`) is set for public inputs and clear for private witnesses.
     pub(crate) compact_input_records: Vec<(u32, u32)>,
+    /// Packed `(slot_id, wire_index_with_pub_bit)` records for slotted internal
+    /// inputs emitted via `compile_fused_stream` (`8 B/slot`, zero `String`s).
+    pub(crate) compact_slot_records: Vec<(u32, u32)>,
+    /// Optional `SlotCatalog` attached during `compile_fused_stream` solely for
+    /// formatting missing-slot diagnostics or legacy `WitnessGenerator` export.
+    pub(crate) slot_catalog: Option<Arc<ir::SlotCatalog>>,
     compact_pub_count: usize,
     compact_wit_count: usize,
     /// Cached Poseidon parameters. Initialized on first `poseidon()` call.
@@ -122,6 +139,18 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     /// away. This mode emits the post-substitution quadratic shape directly:
     /// `LC_a * LC_b = out`.
     pub(crate) direct_linear_mul: bool,
+    /// Enable the zero-fill-in 1-instruction `Mul + AssertEq(m, deg1_rhs)`
+    /// peephole, trivial constant-identity `AssertEq(c, c)` elision, and
+    /// constant-wire deduplication in `materialize_lc`. Enabled on proving and
+    /// lean paths (`new_prover()`, `new_lean()`); off in `new()` to preserve
+    /// historical pre-O1 constraint-count assertions.
+    pub(crate) peephole_mul_assert_eq: bool,
+    /// Pending `Mul` awaiting inspection of the immediately following instruction.
+    pub(crate) pending_mul: Option<PendingMul<F>>,
+    /// Shared witness wires for constant values materialized via `materialize_lc`
+    /// (e.g. repeated `WitnessCall` constant inputs), avoiding thousands of
+    /// duplicate `v = c` constraints and `AssignLC` ops.
+    pub(crate) const_witness_wires: HashMap<FieldElement<F>, Variable>,
     /// Whether to retain witness-generation operations.
     ///
     /// Compile-only benchmarks and exporters that only need the constraint

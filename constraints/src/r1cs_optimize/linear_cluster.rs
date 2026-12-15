@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use memory::FieldBackend;
 
 mod gauss;
-mod parallel;
+pub(super) mod parallel;
 mod picker;
 mod touch_profile;
 

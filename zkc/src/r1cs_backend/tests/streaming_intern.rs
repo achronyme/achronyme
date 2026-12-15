@@ -813,3 +813,101 @@ fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witnes
         "forged public out=99 must be rejected under new_incremental()"
     );
 }
+
+#[test]
+fn prover_peephole_mul_assert_eq_zero_preserves_soundness_and_downstream_uses() {
+    // Case 1: `m = a * b; assert_eq(m, 0)` with `%m` dead -> collapses to 1 constraint.
+    let mut prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let a = prog.fresh_var();
+    let b = prog.fresh_var();
+    let zero = prog.fresh_var();
+    let m = prog.fresh_var();
+    let eq = prog.fresh_var();
+    prog.push(Instruction::Input {
+        result: a,
+        name: "a".into(),
+        visibility: IrVisibility::Witness,
+    });
+    prog.push(Instruction::Input {
+        result: b,
+        name: "b".into(),
+        visibility: IrVisibility::Witness,
+    });
+    prog.push(Instruction::Const {
+        result: zero,
+        value: FieldElement::<Bn254Fr>::zero(),
+    });
+    prog.push(Instruction::Mul {
+        result: m,
+        lhs: a,
+        rhs: b,
+    });
+    prog.push(Instruction::AssertEq {
+        result: eq,
+        lhs: m,
+        rhs: zero,
+        message: None,
+    });
+
+    let mut prover = R1CSCompiler::<Bn254Fr>::new_prover();
+    prover.compile_ir(&prog).expect("prover compile");
+    assert_eq!(
+        prover.cs.num_constraints(),
+        1,
+        "Mul + AssertEq(m, 0) must collapse into a single constraint in new_prover()"
+    );
+
+    let mut honest = HashMap::new();
+    honest.insert("a".to_string(), FieldElement::<Bn254Fr>::from_u64(0));
+    honest.insert("b".to_string(), FieldElement::<Bn254Fr>::from_u64(7));
+    let w_ok = prover.fill_witness(&honest).expect("honest fill");
+    prover.cs.verify(&w_ok).expect("honest witness must verify");
+
+    let mut forged = HashMap::new();
+    forged.insert("a".to_string(), FieldElement::<Bn254Fr>::from_u64(3));
+    forged.insert("b".to_string(), FieldElement::<Bn254Fr>::from_u64(7));
+    let w_bad = prover.fill_witness(&forged).expect("forged fill");
+    assert!(
+        prover.cs.verify(&w_bad).is_err(),
+        "non-zero product must be rejected after Mul+AssertEq(m,0) collapse"
+    );
+
+    // Case 2: `%m` IS reused downstream (`out = m + b; assert_eq(out, b)`) ->
+    // `lc_map[m]` is rebound to `Const(0)` so downstream uses remain sound.
+    let out = prog.fresh_var();
+    let sum = prog.fresh_var();
+    let eq2 = prog.fresh_var();
+    prog.push(Instruction::Input {
+        result: out,
+        name: "out".into(),
+        visibility: IrVisibility::Public,
+    });
+    prog.push(Instruction::Add {
+        result: sum,
+        lhs: m,
+        rhs: b,
+    });
+    prog.push(Instruction::AssertEq {
+        result: eq2,
+        lhs: sum,
+        rhs: out,
+        message: None,
+    });
+
+    let mut prover2 = R1CSCompiler::<Bn254Fr>::new_prover();
+    prover2.compile_ir(&prog).expect("prover2 compile");
+    honest.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(7));
+    let w2_ok = prover2.fill_witness(&honest).expect("honest2 fill");
+    prover2
+        .cs
+        .verify(&w2_ok)
+        .expect("downstream use of collapsed %m must verify");
+
+    let mut forged_out = honest.clone();
+    forged_out.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(8));
+    let w2_bad = prover2.fill_witness(&forged_out).expect("forged2 fill");
+    assert!(
+        prover2.cs.verify(&w2_bad).is_err(),
+        "mismatched downstream output must be rejected"
+    );
+}
