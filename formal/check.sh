@@ -166,4 +166,6 @@ if [[ "${1:-}" == "--with-rust" ]]; then
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p proving --test formal_plonkish_validation)
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p constraints --test formal_optimizer_validation)
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p circom --test formal_circomlib_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p ir --test formal_ir_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p circom --test formal_circom_ir_validation)
 fi
