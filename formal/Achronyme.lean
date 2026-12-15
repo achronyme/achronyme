@@ -15,6 +15,8 @@ import Achronyme.Optimize.Pipeline
 import Achronyme.Optimize.DeduceO2
 import Achronyme.Optimize.IRPasses
 import Achronyme.Optimize.BitPatternAndFused
+import Achronyme.Optimize.MulAssertEqCollapse
+import Achronyme.Optimize.Deg1AliasCollapse
 import Achronyme.Lysis.Interner
 import Achronyme.Lysis.Counterexamples
 import Achronyme.Gadgets.BoolOps
