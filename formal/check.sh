@@ -157,4 +157,5 @@ if [[ "${1:-}" == "--with-rust" ]]; then
     export PATH="${HOME}/.cargo/bin:${PATH}"
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p zkc --test formal_translation_validation)
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p constraints --test formal_optimizer_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p circom --test formal_circomlib_validation)
 fi

@@ -20,9 +20,9 @@
 //! to be REJECTED by `opt-check`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 use constraints::r1cs::{Constraint, ConstraintSystem, LinearCombination, Variable};
 use constraints::r1cs_optimize::{
@@ -143,6 +143,141 @@ fn assert_opt_check_accepts(script: &str, expected_cases: usize) {
         expected_msg,
         "unexpected opt-check stdout: {stdout}"
     );
+}
+
+fn write_lc<F: FieldBackend, W: Write>(w: &mut W, lc: &LinearCombination<F>) {
+    let terms = lc.terms();
+    if terms.is_empty() {
+        w.write_all(b"0").expect("write 0");
+        return;
+    }
+    for (i, (v, c)) in terms.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b" ").expect("write space");
+        }
+        write!(w, "{}:{}", v.index(), c.to_decimal_string()).expect("write term");
+    }
+}
+
+fn write_constraint<F: FieldBackend, W: Write>(w: &mut W, c: &Constraint<F>) {
+    write_lc(w, &c.a);
+    w.write_all(b" | ").expect("write sep");
+    write_lc(w, &c.b);
+    w.write_all(b" | ").expect("write sep");
+    write_lc(w, &c.c);
+}
+
+struct OptCheckStream {
+    child: Child,
+    writer: Option<BufWriter<ChildStdin>>,
+}
+
+impl OptCheckStream {
+    fn spawn() -> Option<Self> {
+        let require_lean = std::env::var("ACH_VERIFY_LEAN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let bin = opt_check_bin_path();
+        if !bin.is_file() {
+            assert!(
+                !require_lean,
+                "ACH_VERIFY_LEAN=1 is set, but Lean opt-check binary was not found at {} \
+                 (run `bash core/formal/check.sh` first)",
+                bin.display()
+            );
+            return None;
+        }
+        let mut child = Command::new(&bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to launch {}: {e}", bin.display()));
+        let stdin = child.stdin.take().expect("child stdin");
+        Some(Self {
+            child,
+            writer: Some(BufWriter::with_capacity(1 << 20, stdin)),
+        })
+    }
+
+    fn writer(&mut self) -> &mut BufWriter<ChildStdin> {
+        self.writer.as_mut().expect("stream still open")
+    }
+
+    fn finish_and_assert_accepts(mut self, expected_cases: usize) {
+        if let Some(mut w) = self.writer.take() {
+            w.flush().expect("flush opt-check stdin");
+            drop(w);
+        }
+        let output = self
+            .child
+            .wait_with_output()
+            .expect("wait_with_output failed");
+        let code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            code, 0,
+            "Lean opt-check rejected a valid streamed optimizer output!\nexit: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let expected_msg = format!("OK: verified {expected_cases} optimizer case(s)");
+        assert_eq!(
+            stdout.trim(),
+            expected_msg,
+            "unexpected opt-check stdout: {stdout}"
+        );
+    }
+}
+
+fn assert_drop_subs_parity<F: FieldBackend>(
+    label: &str,
+    cs_pre: &ConstraintSystem<F>,
+    compacted_ref: &ConstraintSystem<F>,
+    gather_ref: &[usize],
+) {
+    let mut cs_dense = cs_pre.clone();
+    let (gather_dense, _stats_dense) = cs_dense.optimize_linear_and_compact_in_place();
+    assert_eq!(
+        cs_dense.num_variables(),
+        compacted_ref.num_variables(),
+        "{label}: RawSubs::Dense num_variables diverged from reference"
+    );
+    assert_eq!(
+        cs_dense.num_pub_inputs(),
+        compacted_ref.num_pub_inputs(),
+        "{label}: RawSubs::Dense num_pub_inputs diverged from reference"
+    );
+    assert_eq!(
+        gather_dense, gather_ref,
+        "{label}: RawSubs::Dense compaction gather diverged from reference"
+    );
+    assert_eq!(
+        cs_dense.constraints().len(),
+        compacted_ref.constraints().len(),
+        "{label}: RawSubs::Dense constraint count diverged from reference"
+    );
+    for (idx, (d, r)) in cs_dense
+        .constraints()
+        .iter()
+        .zip(compacted_ref.constraints().iter())
+        .enumerate()
+    {
+        assert_eq!(
+            d.a.terms(),
+            r.a.terms(),
+            "{label}: RawSubs::Dense constraint {idx}.a diverged"
+        );
+        assert_eq!(
+            d.b.terms(),
+            r.b.terms(),
+            "{label}: RawSubs::Dense constraint {idx}.b diverged"
+        );
+        assert_eq!(
+            d.c.terms(),
+            r.c.terms(),
+            "{label}: RawSubs::Dense constraint {idx}.c diverged"
+        );
+    }
 }
 
 fn assert_opt_check_rejects(label: &str, script: &str) {
@@ -1194,6 +1329,7 @@ fn collect_field_cases<F: PrimeDecimal>(script: &mut String) -> usize {
         compiler.compile_ir(&prog).expect("compile_ir failed");
 
         let num_pub = compiler.cs.num_pub_inputs();
+        let cs_pre = compiler.cs.clone();
         let pre = compiler.cs.constraints().to_vec();
         let (subs, stats) = compiler.cs.optimize_linear();
         assert!(
@@ -1213,6 +1349,12 @@ fn collect_field_cases<F: PrimeDecimal>(script: &mut String) -> usize {
         cases += 1;
 
         let (compacted, gather) = compiler.cs.compact_referenced();
+        assert_drop_subs_parity(
+            &format!("{lbl}_zkc_real_circuit"),
+            &cs_pre,
+            &compacted,
+            &gather,
+        );
         append_compact_case(
             script,
             &format!("{lbl}_zkc_real_circuit_compact"),
@@ -1278,6 +1420,7 @@ fn collect_field_cases<F: PrimeDecimal>(script: &mut String) -> usize {
         compiler.compile_ir(&prog).expect("compile_ir failed");
 
         let num_pub = compiler.cs.num_pub_inputs();
+        let cs_pre = compiler.cs.clone();
         let pre = compiler.cs.constraints().to_vec();
         let (subs, _stats) = compiler.cs.optimize_linear();
         let post = compiler.cs.constraints().to_vec();
@@ -1293,6 +1436,12 @@ fn collect_field_cases<F: PrimeDecimal>(script: &mut String) -> usize {
         cases += 1;
 
         let (compacted, gather) = compiler.cs.compact_referenced();
+        assert_drop_subs_parity(
+            &format!("{lbl}_zkc_intdiv_islt"),
+            &cs_pre,
+            &compacted,
+            &gather,
+        );
         append_compact_case(
             script,
             &format!("{lbl}_zkc_intdiv_islt_compact"),
@@ -1436,6 +1585,321 @@ fn giant_cluster_greedy_fallback_and_cycles_pass_lean_soundness_validation() {
     assert_opt_check_accepts(&script, 1);
 }
 
+/// Build a circuit that explicitly crosses `REVERT_ACTIVATION_MASS` (`> 2_000_000`)
+/// inside a single giant fallback cluster (`> 500` linear rows), exercising:
+/// 1. Pass-1 intermediate freeing (`!is_referenced`, `rem_parents == 0`),
+/// 2. `REVERT_ACTIVATION_MASS` trigger and `is_terminal` pivot selection,
+/// 3. Pass-2 `rebuild_for_revert` (`dirty` propagation, demand on freed non-leaf
+///    intermediates, and `is_referenced && dirty` surviving nodes),
+/// 4. Re-emission of `1 * (k - value) = 0` against `enforce_equal` (`k * 1 = rhs`)
+///    and optional scaled linear / cyclic rows,
+/// 5. `RawSubs::Dense` (`optimize_linear_and_compact_in_place`) bit-identity parity.
+fn build_revert_mass_circuit(with_cycle_and_scale: bool) -> (ConstraintSystem<Bn254Fr>, usize) {
+    let mut cs = ConstraintSystem::<Bn254Fr>::new();
+    let num_pub_wires = 2_000usize;
+    let pubs: Vec<Variable> = (0..num_pub_wires).map(|_| cs.alloc_input()).collect();
+    let p0 = pubs[0];
+
+    // Wide accumulator: x0 = sum_{j=0..2000} pubs[j]  (flat_len(x0) = 2000)
+    let x0 = cs.alloc_witness();
+    let mut sum_lc = LinearCombination::<Bn254Fr>::zero();
+    for &pv in &pubs {
+        sum_lc.add_term(pv, FieldElement::ONE);
+    }
+    cs.enforce_equal(LinearCombination::from_variable(x0), sum_lc);
+
+    // Chain of 550 linear rows => single connected cluster of size 551 > 500.
+    // Adding distinct multiples of p0 preserves flat_len == 2000 on every y_i
+    // while keeping every pre constraint to just 3 terms.
+    let chain_len = 550usize;
+    let ys: Vec<Variable> = (0..chain_len).map(|_| cs.alloc_witness()).collect();
+    if with_cycle_and_scale {
+        // Scaled linear row: 2 * y0 = 2 * x0 + 4 * p0 (tests monic-linear key on revert)
+        let mut lhs = LinearCombination::<Bn254Fr>::zero();
+        lhs.add_term(ys[0], FieldElement::from_u64(2));
+        let mut rhs = LinearCombination::<Bn254Fr>::zero();
+        rhs.add_term(x0, FieldElement::from_u64(2));
+        rhs.add_term(p0, FieldElement::from_u64(4));
+        cs.enforce_equal(lhs, rhs);
+    } else {
+        let mut rhs = LinearCombination::from_variable(x0);
+        rhs.add_term(p0, FieldElement::from_u64(2));
+        cs.enforce_equal(LinearCombination::from_variable(ys[0]), rhs);
+    }
+    for i in 1..chain_len {
+        let mut rhs = LinearCombination::from_variable(ys[i - 1]);
+        rhs.add_term(p0, FieldElement::from_u64((i + 2) as u64));
+        cs.enforce_equal(LinearCombination::from_variable(ys[i]), rhs);
+    }
+
+    if with_cycle_and_scale {
+        // Extra dependent row coupling y_0, y_1, y_2 to exercise resolve_cycles
+        // inside the >2M-mass giant cluster:
+        // y_1 = y_0 + 3*p0, y_2 = y_1 + 4*p0 => 2*y_2 - y_1 = y_0 + 11*p0
+        let mut lhs = LinearCombination::<Bn254Fr>::zero();
+        lhs.add_term(ys[2], FieldElement::from_u64(2));
+        lhs.add_term(ys[1], FieldElement::ONE.neg());
+        let mut rhs = LinearCombination::from_variable(ys[0]);
+        rhs.add_term(p0, FieldElement::from_u64(11));
+        cs.enforce_equal(lhs, rhs);
+    }
+
+    let mut num_quad = 0usize;
+    // Reference x0 in a quadratic survivor so node_uses[x0] >= 2 => x0 reverts
+    // and marks downstream y_i dirty.
+    let q_x = cs.alloc_witness();
+    cs.enforce(
+        LinearCombination::from_variable(x0),
+        LinearCombination::from_variable(q_x),
+        LinearCombination::from_variable(p0),
+    );
+    num_quad += 1;
+
+    // Even y_{2k}: 2 quadratic survivors => node_uses = 3 => (3-1)*2000 = 4000 >= 512 => REVERTS.
+    // Odd y_{2k+1} (k < 274): 0 quadratic survivors => node_uses = 1, !is_referenced
+    //   => freed in Pass 1 and rebuilt in Pass 2 (`rebuild_for_revert`)!
+    for k in 0..(chain_len / 2) {
+        let y_even = ys[2 * k];
+        for _ in 0..2 {
+            let q = cs.alloc_witness();
+            cs.enforce(
+                LinearCombination::from_variable(y_even),
+                LinearCombination::from_variable(q),
+                LinearCombination::from_variable(p0),
+            );
+            num_quad += 1;
+        }
+    }
+
+    // Final odd node y_{549}: 1 quadratic survivor => is_referenced && dirty, NOT reverted
+    // => rebuilt in Pass 2 and substituted into its quadratic survivor!
+    let q_last = cs.alloc_witness();
+    cs.enforce(
+        LinearCombination::from_variable(ys[chain_len - 1]),
+        LinearCombination::from_variable(q_last),
+        LinearCombination::from_variable(p0),
+    );
+    num_quad += 1;
+
+    (cs, num_quad)
+}
+
+fn is_linear_constraint<F: FieldBackend>(c: &Constraint<F>) -> bool {
+    let is_const = |lc: &LinearCombination<F>| {
+        let t = lc.terms();
+        t.is_empty() || (t.len() == 1 && t[0].0 == Variable::ONE)
+    };
+    is_const(&c.a) || is_const(&c.b)
+}
+
+struct PreWireStats {
+    in_pre_linear: Vec<bool>,
+    pre_quad_uses: Vec<u32>,
+}
+
+impl PreWireStats {
+    fn from_constraints<F: FieldBackend>(num_vars: usize, constraints: &[Constraint<F>]) -> Self {
+        let mut in_pre_linear = vec![false; num_vars];
+        let mut pre_quad_uses = vec![0u32; num_vars];
+        for c in constraints {
+            if is_linear_constraint(c) {
+                for &(v, _) in c.a.terms().iter().chain(c.b.terms()).chain(c.c.terms()) {
+                    if v.index() < num_vars {
+                        in_pre_linear[v.index()] = true;
+                    }
+                }
+            } else {
+                for &(v, _) in c.a.terms().iter().chain(c.b.terms()).chain(c.c.terms()) {
+                    if v.index() < num_vars {
+                        pre_quad_uses[v.index()] = pre_quad_uses[v.index()].saturating_add(1);
+                    }
+                }
+            }
+        }
+        Self {
+            in_pre_linear,
+            pre_quad_uses,
+        }
+    }
+}
+
+/// Extract `POST_SUB k | rhs` bindings from reverted linear rows (`1 * row = 0`)
+/// emitted by `flatten.rs` into `post`. Untrusted hint generator: Lean's
+/// `fastBuildPostSubMap` mechanically verifies every binding against `post`.
+fn extract_post_subs<F: FieldBackend>(
+    num_pub: usize,
+    pre_stats: &PreWireStats,
+    post: &[Constraint<F>],
+) -> Vec<(usize, LinearCombination<F>)> {
+    let num_vars = pre_stats.in_pre_linear.len();
+    let mut post_quad_uses = vec![0u32; num_vars];
+    for c in post {
+        if !is_linear_constraint(c) {
+            for &(v, _) in c.a.terms().iter().chain(c.b.terms()).chain(c.c.terms()) {
+                if v.index() < num_vars {
+                    post_quad_uses[v.index()] = post_quad_uses[v.index()].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let one = FieldElement::<F>::one();
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut out = Vec::new();
+    let mut prev_k = num_pub;
+
+    for c in post {
+        // Reverted rows from flatten.rs have the exact shape `1 * b = 0`.
+        if !(c.a.terms().len() == 1
+            && c.a.terms()[0] == (Variable::ONE, one)
+            && c.c.terms().is_empty())
+        {
+            continue;
+        }
+        let terms = c.b.terms();
+        let candidates: Vec<usize> = terms
+            .iter()
+            .filter_map(|&(v, coeff)| {
+                let idx = v.index();
+                (idx > num_pub
+                    && coeff == one
+                    && idx < num_vars
+                    && pre_stats.in_pre_linear[idx]
+                    && !used.contains(&idx))
+                .then_some(idx)
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let pivot = if candidates.len() == 1 {
+            candidates[0]
+        } else {
+            // Prefer a wire whose quadratic uses dropped (substituted out in Round 1),
+            // and respect flatten.rs's ascending `revert` order (`idx > prev_k`).
+            candidates
+                .iter()
+                .copied()
+                .find(|&idx| idx > prev_k && post_quad_uses[idx] < pre_stats.pre_quad_uses[idx])
+                .or_else(|| candidates.iter().copied().find(|&idx| idx > prev_k))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|&idx| post_quad_uses[idx] < pre_stats.pre_quad_uses[idx])
+                })
+                .unwrap_or(candidates[0])
+        };
+        used.insert(pivot);
+        if pivot > prev_k {
+            prev_k = pivot;
+        }
+        let mut rhs = LinearCombination::zero();
+        for &(v, coeff) in terms {
+            if v.index() != pivot {
+                rhs.add_term(v, coeff.neg());
+            }
+        }
+        out.push((pivot, rhs.simplify()));
+    }
+    out
+}
+
+#[test]
+fn revert_activation_mass_and_raw_subs_dense_pass_lean_validation() {
+    let mut stream = OptCheckStream::spawn();
+    if let Some(s) = stream.as_mut() {
+        writeln!(s.writer(), "PRIME {BN254_P_DEC}").expect("write PRIME");
+    }
+
+    let mut total_cases = 0usize;
+    for (name, with_cycle_and_scale) in [
+        ("bn254_revert_mass_2m", false),
+        ("bn254_revert_mass_2m_cycle_scaled", true),
+    ] {
+        let (mut cs, num_quad) = build_revert_mass_circuit(with_cycle_and_scale);
+        let cs_pre = cs.clone();
+        let num_pub = cs.num_pub_inputs();
+        let pre_stats = PreWireStats::from_constraints(cs.num_variables(), cs.constraints());
+
+        // Stream PRE directly before optimizing.
+        if let Some(s) = stream.as_mut() {
+            let w = s.writer();
+            writeln!(w, "OPT_SOUND {name}_o1 {num_pub}").expect("write header");
+            for c in cs.constraints() {
+                w.write_all(b"PRE ").expect("write PRE");
+                write_constraint(w, c);
+                w.write_all(b"\n").expect("write nl");
+            }
+        }
+
+        let (subs, _stats) = cs.optimize_linear();
+        let post_len = cs.constraints().len();
+        assert!(
+            post_len > num_quad + 250,
+            "{name}: expected REVERT_ACTIVATION_MASS (>2M) to revert >250 pivots into post, \
+             got post_len={post_len} vs num_quad={num_quad}"
+        );
+
+        let flat_subs = flatten_acyclic_subs(&subs);
+        let post_subs = extract_post_subs(num_pub, &pre_stats, cs.constraints());
+        assert!(
+            post_subs.len() > 250,
+            "{name}: expected >250 reverted POST_SUB rows, got {}",
+            post_subs.len()
+        );
+        if let Some(s) = stream.as_mut() {
+            let w = s.writer();
+            for (k, rhs) in &flat_subs {
+                write!(w, "SUB {k} | ").expect("write SUB");
+                write_lc(w, rhs);
+                w.write_all(b"\n").expect("write nl");
+            }
+            for c in cs.constraints() {
+                w.write_all(b"POST ").expect("write POST");
+                write_constraint(w, c);
+                w.write_all(b"\n").expect("write nl");
+            }
+            for (k, rhs) in &post_subs {
+                write!(w, "POST_SUB {k} | ").expect("write POST_SUB");
+                write_lc(w, rhs);
+                w.write_all(b"\n").expect("write nl");
+            }
+            writeln!(w, "END").expect("write END");
+        }
+        total_cases += 1;
+
+        // Compact and assert bit-identity with RawSubs::Dense (`optimize_linear_and_compact_in_place`).
+        let (compacted, gather) = cs.compact_referenced();
+        assert_drop_subs_parity(name, &cs_pre, &compacted, &gather);
+
+        if let Some(s) = stream.as_mut() {
+            let w = s.writer();
+            writeln!(w, "COMPACT {name}_compact {num_pub}").expect("write COMPACT");
+            for c in cs.constraints() {
+                w.write_all(b"PRE ").expect("write PRE");
+                write_constraint(w, c);
+                w.write_all(b"\n").expect("write nl");
+            }
+            for c in compacted.constraints() {
+                w.write_all(b"POST ").expect("write POST");
+                write_constraint(w, c);
+                w.write_all(b"\n").expect("write nl");
+            }
+            w.write_all(b"REMAP").expect("write REMAP");
+            for (new_idx, &old_idx) in gather.iter().enumerate() {
+                write!(w, " {old_idx}:{new_idx}").expect("write pair");
+            }
+            w.write_all(b"\nEND\n").expect("write END");
+        }
+        total_cases += 1;
+    }
+
+    if let Some(s) = stream {
+        s.finish_and_assert_accepts(total_cases);
+    }
+}
+
 #[test]
 fn tampered_optimizer_certificates_are_rejected_by_lean() {
     // Base valid BN254 case: num_pub = 1 (v1 public), v2 = v1 + 3, v2 * v3 = v1.
@@ -1565,6 +2029,75 @@ fn tampered_optimizer_certificates_are_rejected_by_lean() {
              PRE 1:1 | 3:1 | 0:1\n\
              POST 2:1 | 3:1 | 0:1\n\
              REMAP 0:0 1:2 3:3\n\
+             END\n"
+        ),
+    );
+
+    // T10: Reverted linear row with flipped sign (k - rhs mutated to k + rhs) (UNSOUND!)
+    assert_opt_check_rejects(
+        "tampered_reverted_linear_sign",
+        &format!(
+            "PRIME {BN254_P_DEC}\n\
+             OPT_SOUND t10_bad_revert_sign 1\n\
+             PRE 2:1 | 0:1 | 1:1 0:3\n\
+             PRE 2:1 | 3:1 | 1:1\n\
+             POST 0:1 | 2:1 1:1 0:3 | 0\n\
+             POST 2:1 | 3:1 | 1:1\n\
+             END\n"
+        ),
+    );
+
+    // T11: Reverted wire omitted from SUB AND its defining row dropped from POST (UNSOUND!)
+    assert_opt_check_rejects(
+        "dropped_reverted_linear_row",
+        &format!(
+            "PRIME {BN254_P_DEC}\n\
+             OPT_SOUND t11_dropped_revert_row 1\n\
+             PRE 2:1 | 0:1 | 1:1 0:3\n\
+             PRE 2:1 | 3:1 | 1:1\n\
+             POST 2:1 | 3:1 | 1:1\n\
+             END\n"
+        ),
+    );
+
+    // T12: Forged post-side STEP_POLY inside OPT_SOUND claiming bogus equation (UNSOUND!)
+    assert_opt_check_rejects(
+        "forged_opt_sound_post_step",
+        &format!(
+            "PRIME {BN254_P_DEC}\n\
+             OPT_SOUND t12_bogus_post_step 1\n\
+             PRE 2:1 | 0:1 | 0:7\n\
+             POST 2:1 | 3:1 | 1:1\n\
+             STEP_POLY 0:1 | 2:1 | 0:1 | 0:7\n\
+             END\n"
+        ),
+    );
+
+    // T13: Forged POST_SUB not backed by any linear constraint in POST (UNSOUND!)
+    assert_opt_check_rejects(
+        "forged_post_sub_not_in_post",
+        &format!(
+            "PRIME {BN254_P_DEC}\n\
+             OPT_SOUND t13_bogus_post_sub 1\n\
+             PRE 2:1 | 3:1 | 1:1\n\
+             POST 1:1 0:3 | 3:1 | 1:1\n\
+             POST_SUB 2 | 1:1 0:3\n\
+             END\n"
+        ),
+    );
+
+    // T14: Forged POST_SUB_FROM claiming a wrong RHS from a real POST linear row (UNSOUND!)
+    assert_opt_check_rejects(
+        "forged_post_sub_from_wrong_rhs",
+        &format!(
+            "PRIME {BN254_P_DEC}\n\
+             OPT_SOUND t14_bogus_post_sub_from 1\n\
+             PRE 2:1 | 0:1 | 1:1 0:3\n\
+             PRE 4:1 | 0:1 | 2:1 0:5\n\
+             POST 0:1 | 2:1 1:21888242871839275222246405745257275088548364400416034343698204186575808495616 0:21888242871839275222246405745257275088548364400416034343698204186575808495614 | 0\n\
+             POST 0:1 | 4:1 2:21888242871839275222246405745257275088548364400416034343698204186575808495616 0:21888242871839275222246405745257275088548364400416034343698204186575808495612 | 0\n\
+             POST_SUB 2 | 1:1 0:3\n\
+             POST_SUB_FROM 1 4 | 1:1 0:9\n\
              END\n"
         ),
     );
