@@ -33,14 +33,20 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     /// compacted one.
     pub fn compact_referenced(&self) -> (ConstraintSystem<F>, Vec<usize>) {
         let nv = self.num_variables();
+        let num_pub = self.num_pub_inputs();
         let mut keep = vec![false; nv];
-        for slot in keep.iter_mut().take(self.num_pub_inputs() + 1) {
+        for slot in keep.iter_mut().take(num_pub + 1) {
             *slot = true;
         }
-        for c in self.constraints() {
-            for lc in [&c.a, &c.b, &c.c] {
-                for (var, _) in lc.terms() {
-                    keep[var.index()] = true;
+        if let Some(ref pool) = self.pool {
+            pool.nonlinear.mark_referenced_vars(&mut keep);
+            pool.linear.mark_referenced_vars(&mut keep);
+        } else {
+            for c in self.constraints() {
+                for lc in [&c.a, &c.b, &c.c] {
+                    for (var, _) in lc.terms() {
+                        keep[var.index()] = true;
+                    }
                 }
             }
         }
@@ -63,21 +69,31 @@ impl<F: FieldBackend> ConstraintSystem<F> {
                     .collect(),
             }
         };
-        let constraints: Vec<Constraint<F>> = self
-            .constraints()
-            .iter()
-            .map(|c| Constraint {
-                a: remap_lc(&c.a),
-                b: remap_lc(&c.b),
-                c: remap_lc(&c.c),
-            })
-            .collect();
+        let constraints: Vec<Constraint<F>> = if let Some(ref pool) = self.pool {
+            let mut out = Vec::with_capacity(pool.len());
+            for sub in [&pool.nonlinear, &pool.linear] {
+                for idx in 0..sub.len() {
+                    let c = sub.row_to_constraint(idx);
+                    out.push(Constraint {
+                        a: remap_lc(&c.a),
+                        b: remap_lc(&c.b),
+                        c: remap_lc(&c.c),
+                    });
+                }
+            }
+            out
+        } else {
+            self.constraints()
+                .iter()
+                .map(|c| Constraint {
+                    a: remap_lc(&c.a),
+                    b: remap_lc(&c.b),
+                    c: remap_lc(&c.c),
+                })
+                .collect()
+        };
 
-        let compacted = ConstraintSystem::from_compacted_parts(
-            gather.len(),
-            self.num_pub_inputs(),
-            constraints,
-        );
+        let compacted = ConstraintSystem::from_compacted_parts(gather.len(), num_pub, constraints);
         (compacted, gather)
     }
 
@@ -291,5 +307,43 @@ mod tests {
         }
         witness.truncate(gather.len());
         assert!(cs.verify(&witness).is_ok());
+    }
+
+    #[test]
+    fn compact_referenced_preserves_pool_constraints_and_rejects_forged_witness() {
+        let mut cs = ConstraintSystem::<Bn254Fr>::new();
+        cs.enable_compact_pool();
+        let public = cs.alloc_input();
+        let x = cs.alloc_witness();
+        let _dead = cs.alloc_witness();
+        let y = cs.alloc_witness();
+        cs.enforce(lc_var(x), lc_var(x), lc_var(y));
+        cs.enforce_equal(lc_var(public), lc_var(y));
+
+        let (compacted, gather) = cs.compact_referenced();
+        assert_eq!(compacted.num_constraints(), cs.num_constraints());
+        assert_eq!(compacted.num_constraints(), 2);
+        assert_eq!(compacted.num_variables(), 4);
+        assert_eq!(compacted.num_pub_inputs(), 1);
+        assert!(!gather.contains(&3));
+
+        let honest = [
+            Fe::from_u64(1),
+            Fe::from_u64(9),
+            Fe::from_u64(3),
+            Fe::from_u64(42),
+            Fe::from_u64(9),
+        ];
+        let gathered_honest: Vec<Fe> = gather.iter().map(|&old| honest[old]).collect();
+        compacted
+            .verify(&gathered_honest)
+            .expect("honest witness must satisfy compacted pool system");
+
+        let mut forged = gathered_honest.clone();
+        forged[1] = Fe::from_u64(10); // public=10 != 3*3
+        assert!(
+            compacted.verify(&forged).is_err(),
+            "forged public input must be rejected by compacted pool system"
+        );
     }
 }

@@ -50,7 +50,10 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                                     .expect("compact input-name arena exceeded 4 GiB");
                                 let raw_var = u32::try_from(v.index())
                                     .expect("wire index exceeded 31-bit compact limit");
-                                debug_assert!(raw_var & (1u32 << 31) == 0);
+                                assert!(
+                                    raw_var & (1u32 << 31) == 0,
+                                    "wire index exceeded 31-bit compact limit"
+                                );
                                 self.compact_input_records
                                     .push((end, raw_var | (1u32 << 31)));
                                 self.compact_pub_count += 1;
@@ -70,7 +73,10 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                                     .expect("compact input-name arena exceeded 4 GiB");
                                 let raw_var = u32::try_from(v.index())
                                     .expect("wire index exceeded 31-bit compact limit");
-                                debug_assert!(raw_var & (1u32 << 31) == 0);
+                                assert!(
+                                    raw_var & (1u32 << 31) == 0,
+                                    "wire index exceeded 31-bit compact limit"
+                                );
                                 self.compact_input_records.push((end, raw_var));
                                 self.compact_wit_count += 1;
                             } else {

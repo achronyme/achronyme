@@ -15,9 +15,9 @@ use super::super::env::LoweringEnv;
 use super::super::error::LoweringError;
 use super::super::suggest::find_similar;
 use super::super::utils::extract_ident_name;
+use super::default_max_bits;
 use super::lower_expr;
 use super::operators::lower_binop;
-use super::DEFAULT_MAX_BITS;
 
 mod artik_args;
 
@@ -410,7 +410,7 @@ pub(super) fn lower_expr_with_substitution(
                 }),
                 ast::UnaryOp::BitNot => Ok(CircuitExpr::BitNot {
                     operand: Box::new(inner),
-                    num_bits: DEFAULT_MAX_BITS,
+                    num_bits: default_max_bits(),
                 }),
             }
         }

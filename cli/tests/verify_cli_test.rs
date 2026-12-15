@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use constraints::r1cs::{ConstraintSystem, LinearCombination};
-use memory::FieldElement;
+use memory::{Bls12_381Fr, Bn254Fr, FieldBackend, FieldElement};
 use tempfile::TempDir;
 
 struct ProofArtifacts {
@@ -12,8 +12,8 @@ struct ProofArtifacts {
     vkey: PathBuf,
 }
 
-fn basic_arithmetic_system() -> (ConstraintSystem, Vec<FieldElement>) {
-    let mut cs = ConstraintSystem::new();
+fn basic_arithmetic_system<F: FieldBackend>() -> (ConstraintSystem<F>, Vec<FieldElement<F>>) {
+    let mut cs = ConstraintSystem::<F>::new();
     let out = cs.alloc_input();
     let a = cs.alloc_witness();
     let b = cs.alloc_witness();
@@ -23,10 +23,10 @@ fn basic_arithmetic_system() -> (ConstraintSystem, Vec<FieldElement>) {
         LinearCombination::from_variable(out),
     );
     let witness = vec![
-        FieldElement::from_u64(1),
-        FieldElement::from_u64(42),
-        FieldElement::from_u64(6),
-        FieldElement::from_u64(7),
+        FieldElement::<F>::from_u64(1),
+        FieldElement::<F>::from_u64(42),
+        FieldElement::<F>::from_u64(6),
+        FieldElement::<F>::from_u64(7),
     ];
     (cs, witness)
 }
@@ -34,7 +34,7 @@ fn basic_arithmetic_system() -> (ConstraintSystem, Vec<FieldElement>) {
 fn generate_bn254_artifacts() -> ProofArtifacts {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
-    let (cs, witness) = basic_arithmetic_system();
+    let (cs, witness) = basic_arithmetic_system::<Bn254Fr>();
     let result = proving::groth16_bn254::generate_proof(
         &cs,
         &witness,
@@ -48,7 +48,7 @@ fn generate_bn254_artifacts() -> ProofArtifacts {
 fn generate_bls12_381_artifacts() -> ProofArtifacts {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
-    let (cs, witness) = basic_arithmetic_system();
+    let (cs, witness) = basic_arithmetic_system::<Bls12_381Fr>();
     let result = proving::groth16_bls12_381::generate_proof(
         &cs,
         &witness,

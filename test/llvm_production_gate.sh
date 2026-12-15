@@ -85,7 +85,7 @@ cargo test -p cli --no-default-features \
     --test default_feature_contract \
     --test engine_feature_gate_test
 cargo test -p akron-llvm --features llvm,aot
-cargo test -p cli \
+AKRON_JIT_CACHE=0 cargo test -p cli \
     --test llvm_engine_test \
     --test engine_oracle \
     --test aot_cli_test

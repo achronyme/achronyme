@@ -123,12 +123,12 @@ impl VerifyHandler for ProveEngine {
 /// results into `inputs` (existing keys stay authoritative). The Artik
 /// executions performed by the walk land in `artik_memo` for the witness
 /// fill to reuse.
-pub(crate) fn walk_circom_hints(
+pub(crate) fn walk_circom_hints<F: memory::FieldBackend>(
     prove_ir: &ir_forge::ProveIR,
-    inputs: &mut HashMap<String, FieldElement>,
-    artik_memo: &mut artik::ArtikMemo<memory::Bn254Fr>,
+    inputs: &mut HashMap<String, FieldElement<F>>,
+    artik_memo: &mut artik::ArtikMemo<F>,
 ) -> Result<(), ProveError> {
-    match circom::witness::compute_witness_hints_with_captures_memo::<memory::Bn254Fr>(
+    match circom::witness::compute_witness_hints_with_captures_memo::<F>(
         prove_ir,
         inputs,
         &HashMap::new(),

@@ -230,8 +230,7 @@ pub(crate) fn optimize_linear_pool_drop_subs<F: FieldBackend>(
         *linear = ConstraintPool::new();
     }
 
-    let variables_eliminated = all_subs.len();
-    canonicalize_against_pool_dropping_subs(all_subs, nonlinear);
+    let variables_eliminated = canonicalize_against_pool_dropping_subs(all_subs, nonlinear);
 
     let before_dedup = nonlinear.len();
     let final_trivial = timings.time(9, || deduplicate_and_sweep_pool(nonlinear));

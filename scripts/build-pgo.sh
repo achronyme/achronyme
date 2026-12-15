@@ -37,11 +37,12 @@ echo "=== Step 2/3: Collecting profile data ==="
 ACH="$REPO_ROOT/target/release/ach"
 
 # Hot loop benchmark (primary optimization target)
-echo 'mut counter = 0; forever { counter = counter + 1; if counter > 10000000 { break } }' > /tmp/_pgo_bench.ach
+PGO_BENCH="$PGO_DIR/_pgo_bench.ach"
+echo 'mut counter = 0; forever { counter = counter + 1; if counter > 10000000 { break } }' > "$PGO_BENCH"
 for _ in 1 2 3; do
-    "$ACH" run /tmp/_pgo_bench.ach >/dev/null 2>&1
+    "$ACH" run "$PGO_BENCH" >/dev/null 2>&1
 done
-rm -f /tmp/_pgo_bench.ach
+rm -f "$PGO_BENCH"
 
 # VM test suite — exercises all code paths
 PROFILE_COUNT=0

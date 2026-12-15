@@ -27,13 +27,20 @@ use crate::ast::{BinOp, Expr, UnaryOp};
 
 use super::ConstInt;
 
-/// BN254 scalar field modulus
-/// (`21888242871839275222246405745257275088548364400416034343698204186575808495617`).
-/// Hardcoded for the BnLike256 family — the only family the lift emits
-/// today. If the lift later targets BLS12-381 or another BnLike256
-/// prime, this needs to dispatch on `FieldFamily`.
+/// Active scalar field modulus for big-integer compile-time evaluation.
 pub(super) fn bn254_fr_modulus() -> BigUint {
-    let bytes = <memory::Bn254Fr as memory::FieldBackend>::modulus_le_bytes();
+    let bytes = match crate::lowering::const_fold::active_prime() {
+        memory::field::PrimeId::Bn254 => {
+            <memory::Bn254Fr as memory::FieldBackend>::modulus_le_bytes()
+        }
+        memory::field::PrimeId::Bls12_381 => {
+            <memory::Bls12_381Fr as memory::FieldBackend>::modulus_le_bytes()
+        }
+        memory::field::PrimeId::Goldilocks => {
+            <memory::GoldilocksFr as memory::FieldBackend>::modulus_le_bytes()
+        }
+        other => panic!("unsupported prime `{}` in Circom Artik lift", other.name()),
+    };
     BigUint::from_bytes_le(&bytes)
 }
 

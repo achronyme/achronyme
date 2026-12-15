@@ -158,8 +158,10 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                 #[allow(clippy::needless_range_loop)]
                 for row in 0..num_rows {
                     let s_arith_val = sys.assignments.get(self.compiler.col_s_arith, row);
-                    if !s_arith_val.is_zero() {
+                    if s_arith_val == FieldElement::one() {
                         config.s_arith.enable(&mut region, row)?;
+                    } else if !s_arith_val.is_zero() {
+                        return Err(plonk::Error::Synthesis);
                     }
 
                     // Assign range selector fixed columns (1 = active, 0 = inactive)
@@ -170,6 +172,9 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                             .get(&bits)
                             .ok_or(plonk::Error::Synthesis)?;
                         let sel_val = sys.assignments.get(sel_col, row);
+                        if !sel_val.is_zero() && sel_val != FieldElement::one() {
+                            return Err(plonk::Error::Synthesis);
+                        }
                         let sel_fr = fe_to_halo2(&sel_val).map_err(|_| plonk::Error::Synthesis)?;
                         region.assign_fixed(
                             || format!("range_sel_{bits}[{row}]"),
@@ -189,6 +194,10 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                     )?;
                     assigned_constant[row] = Some(fixed_cell.cell());
 
+                    let zero_val = sys.assignments.get(self.compiler.col_zero, row);
+                    if !zero_val.is_zero() {
+                        return Err(plonk::Error::Synthesis);
+                    }
                     let zero_cell = region.assign_fixed(
                         || format!("zero[{row}]"),
                         config.col_zero,
@@ -251,7 +260,9 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                 // binds a region cell to an instance row.
                 let mut bridge_row = num_rows;
 
-                // Apply copy constraints — never silently drop unresolved endpoints!
+                // Apply copy constraints — fail closed on any OOB instance row
+                // or unresolved endpoint!
+                let num_pub = self.compiler.public_inputs.len();
                 for copy in &sys.copies {
                     let left_is_inst = copy.left.column == self.compiler.col_instance;
                     let right_is_inst = copy.right.column == self.compiler.col_instance;
@@ -276,6 +287,9 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                             region.constrain_equal(l, r)?;
                         }
                         (true, false) => {
+                            if copy.left.row >= num_pub {
+                                return Err(plonk::Error::Synthesis);
+                            }
                             let r = resolve_cell(
                                 &copy.right,
                                 &assigned_advice,
@@ -287,6 +301,9 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                             instance_constraints.push((r, copy.left.row));
                         }
                         (false, true) => {
+                            if copy.right.row >= num_pub {
+                                return Err(plonk::Error::Synthesis);
+                            }
                             let l = resolve_cell(
                                 &copy.left,
                                 &assigned_advice,
@@ -298,6 +315,9 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                             instance_constraints.push((l, copy.right.row));
                         }
                         (true, true) => {
+                            if copy.left.row >= num_pub || copy.right.row >= num_pub {
+                                return Err(plonk::Error::Synthesis);
+                            }
                             let val = if self.with_witness {
                                 let raw = sys
                                     .assignments
@@ -454,6 +474,13 @@ fn load_or_create_kzg_params(k: u32, path: &Path) -> Result<ParamsKZG<Bn256>, St
         let data = std::fs::read(path).map_err(|e| format!("failed to read KZG params: {e}"))?;
         let params = ParamsKZG::<Bn256>::read(&mut &data[..])
             .map_err(|e| format!("failed to deserialize KZG params: {e}"))?;
+        if params.k() != k {
+            return Err(format!(
+                "cached KZG params at {} have k={}, expected k={k}",
+                path.display(),
+                params.k()
+            ));
+        }
         return Ok(params);
     }
 
@@ -701,5 +728,80 @@ mod tests {
                 "forged witness proof MUST fail Halo2 verification against real vk"
             );
         }
+    }
+
+    #[test]
+    fn halo2_preflight_rejects_oob_instance_copy_custom_gate_and_nonzero_col_zero() {
+        use constraints::plonkish::{CellRef, Expression};
+        use timing::validate_plonkish_for_halo2;
+
+        let source = "let p = a * b\nassert_eq(p, out)\n";
+        let base = || {
+            compile_plonkish_with_witness(
+                source,
+                &["out"],
+                &["a", "b"],
+                &[("out", 42), ("a", 6), ("b", 7)],
+            )
+        };
+
+        let ok = base();
+        let rows = ok
+            .system
+            .num_rows
+            .max(ok.num_circuit_rows())
+            .max(ok.public_inputs.len());
+        validate_plonkish_for_halo2(&ok, rows, &ok.range_tables_bits())
+            .expect("honest Plonkish compiler must pass Halo2 preflight");
+
+        // 1. Out-of-bounds instance row copy (>= public_inputs.len()).
+        let mut oob = base();
+        oob.system.add_copy(
+            CellRef {
+                column: oob.col_a,
+                row: 0,
+            },
+            CellRef {
+                column: oob.col_instance,
+                row: oob.public_inputs.len(),
+            },
+        );
+        assert!(
+            validate_plonkish_for_halo2(&oob, rows, &oob.range_tables_bits()).is_err(),
+            "preflight must reject out-of-bounds instance copy"
+        );
+
+        // 2. Extra custom gate silently ignored by Halo2 must be rejected.
+        let mut extra_gate = base();
+        extra_gate
+            .system
+            .register_gate("extra", Expression::cell(extra_gate.col_a, 0));
+        assert!(
+            validate_plonkish_for_halo2(&extra_gate, rows, &extra_gate.range_tables_bits())
+                .is_err(),
+            "preflight must reject extra custom gates"
+        );
+
+        // 3. Non-zero col_zero entry must be rejected.
+        let mut bad_zero = base();
+        bad_zero
+            .system
+            .assignments
+            .set(bad_zero.col_zero, 0, FieldElement::from_u64(1));
+        assert!(
+            validate_plonkish_for_halo2(&bad_zero, rows, &bad_zero.range_tables_bits()).is_err(),
+            "preflight must reject non-zero col_zero"
+        );
+
+        // 4. Non-boolean s_arith selector must be rejected.
+        let mut bad_sel = base();
+        bad_sel
+            .system
+            .assignments
+            .set(bad_sel.col_s_arith, 0, FieldElement::from_u64(2));
+        assert!(
+            validate_plonkish_for_halo2(&bad_sel, rows, &bad_sel.range_tables_bits()).is_err(),
+            "preflight must reject non-boolean s_arith selector"
+        );
     }
 }

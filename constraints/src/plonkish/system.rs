@@ -167,8 +167,25 @@ impl<F: FieldBackend> PlonkishSystem<F> {
             }
         }
 
-        // 2. Copy check: left.value == right.value
+        // 2. Copy check: endpoints must refer to valid columns within
+        //    `0..self.num_rows` (never silently reading 0 for OOB/orphan cells)
+        //    and satisfy left.value == right.value.
+        let has_col = |col: Column| -> bool {
+            match col.kind {
+                ColumnKind::Fixed => self.fixed_columns.contains(&col),
+                ColumnKind::Advice => self.advice_columns.contains(&col),
+                ColumnKind::Instance => self.instance_columns.contains(&col),
+            }
+        };
         for copy in &self.copies {
+            let left_ok = copy.left.row < self.num_rows && has_col(copy.left.column);
+            let right_ok = copy.right.row < self.num_rows && has_col(copy.right.column);
+            if !left_ok || !right_ok {
+                return Err(PlonkishError::CopyConstraintViolation {
+                    left: copy.left,
+                    right: copy.right,
+                });
+            }
             let left_val = self.assignments.get(copy.left.column, copy.left.row);
             let right_val = self.assignments.get(copy.right.column, copy.right.row);
             if left_val != right_val {
@@ -194,10 +211,17 @@ impl<F: FieldBackend> PlonkishSystem<F> {
             }
 
             for row in 0..self.num_rows {
-                // Determine row activity via explicit selector or legacy heuristic
+                // Determine row activity via explicit selector (must be boolean {0, 1})
                 if let Some(sel) = &lookup.selector {
-                    if sel.evaluate(&self.assignments, row)?.is_zero() {
+                    let sel_val = sel.evaluate(&self.assignments, row)?;
+                    if sel_val.is_zero() {
                         continue; // row inactive per selector
+                    }
+                    if sel_val != FieldElement::<F>::one() {
+                        return Err(PlonkishError::LookupFailed {
+                            lookup: lookup.name.clone(),
+                            row,
+                        });
                     }
                 }
 
@@ -227,3 +251,76 @@ impl<F: FieldBackend> PlonkishSystem<F> {
 
 // ============================================================================
 // Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plonkish::{Column, ColumnKind};
+
+    #[test]
+    fn verify_rejects_oob_copy_and_non_boolean_lookup_selector() {
+        let mut sys = PlonkishSystem::<Bn254Fr>::new(4);
+        let col_a = sys.alloc_advice();
+        let col_sel = sys.alloc_fixed();
+        let col_tbl = sys.alloc_fixed();
+
+        sys.num_rows = 2;
+        sys.assignments.set_num_rows(2);
+        sys.assignments.set(col_a, 0, FieldElement::from_u64(1));
+        sys.assignments.set(col_tbl, 0, FieldElement::from_u64(0));
+        sys.assignments.set(col_tbl, 1, FieldElement::from_u64(1));
+        sys.assignments.set(col_sel, 0, FieldElement::from_u64(1));
+        sys.register_lookup_with_selector(
+            "range1",
+            Expression::cell(col_sel, 0),
+            vec![Expression::cell(col_a, 0)],
+            vec![Expression::cell(col_tbl, 0)],
+        );
+        sys.verify().expect("valid system verifies");
+
+        // Non-boolean selector value (2) must be rejected instead of silently
+        // disabling the lookup or accepting arbitrary rows.
+        sys.assignments.set(col_sel, 0, FieldElement::from_u64(2));
+        assert!(
+            sys.verify().is_err(),
+            "verify must reject non-boolean lookup selector"
+        );
+        sys.assignments.set(col_sel, 0, FieldElement::from_u64(1));
+
+        // Out-of-bounds copy row must be rejected.
+        sys.add_copy(
+            CellRef {
+                column: col_a,
+                row: 0,
+            },
+            CellRef {
+                column: col_a,
+                row: 5,
+            },
+        );
+        assert!(
+            sys.verify().is_err(),
+            "verify must reject out-of-bounds copy constraint row"
+        );
+
+        // Unknown column copy must be rejected.
+        sys.copies.clear();
+        sys.add_copy(
+            CellRef {
+                column: col_a,
+                row: 0,
+            },
+            CellRef {
+                column: Column {
+                    kind: ColumnKind::Advice,
+                    index: 99,
+                },
+                row: 0,
+            },
+        );
+        assert!(
+            sys.verify().is_err(),
+            "verify must reject unknown column in copy constraint"
+        );
+    }
+}

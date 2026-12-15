@@ -204,8 +204,11 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for PlonkishCompiler<F> 
                 let b_cell = self.materialize_val(&b_val)?;
                 let bound_a = self.range_bounds.get(lhs).copied();
                 let bound_b = self.range_bounds.get(rhs).copied();
+                let max_cmp_bits = F::MODULUS_BIT_SIZE.saturating_sub(2);
                 let bound = match (bound_a, bound_b) {
-                    (Some(ba), Some(bb)) => Some(ba.max(bb)),
+                    (Some(ba), Some(bb)) if ba <= max_cmp_bits && bb <= max_cmp_bits => {
+                        Some(ba.max(bb))
+                    }
                     _ => None,
                 };
                 let lt_cell = self.emit_is_lt_bounded(a_cell, b_cell, bound)?;

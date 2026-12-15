@@ -308,13 +308,13 @@ pub(super) fn full_circuit(
     check_alias_conflict(compiler, alias, span)?;
 
     // Compile the circom file — must have `component main`.
-    let result = circom::compile_file(&canonical, &compiler.circom_lib_dirs).map_err(|e| {
-        CompilerError::CircomImport {
+    let result =
+        circom::compile_file_with_prime(&canonical, &compiler.circom_lib_dirs, compiler.prime_id)
+            .map_err(|e| CompilerError::CircomImport {
             path: PathBuf::from(path),
             diagnostics: e.to_diagnostics(),
             span: span_box(span),
-        }
-    })?;
+        })?;
     let mut prove_ir = result.prove_ir;
     prove_ir.name = Some(alias.to_string());
 

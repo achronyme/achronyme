@@ -12,6 +12,12 @@ impl ProveEngine {
         program: &ir::IrProgram,
         inputs: &HashMap<String, FieldElement>,
     ) -> Result<ProveResult, ProveError> {
+        if self.opts.prime_id != memory::field::PrimeId::Bn254 {
+            return Err(ProveError::ProofGeneration(format!(
+                "Plonkish/Halo2 proving is only supported for bn254, got `{}`",
+                self.opts.prime_id.name()
+            )));
+        }
         if self.opts.key_source != proving::groth16::ProvingKeySource::InsecureLocal {
             return Err(ProveError::ProofGeneration(
                 "plonkish proving currently requires explicit insecure development setup"

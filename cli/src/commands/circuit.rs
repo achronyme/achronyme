@@ -1,4 +1,4 @@
-mod bn254;
+pub(super) mod bn254;
 mod entry;
 mod inputs;
 mod plonkish;
