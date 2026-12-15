@@ -38,11 +38,12 @@ fn write_lc<F: FieldBackend>(buf: &mut Vec<u8>, lc: &LinearCombination<F>) {
     // silently drops duplicates, causing witness check failures.
     // Fast path (verified by `simplify_of_isSimplified` in Simplify.lean):
     // already-simplified LCs serialize directly without cloning or sorting.
+    let byte_size = F::BYTE_SIZE;
     if lc.is_simplified() {
         write_u32(buf, lc.terms.len() as u32);
         for (var, coeff) in &lc.terms {
             write_u32(buf, var.index() as u32);
-            buf.extend_from_slice(&coeff.to_le_bytes());
+            buf.extend_from_slice(&coeff.to_le_bytes()[..byte_size]);
         }
         return;
     }
@@ -50,28 +51,30 @@ fn write_lc<F: FieldBackend>(buf: &mut Vec<u8>, lc: &LinearCombination<F>) {
     write_u32(buf, simplified.terms.len() as u32);
     for (var, coeff) in &simplified.terms {
         write_u32(buf, var.index() as u32);
-        buf.extend_from_slice(&coeff.to_le_bytes());
+        buf.extend_from_slice(&coeff.to_le_bytes()[..byte_size]);
     }
 }
 
 fn write_lc_to<F: FieldBackend, W: Write>(w: &mut W, lc: &LinearCombination<F>) -> io::Result<u64> {
+    let byte_size = F::BYTE_SIZE;
+    let term_bytes = 4 + byte_size as u64;
     if lc.is_simplified() {
         let len = lc.terms.len() as u32;
         w.write_all(&len.to_le_bytes())?;
         for (var, coeff) in &lc.terms {
             w.write_all(&(var.index() as u32).to_le_bytes())?;
-            w.write_all(&coeff.to_le_bytes())?;
+            w.write_all(&coeff.to_le_bytes()[..byte_size])?;
         }
-        return Ok(4 + lc.terms.len() as u64 * 36);
+        return Ok(4 + lc.terms.len() as u64 * term_bytes);
     }
     let simplified = lc.simplify();
     let len = simplified.terms.len() as u32;
     w.write_all(&len.to_le_bytes())?;
     for (var, coeff) in &simplified.terms {
         w.write_all(&(var.index() as u32).to_le_bytes())?;
-        w.write_all(&coeff.to_le_bytes())?;
+        w.write_all(&coeff.to_le_bytes()[..byte_size])?;
     }
-    Ok(4 + simplified.terms.len() as u64 * 36)
+    Ok(4 + simplified.terms.len() as u64 * term_bytes)
 }
 
 // ============================================================================
@@ -111,7 +114,8 @@ pub fn write_r1cs<F: FieldBackend>(cs: &ConstraintSystem<F>, _prime_id: PrimeId)
     let n_labels = n_wires as u64;
     let n_constraints = cs.num_constraints() as u32;
     let field_size = F::BYTE_SIZE as u32;
-    let prime_bytes = FieldElement::<F>::modulus_le_bytes();
+    let prime_le = FieldElement::<F>::modulus_le_bytes();
+    let prime_bytes = &prime_le[..F::BYTE_SIZE];
 
     let mut buf = Vec::new();
 
@@ -123,7 +127,7 @@ pub fn write_r1cs<F: FieldBackend>(cs: &ConstraintSystem<F>, _prime_id: PrimeId)
     // ── Section 1: Header ──────────────────────────────────────────────
     let mut header = Vec::new();
     write_u32(&mut header, field_size);
-    header.extend_from_slice(&prime_bytes);
+    header.extend_from_slice(prime_bytes);
     write_u32(&mut header, n_wires);
     write_u32(&mut header, n_pub_out);
     write_u32(&mut header, n_pub_in);
@@ -178,7 +182,8 @@ pub fn write_r1cs_to_file<F: FieldBackend>(
     let n_labels = n_wires as u64;
     let n_constraints = cs.num_constraints() as u32;
     let field_size = F::BYTE_SIZE as u32;
-    let prime_bytes = FieldElement::<F>::modulus_le_bytes();
+    let prime_le = FieldElement::<F>::modulus_le_bytes();
+    let prime_bytes = &prime_le[..F::BYTE_SIZE];
 
     let file = File::create(path)?;
     let mut w = BufWriter::with_capacity(STREAM_BUF_CAPACITY, file);
@@ -193,7 +198,7 @@ pub fn write_r1cs_to_file<F: FieldBackend>(
     w.write_all(&1u32.to_le_bytes())?;
     w.write_all(&header_len.to_le_bytes())?;
     w.write_all(&field_size.to_le_bytes())?;
-    w.write_all(&prime_bytes)?;
+    w.write_all(prime_bytes)?;
     w.write_all(&n_wires.to_le_bytes())?;
     w.write_all(&n_pub_out.to_le_bytes())?;
     w.write_all(&n_pub_in.to_le_bytes())?;
@@ -290,9 +295,10 @@ pub fn write_r1cs_to_file<F: FieldBackend>(
 pub fn write_wtns<F: FieldBackend>(witness: &[FieldElement<F>], _prime_id: PrimeId) -> Vec<u8> {
     let n_witness = witness.len() as u32;
     let field_size = F::BYTE_SIZE as u32;
-    let prime_bytes = FieldElement::<F>::modulus_le_bytes();
+    let prime_le = FieldElement::<F>::modulus_le_bytes();
+    let prime_bytes = &prime_le[..F::BYTE_SIZE];
 
-    let values_size = n_witness as u64 * 32;
+    let values_size = n_witness as u64 * F::BYTE_SIZE as u64;
     let header_len = 4 + prime_bytes.len() as u64 + 4;
     let mut buf = Vec::with_capacity((12 + 12 + header_len + 12 + values_size) as usize);
 
@@ -305,14 +311,14 @@ pub fn write_wtns<F: FieldBackend>(witness: &[FieldElement<F>], _prime_id: Prime
     write_u32(&mut buf, 1); // section type
     write_u64(&mut buf, header_len);
     write_u32(&mut buf, field_size);
-    buf.extend_from_slice(&prime_bytes);
+    buf.extend_from_slice(prime_bytes);
     write_u32(&mut buf, n_witness);
 
     // ── Section 2: Witness values ──────────────────────────────────────
     write_u32(&mut buf, 2); // section type
     write_u64(&mut buf, values_size);
     for val in witness {
-        buf.extend_from_slice(&val.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes()[..F::BYTE_SIZE]);
     }
 
     buf
@@ -328,9 +334,10 @@ pub fn write_wtns_to_file<F: FieldBackend>(
 ) -> io::Result<u64> {
     let n_witness = witness.len() as u32;
     let field_size = F::BYTE_SIZE as u32;
-    let prime_bytes = FieldElement::<F>::modulus_le_bytes();
+    let prime_le = FieldElement::<F>::modulus_le_bytes();
+    let prime_bytes = &prime_le[..F::BYTE_SIZE];
     let header_len = 4 + prime_bytes.len() as u64 + 4;
-    let values_size = n_witness as u64 * 32;
+    let values_size = n_witness as u64 * F::BYTE_SIZE as u64;
 
     let file = File::create(path)?;
     let mut w = BufWriter::with_capacity(STREAM_BUF_CAPACITY, file);
@@ -342,7 +349,7 @@ pub fn write_wtns_to_file<F: FieldBackend>(
     w.write_all(&1u32.to_le_bytes())?;
     w.write_all(&header_len.to_le_bytes())?;
     w.write_all(&field_size.to_le_bytes())?;
-    w.write_all(&prime_bytes)?;
+    w.write_all(prime_bytes)?;
     w.write_all(&n_witness.to_le_bytes())?;
 
     w.write_all(&2u32.to_le_bytes())?;
@@ -354,9 +361,9 @@ pub fn write_wtns_to_file<F: FieldBackend>(
             let chunk_bufs: Vec<Vec<u8>> = batch
                 .par_chunks(WTNS_EXPORT_CHUNK)
                 .map(|chunk| {
-                    let mut buf = Vec::with_capacity(chunk.len() * 32);
+                    let mut buf = Vec::with_capacity(chunk.len() * F::BYTE_SIZE);
                     for val in chunk {
-                        buf.extend_from_slice(&val.to_le_bytes());
+                        buf.extend_from_slice(&val.to_le_bytes()[..F::BYTE_SIZE]);
                     }
                     buf
                 })
@@ -367,7 +374,7 @@ pub fn write_wtns_to_file<F: FieldBackend>(
         }
     } else {
         for val in witness {
-            w.write_all(&val.to_le_bytes())?;
+            w.write_all(&val.to_le_bytes()[..F::BYTE_SIZE])?;
         }
     }
     w.flush()?;
@@ -662,6 +669,79 @@ mod tests {
         assert_eq!(wtns_len as usize, wtns_mem.len());
         assert_eq!(wtns_disk, wtns_mem);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goldilocks_r1cs_and_wtns_header_field_size_matches_8_byte_payloads() {
+        use memory::field::GoldilocksFr;
+
+        let mut cs: ConstraintSystem<GoldilocksFr> = ConstraintSystem::new();
+        let pub_c = cs.alloc_input();
+        let a = cs.alloc_witness();
+        let b = cs.alloc_witness();
+        cs.enforce(
+            LinearCombination::from_variable(a),
+            LinearCombination::from_variable(b),
+            LinearCombination::from_variable(pub_c),
+        );
+
+        let r1cs = write_r1cs(&cs, PrimeId::Goldilocks);
+        // Header section: 4 (field_size) + 8 (prime) + 4*4 + 8 + 4 = 40 bytes.
+        let sec1_size = u64::from_le_bytes(r1cs[16..24].try_into().unwrap());
+        assert_eq!(sec1_size, 40);
+        let body = &r1cs[24..24 + 40];
+        assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 8);
+        assert_eq!(&body[4..12], &GoldilocksFr::modulus_le_bytes()[..8]);
+        assert_eq!(u32::from_le_bytes(body[12..16].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(body[36..40].try_into().unwrap()), 1);
+
+        // Section 2 (constraints): 1 constraint * 3 LCs * (4 + 4 + 8) = 48 bytes.
+        let sec2_off = 24 + 40;
+        assert_eq!(
+            u32::from_le_bytes(r1cs[sec2_off..sec2_off + 4].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u64::from_le_bytes(r1cs[sec2_off + 4..sec2_off + 12].try_into().unwrap()),
+            48
+        );
+
+        // Witness: header section = 4 + 8 + 4 = 16 bytes; values section = 4 * 8 = 32 bytes.
+        let witness = vec![
+            FieldElement::<GoldilocksFr>::one(),
+            FieldElement::<GoldilocksFr>::from_u64(42),
+            FieldElement::<GoldilocksFr>::from_u64(6),
+            FieldElement::<GoldilocksFr>::from_u64(7),
+        ];
+        let wtns = write_wtns(&witness, PrimeId::Goldilocks);
+        assert_eq!(u64::from_le_bytes(wtns[16..24].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(wtns[24..28].try_into().unwrap()), 8);
+        assert_eq!(&wtns[28..36], &GoldilocksFr::modulus_le_bytes()[..8]);
+        assert_eq!(u32::from_le_bytes(wtns[36..40].try_into().unwrap()), 4);
+        let val_sec_off = 40;
+        assert_eq!(
+            u32::from_le_bytes(wtns[val_sec_off..val_sec_off + 4].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u64::from_le_bytes(wtns[val_sec_off + 4..val_sec_off + 12].try_into().unwrap()),
+            32
+        );
+        assert_eq!(
+            u64::from_le_bytes(wtns[val_sec_off + 20..val_sec_off + 28].try_into().unwrap()),
+            42
+        );
+
+        // Streaming file writers must match byte-for-byte.
+        let dir = std::env::temp_dir().join(format!("ach_export_gl_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r1cs_path = dir.join("gl.r1cs");
+        let wtns_path = dir.join("gl.wtns");
+        write_r1cs_to_file(&cs, PrimeId::Goldilocks, &r1cs_path).unwrap();
+        write_wtns_to_file(&witness, PrimeId::Goldilocks, &wtns_path).unwrap();
+        assert_eq!(std::fs::read(&r1cs_path).unwrap(), r1cs);
+        assert_eq!(std::fs::read(&wtns_path).unwrap(), wtns);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

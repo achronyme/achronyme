@@ -489,10 +489,10 @@ fn optimize_linear_clustered_inner<F: FieldBackend>(
     // the greedy's contribution -- this only does real work there.
     let t0 = timings.enabled().then(std::time::Instant::now);
     let variables_eliminated = if drop_subs_early {
-        let count_before_drop = all_subs.len();
-        super::flatten::canonicalize_against_constraints_dropping_subs(all_subs, constraints);
+        let surviving =
+            super::flatten::canonicalize_against_constraints_dropping_subs(all_subs, constraints);
         all_subs = FxHashMap::default();
-        count_before_drop
+        surviving
     } else {
         super::flatten::canonicalize_against_constraints(&mut all_subs, constraints);
         all_subs.len()

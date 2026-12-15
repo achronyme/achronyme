@@ -6,7 +6,7 @@ use super::{Assignments, Column, PlonkishError};
 // Expression (recursive symbolic polynomials)
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expression<F: FieldBackend = Bn254Fr> {
     Constant(FieldElement<F>),
     Cell(Column, i32), // column, rotation offset (0 = current row)

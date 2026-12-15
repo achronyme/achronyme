@@ -9,7 +9,7 @@ use crate::ast;
 
 use super::super::const_fold::try_fold_const;
 use super::super::error::LoweringError;
-use super::DEFAULT_MAX_BITS;
+use super::default_max_bits;
 
 /// Lower a Circom binary operator to a `CircuitExpr`.
 ///
@@ -69,12 +69,12 @@ pub(super) fn lower_binop(
         ast::BinOp::IntDiv => Ok(CircuitExpr::IntDiv {
             lhs: l,
             rhs: r,
-            max_bits: DEFAULT_MAX_BITS,
+            max_bits: default_max_bits(),
         }),
         ast::BinOp::Mod => Ok(CircuitExpr::IntMod {
             lhs: l,
             rhs: r,
-            max_bits: DEFAULT_MAX_BITS,
+            max_bits: default_max_bits(),
         }),
 
         ast::BinOp::Pow => match const_eval_circuit_expr(&r) {
@@ -94,7 +94,7 @@ pub(super) fn lower_binop(
                             ir_forge::types::FieldConst::from_u64(1),
                         )),
                         shift: r,
-                        num_bits: DEFAULT_MAX_BITS,
+                        num_bits: default_max_bits(),
                     })
                 } else {
                     Err(LoweringError::new(
@@ -150,23 +150,23 @@ pub(super) fn lower_binop(
         ast::BinOp::BitAnd => Ok(CircuitExpr::BitAnd {
             lhs: l,
             rhs: r,
-            num_bits: DEFAULT_MAX_BITS,
+            num_bits: default_max_bits(),
         }),
         ast::BinOp::BitOr => Ok(CircuitExpr::BitOr {
             lhs: l,
             rhs: r,
-            num_bits: DEFAULT_MAX_BITS,
+            num_bits: default_max_bits(),
         }),
         ast::BinOp::BitXor => Ok(CircuitExpr::BitXor {
             lhs: l,
             rhs: r,
-            num_bits: DEFAULT_MAX_BITS,
+            num_bits: default_max_bits(),
         }),
         ast::BinOp::ShiftR => {
             let expr = CircuitExpr::ShiftR {
                 operand: l,
                 shift: r,
-                num_bits: DEFAULT_MAX_BITS,
+                num_bits: default_max_bits(),
             };
             Ok(try_fold_const(&expr)
                 .map(CircuitExpr::Const)
@@ -181,7 +181,7 @@ pub(super) fn lower_binop(
             let expr = CircuitExpr::ShiftL {
                 operand: l,
                 shift: r,
-                num_bits: DEFAULT_MAX_BITS,
+                num_bits: default_max_bits(),
             };
             Ok(try_fold_const(&expr)
                 .map(CircuitExpr::Const)

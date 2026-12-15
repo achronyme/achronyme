@@ -197,10 +197,25 @@ pub(super) fn compile_prove(
         body.clone()
     };
 
-    // 3. Compile AST Block -> ProveIR template.
-    let mut prove_ir =
-        ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile(&compile_body, &outer_scope)
-            .map_err(|e| CompilerError::CompileError(format!("{e}"), compiler.cur_span()))?;
+    // 3. Compile AST Block -> ProveIR template in the target prime field.
+    let mut prove_ir = match compiler.prime_id {
+        memory::field::PrimeId::Bn254 => {
+            ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile(&compile_body, &outer_scope)
+        }
+        memory::field::PrimeId::Bls12_381 => {
+            ir_forge::ProveIrCompiler::<memory::Bls12_381Fr>::compile(&compile_body, &outer_scope)
+        }
+        memory::field::PrimeId::Goldilocks => {
+            ir_forge::ProveIrCompiler::<memory::GoldilocksFr>::compile(&compile_body, &outer_scope)
+        }
+        other => {
+            return Err(CompilerError::CompileError(
+                format!("unsupported prime `{}` for prove block", other.name()),
+                compiler.cur_span(),
+            ))
+        }
+    }
+    .map_err(|e| CompilerError::CompileError(format!("{e}"), compiler.cur_span()))?;
     prove_ir.name = name.map(|n| n.to_string());
 
     // 4. Build capture name list: captures + public inputs + witness inputs.

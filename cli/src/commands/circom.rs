@@ -192,7 +192,9 @@ pub fn circom_command_with_key_source(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>(
+fn circom_command_inner<
+    F: FieldBackend + PoseidonParamsProvider + Groth16Field + super::circuit::bn254::Bn254Ops,
+>(
     path: &str,
     r1cs_path: &str,
     wtns_path: &str,
@@ -246,13 +248,14 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         lib_dirs.iter().map(std::path::PathBuf::from).collect();
     // Read source for diagnostic rendering (best-effort; needed for both errors and warnings)
     let source = std::fs::read_to_string(file_path).unwrap_or_default();
-    let compile_result = circom::compile_file(file_path, &lib_paths).map_err(|e| {
-        let diags = e.to_diagnostics();
-        for diag in &diags {
-            super::emit_diagnostic(diag, &source, error_format);
-        }
-        anyhow::anyhow!("circom compilation failed with {} error(s)", diags.len())
-    })?;
+    let compile_result =
+        circom::compile_file_with_prime(file_path, &lib_paths, prime_id).map_err(|e| {
+            let diags = e.to_diagnostics();
+            for diag in &diags {
+                super::emit_diagnostic(diag, &source, error_format);
+            }
+            anyhow::anyhow!("circom compilation failed with {} error(s)", diags.len())
+        })?;
     if stage_prof {
         eprintln!(
             "[STAGE] circom::compile_file: {:.3}s",

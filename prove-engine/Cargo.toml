@@ -18,4 +18,5 @@ zkc = { path = "../zkc" }
 ir = { path = "../ir" }
 ir-forge = { path = "../ir-forge" }
 circom = { path = "../circom" }
+constraints = { path = "../constraints" }
 proving = { path = "../proving" }

@@ -911,3 +911,26 @@ fn prover_peephole_mul_assert_eq_zero_preserves_soundness_and_downstream_uses() 
         "mismatched downstream output must be rejected"
     );
 }
+
+#[test]
+fn r1cs_compiler_rejects_mismatched_prime_id() {
+    use memory::field::PrimeId;
+
+    let mut prog: IrProgram<Bn254Fr> = IrProgram::new();
+    let x = prog.fresh_var();
+    prog.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: IrVisibility::Public,
+    });
+
+    let mut compiler = R1CSCompiler::<Bn254Fr>::new();
+    compiler.prime_id = PrimeId::Bls12_381;
+    let err = compiler
+        .compile_ir(&prog)
+        .expect_err("compile_ir must fail closed when prime_id != F::PRIME_ID");
+    assert!(
+        format!("{err}").contains("does not match field backend"),
+        "unexpected error: {err}"
+    );
+}

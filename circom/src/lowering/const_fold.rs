@@ -9,22 +9,60 @@
 //! inputs to a sub-circuit are known constants, the entire sub-circuit
 //! collapses to a constant — zero constraints.
 
-use ir_forge::types::{CircuitBinOp, CircuitExpr, CircuitUnaryOp, FieldConst};
-use memory::{Bn254Fr, FieldElement};
+use std::cell::Cell;
 
-/// Try to fold a `CircuitExpr` to a `FieldConst`.
-///
-/// Returns `Some(fc)` when every leaf in the expression tree is `Const`
-/// and every operation is field-evaluable (Add, Sub, Mul, Div, Neg, Pow).
-/// Returns `None` if any leaf is a `Var`, `Input`, `Capture`, or if the
-/// expression contains a non-evaluable operation (comparisons, bitwise, etc.).
+use ir_forge::types::{CircuitBinOp, CircuitExpr, CircuitUnaryOp, FieldConst};
+use memory::field::PrimeId;
+use memory::{Bls12_381Fr, Bn254Fr, FieldBackend, FieldElement, GoldilocksFr};
+
+thread_local! {
+    static ACTIVE_PRIME: Cell<PrimeId> = const { Cell::new(PrimeId::Bn254) };
+}
+
+/// Active prime field for Circom lowering (`const_fold`, `bit_width`,
+/// `artik_lift`). Defaults to `PrimeId::Bn254`.
+#[inline]
+pub fn active_prime() -> PrimeId {
+    ACTIVE_PRIME.with(Cell::get)
+}
+
+/// Active field bit width (`254` for BN254, `255` for BLS12-381, `64` for Goldilocks).
+#[inline]
+pub fn active_field_bits() -> u32 {
+    active_prime().modulus_bit_size()
+}
+
+/// Run `f` with `ACTIVE_PRIME` set to `prime_id`, restoring the previous value
+/// unconditionally on exit (including panics).
+pub fn with_active_prime<R>(prime_id: PrimeId, f: impl FnOnce() -> R) -> R {
+    struct Reset(PrimeId);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_PRIME.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ACTIVE_PRIME.with(|c| c.replace(prime_id));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Try to fold a `CircuitExpr` to a `FieldConst` in the active prime field.
 pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
+    match active_prime() {
+        PrimeId::Bn254 => try_fold_const_in::<Bn254Fr>(expr),
+        PrimeId::Bls12_381 => try_fold_const_in::<Bls12_381Fr>(expr),
+        PrimeId::Goldilocks => try_fold_const_in::<GoldilocksFr>(expr),
+        _ => None,
+    }
+}
+
+fn try_fold_const_in<F: FieldBackend>(expr: &CircuitExpr) -> Option<FieldConst> {
     match expr {
         CircuitExpr::Const(fc) => Some(*fc),
 
         CircuitExpr::BinOp { op, lhs, rhs } => {
-            let l = to_fe(try_fold_const(lhs)?)?;
-            let r = to_fe(try_fold_const(rhs)?)?;
+            let l = try_fold_const_in::<F>(lhs)?.to_field::<F>()?;
+            let r = try_fold_const_in::<F>(rhs)?.to_field::<F>()?;
             let result = match op {
                 CircuitBinOp::Add => l.add(&r),
                 CircuitBinOp::Sub => l.sub(&r),
@@ -35,12 +73,12 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
         }
 
         CircuitExpr::UnaryOp { op, operand } => {
-            let val = to_fe(try_fold_const(operand)?)?;
+            let val = try_fold_const_in::<F>(operand)?.to_field::<F>()?;
             match op {
                 CircuitUnaryOp::Neg => Some(FieldConst::from_field(val.neg())),
                 CircuitUnaryOp::Not => {
                     // Boolean NOT: 1 - val, valid ONLY for val ∈ {0, 1}.
-                    let one = FieldElement::<Bn254Fr>::one();
+                    let one = FieldElement::<F>::one();
                     if val.is_zero() || val == one {
                         Some(FieldConst::from_field(one.sub(&val)))
                     } else {
@@ -51,41 +89,23 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
         }
 
         CircuitExpr::Pow { base, exp } => {
-            let b = to_fe(try_fold_const(base)?)?;
-            // Build [u64; 4] exponent
+            let b = try_fold_const_in::<F>(base)?.to_field::<F>()?;
             let e = [*exp, 0, 0, 0];
             Some(FieldConst::from_field(b.pow(&e)))
         }
 
-        // Left shift by a compile-time constant: `x << s` → `x * 2^s`
-        // in the field. Uses `pow` so the shift amount can exceed 63
-        // without overflowing — `1 << 64` correctly produces `2^64` as
-        // a BN254 field element (well within the 254-bit field).
-        //
-        // Missing this fold silently broke `LessThan(n)` for any
-        // n >= 64: circomlib's `n2b.in <== in[0] + (1 << n) - in[1]`
-        // expression got lowered to a runtime `CircuitExpr::ShiftL`,
-        // whose IR evaluation used u64 arithmetic and wrapped `1 << 64`
-        // to 0 — turning the range-check input into `in[0] - in[1]`
-        // (i.e. `-58 mod p` instead of `2^64 - 58`) and causing the
-        // Num2Bits sum constraint to fail.
         CircuitExpr::ShiftL { operand, shift, .. } => {
-            let base = to_fe(try_fold_const(operand)?)?;
-            let shift_amt = try_fold_const(shift)?.to_u64()?;
-            let two = FieldElement::<Bn254Fr>::from_u64(2);
+            let base = try_fold_const_in::<F>(operand)?.to_field::<F>()?;
+            let shift_amt = try_fold_const_in::<F>(shift)?.to_u64()?;
+            let two = FieldElement::<F>::from_u64(2);
             let e = [shift_amt, 0, 0, 0];
             let two_to_s = two.pow(&e);
             Some(FieldConst::from_field(base.mul(&two_to_s)))
         }
 
-        // Right shift by a compile-time constant. For field elements
-        // this isn't a direct division — we need the integer
-        // representation. We only fold when the operand fits in u64
-        // (which covers every realistic compile-time case) and fall
-        // back to the runtime shift otherwise.
         CircuitExpr::ShiftR { operand, shift, .. } => {
-            let base_u64 = try_fold_const(operand)?.to_u64()?;
-            let shift_amt = try_fold_const(shift)?.to_u64()?;
+            let base_u64 = try_fold_const_in::<F>(operand)?.to_u64()?;
+            let shift_amt = try_fold_const_in::<F>(shift)?.to_u64()?;
             let shifted = if shift_amt >= 64 {
                 0
             } else {
@@ -94,74 +114,70 @@ pub fn try_fold_const(expr: &CircuitExpr) -> Option<FieldConst> {
             Some(FieldConst::from_u64(shifted))
         }
 
-        // IntDiv / IntMod are integer operations, not field operations.
-        // We can evaluate them when the values fit in u64.
         CircuitExpr::IntDiv { lhs, rhs, .. } => {
-            let l = try_fold_const(lhs)?.to_u64()?;
-            let r = try_fold_const(rhs)?.to_u64()?;
+            let l = try_fold_const_in::<F>(lhs)?.to_u64()?;
+            let r = try_fold_const_in::<F>(rhs)?.to_u64()?;
             if r == 0 {
                 return None;
             }
             Some(FieldConst::from_u64(l / r))
         }
         CircuitExpr::IntMod { lhs, rhs, .. } => {
-            let l = try_fold_const(lhs)?.to_u64()?;
-            let r = try_fold_const(rhs)?.to_u64()?;
+            let l = try_fold_const_in::<F>(lhs)?.to_u64()?;
+            let r = try_fold_const_in::<F>(rhs)?.to_u64()?;
             if r == 0 {
                 return None;
             }
             Some(FieldConst::from_u64(l % r))
         }
 
-        // Mux with constant boolean condition → select branch.
-        // Non-boolean conditions (not 0 or 1) must NOT fold so the runtime
-        // Mux boolean check rejects them as UNSAT.
         CircuitExpr::Mux {
             cond,
             if_true,
             if_false,
         } => {
-            let c = to_fe(try_fold_const(cond)?)?;
-            if c == FieldElement::<Bn254Fr>::one() {
-                try_fold_const(if_true)
+            let c = try_fold_const_in::<F>(cond)?.to_field::<F>()?;
+            if c == FieldElement::<F>::one() {
+                try_fold_const_in::<F>(if_true)
             } else if c.is_zero() {
-                try_fold_const(if_false)
+                try_fold_const_in::<F>(if_false)
             } else {
                 None
             }
         }
 
-        // R1″ for-loop placeholder must propagate, not fold. If it
-        // collapsed to a constant here, the per-iter substitution
-        // pass would have nothing to rewrite and every memoized
-        // iteration would emit iter-0 values.
         CircuitExpr::LoopVar(_) => None,
 
-        // Anything else (Var, Input, Capture, ArrayIndex, etc.) → not constant
         _ => None,
     }
 }
 
 /// Soundly extract a proven constant binding `var == val` from an emitted
-/// equality constraint `lhs === rhs`.
-///
-/// Only fires when the constraint itself mathematically forces a unique value
-/// for a leaf `CircuitExpr::Var(name)` in BN254 (e.g., `x === c`, `x * k === c`
-/// with `k != 0`, `x + k === c`, `x - k === c`, `k - x === c`, `-x === c`).
-/// Never trusts unconstrained `<--` hints: callers must ONLY invoke this
-/// alongside an actually emitted `CircuitNode::AssertEq { lhs, rhs }`.
+/// equality constraint `lhs === rhs` in the active prime field.
 pub fn try_extract_linear_const_eq(
     lhs: &CircuitExpr,
     rhs: &CircuitExpr,
 ) -> Option<(String, FieldConst)> {
-    extract_linear_one_way(lhs, rhs).or_else(|| extract_linear_one_way(rhs, lhs))
+    match active_prime() {
+        PrimeId::Bn254 => try_extract_linear_const_eq_in::<Bn254Fr>(lhs, rhs),
+        PrimeId::Bls12_381 => try_extract_linear_const_eq_in::<Bls12_381Fr>(lhs, rhs),
+        PrimeId::Goldilocks => try_extract_linear_const_eq_in::<GoldilocksFr>(lhs, rhs),
+        _ => None,
+    }
 }
 
-fn extract_linear_one_way(
+fn try_extract_linear_const_eq_in<F: FieldBackend>(
+    lhs: &CircuitExpr,
+    rhs: &CircuitExpr,
+) -> Option<(String, FieldConst)> {
+    extract_linear_one_way::<F>(lhs, rhs).or_else(|| extract_linear_one_way::<F>(rhs, lhs))
+}
+
+fn extract_linear_one_way<F: FieldBackend>(
     expr_side: &CircuitExpr,
     const_side: &CircuitExpr,
 ) -> Option<(String, FieldConst)> {
-    let b = to_fe(try_fold_const(const_side)?)?;
+    let b = try_fold_const_in::<F>(const_side)?.to_field::<F>()?;
     match expr_side {
         CircuitExpr::Var(name) => Some((name.clone(), FieldConst::from_field(b))),
         CircuitExpr::UnaryOp {
@@ -177,11 +193,11 @@ fn extract_linear_one_way(
         CircuitExpr::BinOp { op, lhs, rhs } => match op {
             CircuitBinOp::Mul => {
                 if let CircuitExpr::Var(name) = lhs.as_ref() {
-                    let k = to_fe(try_fold_const(rhs)?)?;
+                    let k = try_fold_const_in::<F>(rhs)?.to_field::<F>()?;
                     let val = b.div(&k)?; // fails (None) if k == 0
                     Some((name.clone(), FieldConst::from_field(val)))
                 } else if let CircuitExpr::Var(name) = rhs.as_ref() {
-                    let k = to_fe(try_fold_const(lhs)?)?;
+                    let k = try_fold_const_in::<F>(lhs)?.to_field::<F>()?;
                     let val = b.div(&k)?; // fails (None) if k == 0
                     Some((name.clone(), FieldConst::from_field(val)))
                 } else {
@@ -190,10 +206,10 @@ fn extract_linear_one_way(
             }
             CircuitBinOp::Add => {
                 if let CircuitExpr::Var(name) = lhs.as_ref() {
-                    let k = to_fe(try_fold_const(rhs)?)?;
+                    let k = try_fold_const_in::<F>(rhs)?.to_field::<F>()?;
                     Some((name.clone(), FieldConst::from_field(b.sub(&k))))
                 } else if let CircuitExpr::Var(name) = rhs.as_ref() {
-                    let k = to_fe(try_fold_const(lhs)?)?;
+                    let k = try_fold_const_in::<F>(lhs)?.to_field::<F>()?;
                     Some((name.clone(), FieldConst::from_field(b.sub(&k))))
                 } else {
                     None
@@ -201,10 +217,10 @@ fn extract_linear_one_way(
             }
             CircuitBinOp::Sub => {
                 if let CircuitExpr::Var(name) = lhs.as_ref() {
-                    let k = to_fe(try_fold_const(rhs)?)?;
+                    let k = try_fold_const_in::<F>(rhs)?.to_field::<F>()?;
                     Some((name.clone(), FieldConst::from_field(b.add(&k))))
                 } else if let CircuitExpr::Var(name) = rhs.as_ref() {
-                    let k = to_fe(try_fold_const(lhs)?)?;
+                    let k = try_fold_const_in::<F>(lhs)?.to_field::<F>()?;
                     Some((name.clone(), FieldConst::from_field(k.sub(&b))))
                 } else {
                     None
@@ -216,16 +232,51 @@ fn extract_linear_one_way(
     }
 }
 
-/// Convert a `FieldConst` to a BN254 `FieldElement`.
-///
-/// Returns `None` if the stored bytes are not valid in BN254 (>= prime).
-fn to_fe(fc: FieldConst) -> Option<FieldElement<Bn254Fr>> {
-    fc.to_field::<Bn254Fr>()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn to_fe(fc: FieldConst) -> Option<FieldElement<Bn254Fr>> {
+        fc.to_field::<Bn254Fr>()
+    }
+
+    #[test]
+    fn bls12_381_const_fold_uses_bls12_381_modulus_not_bn254() {
+        let neg_one = CircuitExpr::BinOp {
+            op: CircuitBinOp::Sub,
+            lhs: Box::new(c(0)),
+            rhs: Box::new(c(1)),
+        };
+        let folded_bn = with_active_prime(PrimeId::Bn254, || try_fold_const(&neg_one)).unwrap();
+        let folded_bls =
+            with_active_prime(PrimeId::Bls12_381, || try_fold_const(&neg_one)).unwrap();
+        assert_ne!(
+            folded_bn, folded_bls,
+            "0 - 1 must fold differently under BN254 vs BLS12-381"
+        );
+        let bls_fe = folded_bls.to_field::<Bls12_381Fr>().unwrap();
+        assert_eq!(
+            bls_fe.add(&FieldElement::<Bls12_381Fr>::one()),
+            FieldElement::<Bls12_381Fr>::zero(),
+            "BLS12-381 folded -1 must satisfy (-1) + 1 == 0 mod p_BLS12_381"
+        );
+
+        // `2 * y === 1` linear const extraction must invert 2 mod p_BLS12_381.
+        let lhs = CircuitExpr::BinOp {
+            op: CircuitBinOp::Mul,
+            lhs: Box::new(c(2)),
+            rhs: Box::new(CircuitExpr::Var("y".into())),
+        };
+        let (_, inv2_bls) = with_active_prime(PrimeId::Bls12_381, || {
+            try_extract_linear_const_eq(&lhs, &c(1))
+        })
+        .unwrap();
+        let inv2_fe = inv2_bls.to_field::<Bls12_381Fr>().unwrap();
+        assert_eq!(
+            inv2_fe.mul(&FieldElement::<Bls12_381Fr>::from_u64(2)),
+            FieldElement::<Bls12_381Fr>::one(),
+        );
+    }
 
     fn c(v: u64) -> CircuitExpr {
         CircuitExpr::Const(FieldConst::from_u64(v))

@@ -13,7 +13,9 @@ use zkc::plonkish_backend::PlonkishCompiler;
 // `F` parameter doesn't carry that information. This trait bridges the gap.
 // ---------------------------------------------------------------------------
 
-pub(super) trait Bn254Ops: FieldBackend + PoseidonParamsProvider + Sized {
+pub(in crate::commands) trait Bn254Ops:
+    FieldBackend + PoseidonParamsProvider + Sized
+{
     fn solidity_from_cs(
         _cs: &constraints::r1cs::ConstraintSystem<Self>,
         _cache_dir: &std::path::Path,

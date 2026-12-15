@@ -64,3 +64,4 @@ zkc = { path = "../zkc", features = ["test-support"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"

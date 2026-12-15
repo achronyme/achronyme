@@ -112,45 +112,53 @@ impl ReactorLoop {
             }
             Pending::Write {
                 bytes,
-                written,
+                mut written,
                 cancelled,
                 result,
             } if writable || closed => {
-                let outcome = self
-                    .connections
-                    .get_mut(&handle)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))
-                    .and_then(|stream| stream.write(&bytes[written..]));
-                match outcome {
-                    Ok(count) if written + count == bytes.len() => {
-                        self.deregister_connection(handle);
-                        let _ = result.send(Ok(NativeAsyncOutput::Int(bytes.len() as i64)));
-                    }
-                    Ok(count) => {
-                        self.pending.insert(
-                            handle,
-                            Pending::Write {
-                                bytes,
-                                written: written + count,
-                                cancelled,
-                                result,
-                            },
-                        );
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        self.pending.insert(
-                            handle,
-                            Pending::Write {
-                                bytes,
-                                written,
-                                cancelled,
-                                result,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        self.deregister_connection(handle);
-                        let _ = result.send(Err(format!("tcp write failed: {error}")));
+                // Drain until completion or `WouldBlock` so edge-triggered
+                // readiness (`epoll`) never misses a subsequent writable edge
+                // after a short partial write.
+                loop {
+                    let outcome = self
+                        .connections
+                        .get_mut(&handle)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotConnected, "connection closed")
+                        })
+                        .and_then(|stream| stream.write(&bytes[written..]));
+                    match outcome {
+                        Ok(0) => {
+                            self.deregister_connection(handle);
+                            let _ = result
+                                .send(Err("tcp write failed: zero bytes written".to_string()));
+                            break;
+                        }
+                        Ok(count) => {
+                            written += count;
+                            if written >= bytes.len() {
+                                self.deregister_connection(handle);
+                                let _ = result.send(Ok(NativeAsyncOutput::Int(bytes.len() as i64)));
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            self.pending.insert(
+                                handle,
+                                Pending::Write {
+                                    bytes,
+                                    written,
+                                    cancelled,
+                                    result,
+                                },
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            self.deregister_connection(handle);
+                            let _ = result.send(Err(format!("tcp write failed: {error}")));
+                            break;
+                        }
                     }
                 }
             }

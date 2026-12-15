@@ -143,6 +143,15 @@ pub struct CircomCompileResult {
 ///
 /// For multi-file compilation with `include` support, use [`compile_file`].
 pub fn compile_to_prove_ir(source: &str) -> Result<CircomCompileResult, CircomError> {
+    compile_to_prove_ir_with_prime(source, memory::field::PrimeId::Bn254)
+}
+
+/// Compile a `.circom` source string to ProveIR using the specified `prime_id`
+/// for field-dependent constant folding, bit widths, and Artik lifting.
+pub fn compile_to_prove_ir_with_prime(
+    source: &str,
+    prime_id: memory::field::PrimeId,
+) -> Result<CircomCompileResult, CircomError> {
     // 1. Parse
     let (program, parse_errors) = parser::parse_circom(source).map_err(|e| {
         CircomError::ParseError(vec![Diagnostic::error(
@@ -161,26 +170,28 @@ pub fn compile_to_prove_ir(source: &str) -> Result<CircomCompileResult, CircomEr
         ));
     }
 
-    compile_program(&program)
+    lowering::const_fold::with_active_prime(prime_id, || compile_program(&program))
 }
 
-/// Compile a `.circom` file to ProveIR with `include` resolution.
-///
-/// `library_dirs` are additional directories to search for `include` paths
-/// (equivalent to Circom's `-l` flag).
-///
-/// Pairs with [`ProveIR::instantiate_lysis_with_outputs`] (or the
-/// no-outputs `instantiate_lysis`) to walk the rolled loops through
-/// the Walker. Loops with loop-var-indexed signal writes stay rolled
-/// at lowering time so the Lysis lifter can per-iteration unfold them
-/// via `SymbolicIndexedEffect` rather than amplifying the body N
-/// times.
+/// Compile a `.circom` file to ProveIR with `include` resolution (BN254).
 pub fn compile_file(
     path: &Path,
     library_dirs: &[PathBuf],
 ) -> Result<CircomCompileResult, CircomError> {
+    compile_file_with_prime(path, library_dirs, memory::field::PrimeId::Bn254)
+}
+
+/// Compile a `.circom` file to ProveIR with `include` resolution under the
+/// specified `prime_id`.
+pub fn compile_file_with_prime(
+    path: &Path,
+    library_dirs: &[PathBuf],
+    prime_id: memory::field::PrimeId,
+) -> Result<CircomCompileResult, CircomError> {
     let (program, warnings) = load_and_validate_program(path, library_dirs)?;
-    compile_program_with_warnings(&program, warnings)
+    lowering::const_fold::with_active_prime(prime_id, || {
+        compile_program_with_warnings(&program, warnings)
+    })
 }
 
 /// Shared pipeline between [`compile_file`] and

@@ -40,15 +40,15 @@ impl BitWidth {
         match self {
             Self::Exact(n) => n,
             Self::AtMost(n) => n,
-            Self::Field => FIELD_BITS,
+            Self::Field => crate::lowering::const_fold::active_field_bits(),
         }
     }
 
     /// Saturate-to-`Field` constructor. Use whenever an arithmetic
-    /// rule could produce a width ≥ `FIELD_BITS`. Without this guard,
+    /// rule could produce a width ≥ active field bits. Without this guard,
     /// `u32` arithmetic would wrap and we'd silently miscompile.
     pub fn widen(n: u32) -> Self {
-        if n >= FIELD_BITS {
+        if n >= crate::lowering::const_fold::active_field_bits() {
             Self::Field
         } else {
             Self::AtMost(n)

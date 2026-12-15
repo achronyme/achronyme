@@ -774,8 +774,8 @@ fn tampered_plonkish_and_halo2_cases_are_rejected_by_lean() {
             },
         ));
         assert!(
-            c.system.verify().is_ok(),
-            "sanity: Rust verify() silently ignores OOB orphan copy"
+            c.system.verify().is_err(),
+            "Rust verify() must reject OOB orphan copy"
         );
         assert_plonk_check_rejects("orphan_copy_oob_row", &render("t1_oob_copy", &c, &t));
     }

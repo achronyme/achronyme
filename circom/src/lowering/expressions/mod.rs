@@ -34,9 +34,11 @@ use indexing::{
 };
 use operators::lower_binop;
 
-/// The default max bits for IntDiv/IntMod. Circom operates over BN254 (~254 bits).
-/// BN254 scalar field prime is ~2^253.85, requiring 254 bits for full range.
-const DEFAULT_MAX_BITS: u32 = 254;
+/// The default max bits for IntDiv/IntMod/bitwise ops in the active prime field.
+#[inline]
+pub(super) fn default_max_bits() -> u32 {
+    super::const_fold::active_field_bits()
+}
 
 /// Lower a Circom expression to a ProveIR `CircuitExpr`.
 pub fn lower_expr(
@@ -149,7 +151,7 @@ pub fn lower_expr(
                 }),
                 ast::UnaryOp::BitNot => Ok(CircuitExpr::BitNot {
                     operand: Box::new(inner),
-                    num_bits: DEFAULT_MAX_BITS,
+                    num_bits: default_max_bits(),
                 }),
             }
         }

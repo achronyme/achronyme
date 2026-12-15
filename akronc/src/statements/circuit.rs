@@ -74,9 +74,27 @@ pub(super) fn compile_circuit_decl(
         circom_imports: circom_imports::build_circom_imports_for_outer_scope(compiler),
         ..Default::default()
     };
-    let mut prove_ir =
-        ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile(&circuit_body, &outer_scope)
-            .map_err(|e| CompilerError::CompileError(format!("{e}"), span_box(span)))?;
+    let mut prove_ir = match compiler.prime_id {
+        memory::field::PrimeId::Bn254 => {
+            ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile(&circuit_body, &outer_scope)
+        }
+        memory::field::PrimeId::Bls12_381 => {
+            ir_forge::ProveIrCompiler::<memory::Bls12_381Fr>::compile(&circuit_body, &outer_scope)
+        }
+        memory::field::PrimeId::Goldilocks => {
+            ir_forge::ProveIrCompiler::<memory::GoldilocksFr>::compile(&circuit_body, &outer_scope)
+        }
+        other => {
+            return Err(CompilerError::CompileError(
+                format!(
+                    "unsupported prime `{}` for circuit declaration",
+                    other.name()
+                ),
+                span_box(span),
+            ))
+        }
+    }
+    .map_err(|e| CompilerError::CompileError(format!("{e}"), span_box(span)))?;
     prove_ir.name = Some(name.to_string());
 
     // 3. Serialize to bytes
@@ -149,10 +167,31 @@ pub(super) fn compile_import_circuit(
         )
     })?;
 
-    // 3. Compile to ProveIR via compile_circuit (self-contained)
-    let mut prove_ir =
-        ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(&source, Some(&full_path))
-            .map_err(|e| CompilerError::CompileError(format!("{e}"), span_box(span)))?;
+    // 3. Compile to ProveIR via compile_circuit (self-contained) in target prime
+    let mut prove_ir = match compiler.prime_id {
+        memory::field::PrimeId::Bn254 => {
+            ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(&source, Some(&full_path))
+        }
+        memory::field::PrimeId::Bls12_381 => {
+            ir_forge::ProveIrCompiler::<memory::Bls12_381Fr>::compile_circuit(
+                &source,
+                Some(&full_path),
+            )
+        }
+        memory::field::PrimeId::Goldilocks => {
+            ir_forge::ProveIrCompiler::<memory::GoldilocksFr>::compile_circuit(
+                &source,
+                Some(&full_path),
+            )
+        }
+        other => {
+            return Err(CompilerError::CompileError(
+                format!("unsupported prime `{}` for imported circuit", other.name()),
+                span_box(span),
+            ))
+        }
+    }
+    .map_err(|e| CompilerError::CompileError(format!("{e}"), span_box(span)))?;
     prove_ir.name = Some(alias.to_string());
 
     // 4. Serialize to bytes

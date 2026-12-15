@@ -89,7 +89,7 @@ pub(super) fn canonicalize_against_constraints<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
 ) {
-    canonicalize_against_constraints_inner(all_subs, constraints, false);
+    let _ = canonicalize_against_constraints_inner(all_subs, constraints, false);
 }
 
 /// Same as [`canonicalize_against_constraints`], but consumes and drops
@@ -99,15 +99,15 @@ pub(super) fn canonicalize_against_constraints<F: FieldBackend>(
 pub(super) fn canonicalize_against_constraints_dropping_subs<F: FieldBackend>(
     mut all_subs: SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
-) {
-    canonicalize_against_constraints_inner(&mut all_subs, constraints, true);
+) -> usize {
+    canonicalize_against_constraints_inner(&mut all_subs, constraints, true)
 }
 
 fn canonicalize_against_constraints_inner<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
     drop_subs_before_apply: bool,
-) {
+) -> usize {
     let prof = super::timing::O1Timings::from_env().enabled();
     let t0 = prof.then(std::time::Instant::now);
     let leftovers = resolve_cycles(all_subs);
@@ -115,7 +115,7 @@ fn canonicalize_against_constraints_inner<F: FieldBackend>(
     constraints.extend(leftovers);
     let t1 = prof.then(std::time::Instant::now);
     let subs_before = all_subs.len();
-    clean_constraints_inner(all_subs, constraints, drop_subs_before_apply);
+    let surviving_subs = clean_constraints_inner(all_subs, constraints, drop_subs_before_apply);
     if prof {
         eprintln!(
             "[O1] canonicalize detail: resolve_cycles={:.3}s clean_constraints={:.3}s (subs={} constraints={})",
@@ -134,6 +134,7 @@ fn canonicalize_against_constraints_inner<F: FieldBackend>(
             "no surviving constraint may reference an eliminated wire"
         );
     }
+    surviving_subs
 }
 
 fn constraint_references_key<F: FieldBackend>(
@@ -158,9 +159,10 @@ fn clean_constraints_inner<F: FieldBackend>(
     all_subs: &mut SubstitutionMap<F>,
     constraints: &mut Vec<Constraint<F>>,
     drop_subs_before_apply: bool,
-) {
+) -> usize {
+    let subs_after_cycles = all_subs.len();
     if all_subs.is_empty() || constraints.is_empty() {
-        return;
+        return subs_after_cycles;
     }
     let prof = super::timing::O1Timings::from_env().enabled();
     let t_uses = prof.then(std::time::Instant::now);
@@ -231,9 +233,11 @@ fn clean_constraints_inner<F: FieldBackend>(
                 }
             }
         }
-        let mut keys = Vec::with_capacity(map.len());
-        let mut counts = Vec::with_capacity(map.len());
-        for (k, v) in map {
+        let mut pairs: Vec<(usize, usize)> = map.into_iter().collect();
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        let mut keys = Vec::with_capacity(pairs.len());
+        let mut counts = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
             keys.push(k);
             counts.push(v);
         }
@@ -241,7 +245,7 @@ fn clean_constraints_inner<F: FieldBackend>(
     };
     let dt_uses = t_uses.map(|t| t.elapsed());
     if referenced_keys.is_empty() {
-        return;
+        return all_subs.len();
     }
 
     let t_flat1 = prof.then(std::time::Instant::now);
@@ -347,6 +351,7 @@ fn clean_constraints_inner<F: FieldBackend>(
             );
         }
     }
+    let reverted_count = revert.len();
     drop(revert);
 
     // Every non-referenced internal DAG node (~90% of `flat` on ECDSAVerify)
@@ -412,6 +417,7 @@ fn clean_constraints_inner<F: FieldBackend>(
                 .as_secs_f64(),
         );
     }
+    subs_after_cycles.saturating_sub(reverted_count)
 }
 
 #[inline]
@@ -1094,7 +1100,7 @@ impl<F: FieldBackend> RawSubs<'_, F> {
 pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
     mut all_subs: SubstitutionMap<F>,
     pool: &mut crate::r1cs::ConstraintPool<F>,
-) {
+) -> usize {
     let prof = super::timing::O1Timings::from_env().enabled();
     let t0 = prof.then(std::time::Instant::now);
     let leftovers = resolve_cycles(&mut all_subs);
@@ -1103,21 +1109,27 @@ pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
         pool.push_constraint(&c.a, &c.b, &c.c);
     }
 
+    let subs_after_cycles = all_subs.len();
     if all_subs.is_empty() || pool.is_empty() {
-        return;
+        return subs_after_cycles;
     }
 
     let t1 = prof.then(std::time::Instant::now);
-    let subs_before = all_subs.len();
+    let subs_before = subs_after_cycles;
     let key_filter = SubKeyFilter::from_subs(&all_subs);
 
     // Count direct references to substitution keys across the pool with zero
-    // LC allocations.
+    // LC allocations, guarding dense counter allocation with `DENSE_USE_LIMIT`
+    // and sorting sparse fallback keys so 1-core and N-thread DAGs match.
+    const DENSE_USE_LIMIT: usize = 32_000_000;
     let n = pool.len();
-    let (referenced_keys, direct_counts): (Vec<usize>, Vec<usize>) =
+    let (referenced_keys, direct_counts): (Vec<usize>, Vec<usize>) = if let Some((min_key, span)) =
+        key_filter
+            .dense_range()
+            .filter(|&(_, s)| s <= DENSE_USE_LIMIT)
+    {
         if n >= PARALLEL_CLEAN_THRESHOLD && rayon::current_num_threads() > 1 {
-            let max_key = all_subs.keys().copied().max().unwrap_or(0);
-            let counts: Vec<AtomicU32> = (0..=max_key).map(|_| AtomicU32::new(0)).collect();
+            let counts: Vec<AtomicU32> = (0..span).map(|_| AtomicU32::new(0)).collect();
             let pool_ref: &crate::r1cs::ConstraintPool<F> = pool;
             const CHUNK: usize = 2048;
             let num_chunks = n.div_ceil(CHUNK);
@@ -1129,7 +1141,7 @@ pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
                     for arm in [a, b, c] {
                         pool_ref.for_each_arm_var(arm, |v| {
                             if key_filter.contains(&all_subs, v) {
-                                counts[v].fetch_add(1, Ordering::Relaxed);
+                                counts[v - min_key].fetch_add(1, Ordering::Relaxed);
                             }
                         });
                     }
@@ -1137,37 +1149,61 @@ pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
             });
             let mut keys = Vec::new();
             let mut cnts = Vec::new();
-            for (v, c) in counts.into_iter().enumerate() {
+            for (rel, c) in counts.into_iter().enumerate() {
                 let count = c.into_inner() as usize;
                 if count > 0 {
-                    keys.push(v);
+                    keys.push(min_key + rel);
                     cnts.push(count);
                 }
             }
             (keys, cnts)
         } else {
-            let mut map: FxHashMap<usize, usize> = FxHashMap::default();
+            let mut counts = vec![0u32; span];
             for idx in 0..n {
                 let [a, b, c] = pool.row_arms(idx);
                 for arm in [a, b, c] {
                     pool.for_each_arm_var(arm, |v| {
                         if key_filter.contains(&all_subs, v) {
-                            *map.entry(v).or_insert(0) += 1;
+                            counts[v - min_key] += 1;
                         }
                     });
                 }
             }
-            let mut keys = Vec::with_capacity(map.len());
-            let mut cnts = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                keys.push(k);
-                cnts.push(v);
+            let mut keys = Vec::new();
+            let mut cnts = Vec::new();
+            for (rel, count) in counts.into_iter().enumerate() {
+                if count > 0 {
+                    keys.push(min_key + rel);
+                    cnts.push(count as usize);
+                }
             }
             (keys, cnts)
-        };
+        }
+    } else {
+        let mut map: FxHashMap<usize, usize> = FxHashMap::default();
+        for idx in 0..n {
+            let [a, b, c] = pool.row_arms(idx);
+            for arm in [a, b, c] {
+                pool.for_each_arm_var(arm, |v| {
+                    if key_filter.contains(&all_subs, v) {
+                        *map.entry(v).or_insert(0) += 1;
+                    }
+                });
+            }
+        }
+        let mut pairs: Vec<(usize, usize)> = map.into_iter().collect();
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        let mut keys = Vec::with_capacity(pairs.len());
+        let mut cnts = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            keys.push(k);
+            cnts.push(v);
+        }
+        (keys, cnts)
+    };
 
     if referenced_keys.is_empty() {
-        return;
+        return subs_after_cycles;
     }
 
     let dag = ReachableDag::build(&referenced_keys, &all_subs, &key_filter);
@@ -1243,6 +1279,7 @@ pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
             });
         }
     }
+    let reverted_count = revert.len();
     drop(revert);
 
     for id in 0..num_nodes {
@@ -1320,4 +1357,5 @@ pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
             pool.len(),
         );
     }
+    subs_after_cycles.saturating_sub(reverted_count)
 }

@@ -21,7 +21,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             slot_catalog: None,
             compact_pub_count: 0,
             compact_wit_count: 0,
-            prime_id: PrimeId::Bn254,
+            prime_id: F::PRIME_ID,
             poseidon_params: None,
             witness_ops: SegmentedVec::new(),
             proven_boolean: DenseVarSet::new(),
@@ -484,10 +484,22 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// rc.compile_ir(&prog).unwrap();
     /// assert!(rc.cs.num_constraints() > 0);
     /// ```
+    fn ensure_prime_matches_backend(&self) -> Result<(), R1CSError> {
+        if self.prime_id != F::PRIME_ID {
+            return Err(R1CSError::EvalError(format!(
+                "R1CSCompiler prime_id `{}` does not match field backend `{}`",
+                self.prime_id.name(),
+                F::PRIME_ID.name()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn compile_ir(&mut self, program: &IrProgram<F>) -> Result<(), R1CSError>
     where
         F: PoseidonParamsProvider,
     {
+        self.ensure_prime_matches_backend()?;
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();
@@ -513,6 +525,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         F: PoseidonParamsProvider,
         I: IntoIterator<Item = IrInstruction<F>>,
     {
+        self.ensure_prime_matches_backend()?;
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();
@@ -543,6 +556,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 let v = self.cs.alloc_input();
                 if self.track_input_metadata {
                     let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                    assert!(
+                        raw_var & (1u32 << 31) == 0,
+                        "wire index exceeded 31-bit compact limit"
+                    );
                     self.compact_slot_records
                         .push((slot.0, raw_var | (1u32 << 31)));
                     self.compact_pub_count += 1;
@@ -553,6 +570,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
                 let v = self.cs.alloc_witness();
                 if self.track_input_metadata {
                     let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                    assert!(
+                        raw_var & (1u32 << 31) == 0,
+                        "wire index exceeded 31-bit compact limit"
+                    );
                     self.compact_slot_records.push((slot.0, raw_var));
                     self.compact_wit_count += 1;
                 }
@@ -577,6 +598,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     where
         F: PoseidonParamsProvider,
     {
+        self.ensure_prime_matches_backend()?;
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();

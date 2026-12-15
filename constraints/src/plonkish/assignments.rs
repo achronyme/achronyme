@@ -60,6 +60,15 @@ impl<F: FieldBackend> Assignments<F> {
             }
         }
     }
+
+    /// Synchronize the tracked row count to `num_rows`, truncating stale tail
+    /// rows when a system shrinks after finalization (e.g. `finalize_lookup_tables`).
+    pub fn set_num_rows(&mut self, num_rows: usize) {
+        self.num_rows = num_rows;
+        for vals in self.values.values_mut() {
+            vals.resize(num_rows, FieldElement::<F>::zero());
+        }
+    }
 }
 
 // ============================================================================

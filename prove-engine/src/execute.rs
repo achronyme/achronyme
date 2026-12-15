@@ -1,48 +1,86 @@
 use std::collections::HashMap;
 
 use akron::{ProveError, ProveHandler, ProveResult};
-use memory::FieldElement;
+use constraints::PoseidonParamsProvider;
+use memory::field::PrimeId;
+use memory::{Bls12_381Fr, Bn254Fr, FieldBackend, FieldElement};
 
 use crate::{walk_circom_hints, ProveBackend, ProveEngine};
 
-impl ProveHandler for ProveEngine {
-    fn execute_prove_ir(
-        &self,
-        prove_ir_bytes: &[u8],
-        scope_values: &HashMap<String, FieldElement>,
-    ) -> Result<ProveResult, ProveError> {
-        // 1. Deserialize ProveIR from bytes
-        let (prove_ir, _prime_id) = ir_forge::ProveIR::from_bytes(prove_ir_bytes)
-            .map_err(|e| ProveError::IrLowering(format!("ProveIR deserialization: {e}")))?;
+fn vm_fe_to_bls12_381(fe: FieldElement<Bn254Fr>) -> FieldElement<Bls12_381Fr> {
+    let canon = fe.to_canonical();
+    let neg = fe.neg();
+    let neg_canon = neg.to_canonical();
+    let is_neg = [neg_canon[3], neg_canon[2], neg_canon[1], neg_canon[0]]
+        < [canon[3], canon[2], canon[1], canon[0]];
+    if is_neg {
+        let pos = FieldElement::<Bls12_381Fr>::from_le_bytes(&neg.to_le_bytes())
+            .expect("BN254 canonical element fits strictly inside BLS12-381");
+        pos.neg()
+    } else {
+        FieldElement::<Bls12_381Fr>::from_le_bytes(&fe.to_le_bytes())
+            .expect("BN254 canonical element fits strictly inside BLS12-381")
+    }
+}
 
-        // 2. Instantiate with scope values (captures resolved here)
-        //    via Lysis (Walker → InterningSink → materialise). The R1CS
-        //    backend drops the program right after constraint emission
-        //    and reads none of its metadata maps, so it takes the lean
-        //    instantiate — on large circuits the maps are the dominant
-        //    share of the materialized program's heap. Flows that keep
-        //    the program (Plonkish compile, circuit stats) stay on the
-        //    full instantiate.
+fn collect_inputs<F: FieldBackend>(
+    prove_ir: &ir_forge::ProveIR,
+    scope_values: &HashMap<String, FieldElement<F>>,
+) -> Result<HashMap<String, FieldElement<F>>, ProveError> {
+    let mut inputs = HashMap::new();
+    for input in prove_ir
+        .public_inputs
+        .iter()
+        .chain(prove_ir.witness_inputs.iter())
+    {
+        match &input.array_size {
+            Some(ir_forge::ArraySize::Literal(n)) => {
+                for i in 0..*n {
+                    let elem_name = format!("{}_{i}", input.name);
+                    let fe = scope_values.get(&elem_name).ok_or_else(|| {
+                        ProveError::IrLowering(format!("variable `{elem_name}` not found in scope"))
+                    })?;
+                    inputs.insert(elem_name, *fe);
+                }
+            }
+            None => {
+                let fe = scope_values.get(&input.name).ok_or_else(|| {
+                    ProveError::IrLowering(format!("variable `{}` not found in scope", input.name))
+                })?;
+                inputs.insert(input.name.clone(), *fe);
+            }
+            Some(ir_forge::ArraySize::Capture(_)) => {}
+        }
+    }
+    for cap in &prove_ir.captures {
+        let fe = scope_values.get(&cap.name).ok_or_else(|| {
+            ProveError::IrLowering(format!("capture `{}` not found in scope", cap.name))
+        })?;
+        inputs.insert(cap.name.clone(), *fe);
+    }
+    Ok(inputs)
+}
+
+impl ProveEngine {
+    fn instantiate_and_stats<F: FieldBackend + PoseidonParamsProvider>(
+        &self,
+        prove_ir: &ir_forge::ProveIR,
+        scope_values: &HashMap<String, FieldElement<F>>,
+    ) -> Result<(ir::IrProgram<F>, Option<ir::stats::CircuitStats>), ProveError> {
         let lean = matches!(self.opts.backend, ProveBackend::R1cs) && !self.opts.circuit_stats;
         let program = if lean {
-            // Fused pipeline: the pass pipeline runs against the
-            // interner's emission events and the program materializes
-            // once, already optimized — the unoptimized instruction
-            // Vec never exists.
             let bundle = prove_ir
-                .instantiate_lysis_lean_sink(scope_values)
+                .instantiate_lysis_lean_sink::<F>(scope_values)
                 .map_err(|e| ProveError::IrLowering(format!("{e}")))?;
             ir::passes::fused::optimize_lean_sink(bundle).program
         } else {
             let mut program = prove_ir
-                .instantiate_lysis(scope_values)
+                .instantiate_lysis::<F>(scope_values)
                 .map_err(|e| ProveError::IrLowering(format!("{e}")))?;
             ir::passes::optimize(&mut program);
             program
         };
 
-        // 3b. Build the pre-optimization estimate if enabled. The R1CS path
-        // attaches its exact finalized count before publishing the stats.
         let circuit_stats = if self.opts.circuit_stats {
             let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
             let name = prove_ir.name.as_deref();
@@ -52,80 +90,66 @@ impl ProveHandler for ProveEngine {
         } else {
             None
         };
+        Ok((program, circuit_stats))
+    }
+}
 
-        // 4. Build input map from scope_values (public + witness + capture names).
-        //    Validate that all required values are present.
-        let mut inputs = HashMap::new();
-        for input in prove_ir
-            .public_inputs
-            .iter()
-            .chain(prove_ir.witness_inputs.iter())
-        {
-            match &input.array_size {
-                Some(ir_forge::ArraySize::Literal(n)) => {
-                    for i in 0..*n {
-                        let elem_name = format!("{}_{i}", input.name);
-                        let fe = scope_values.get(&elem_name).ok_or_else(|| {
-                            ProveError::IrLowering(format!(
-                                "variable `{elem_name}` not found in scope"
-                            ))
-                        })?;
-                        inputs.insert(elem_name, *fe);
-                    }
-                }
-                None => {
-                    let fe = scope_values.get(&input.name).ok_or_else(|| {
-                        ProveError::IrLowering(format!(
-                            "variable `{}` not found in scope",
-                            input.name
-                        ))
-                    })?;
-                    inputs.insert(input.name.clone(), *fe);
-                }
-                Some(ir_forge::ArraySize::Capture(_)) => {
-                    // Capture-sized arrays: elements were expanded during instantiation.
-                    // The individual element names are already in scope_values.
-                }
-            }
-        }
-        for cap in &prove_ir.captures {
-            let fe = scope_values.get(&cap.name).ok_or_else(|| {
-                ProveError::IrLowering(format!("capture `{}` not found in scope", cap.name))
-            })?;
-            inputs.insert(cap.name.clone(), *fe);
+impl ProveHandler for ProveEngine {
+    fn execute_prove_ir(
+        &self,
+        prove_ir_bytes: &[u8],
+        scope_values: &HashMap<String, FieldElement>,
+    ) -> Result<ProveResult, ProveError> {
+        // 1. Deserialize ProveIR from bytes and verify its serialized prime
+        //    matches the engine's target curve so BN254-folded constants can
+        //    never silently enter a BLS12-381 proof (or vice versa).
+        let (prove_ir, serialized_prime) = ir_forge::ProveIR::from_bytes(prove_ir_bytes)
+            .map_err(|e| ProveError::IrLowering(format!("ProveIR deserialization: {e}")))?;
+        if serialized_prime != self.opts.prime_id {
+            return Err(ProveError::IrLowering(format!(
+                "ProveIR was compiled for prime `{}` but prove engine targets `{}`",
+                serialized_prime.name(),
+                self.opts.prime_id.name()
+            )));
         }
 
-        // 4b. Circom witness hints: templates imported via `import { T } from "x.circom"`
-        //     may produce `CircuitNode::WitnessHint { name, hint }` nodes for intermediate
-        //     signals that are witness-only (e.g., `IsZero`'s `inv <-- 1/in`). The IR
-        //     evaluator treats these as `Instruction::Input { Witness }` wires, so their
-        //     values must be computed off-circuit and supplied in the inputs map before
-        //     R1CS / Plonkish compilation. Reuses the same `compute_witness_hints` helper
-        //     that `ach circom` uses for standalone circuits.
-        //
-        //     `compute_witness_hints` walks the whole ProveIR body, including the
-        //     library-mode wiring `Let`s emitted by `instantiate_template_into`, so the
-        //     mangled `{prefix}.sig` names in hint expressions resolve against the
-        //     caller-supplied values. The returned map supersets `inputs`; we merge it
-        //     back, keeping existing keys authoritative so explicit public / witness
-        //     values always win over hint-computed ones.
-        //     The same big-integer `<--` hints are lifted into Artik programs
-        //     that the R1CS witness fill re-executes. Routing this hint walk
-        //     through a shared `ArtikMemo` lets the fill reuse these results
-        //     instead of recomputing them; the cache is content-addressed, so
-        //     the witness is byte-identical with or without it.
-        //
-        //     The R1CS path runs the walk after constraint emission (the
-        //     hint env then never coexists with the program); the Plonkish
-        //     compiler reads the full input map up front, so its walk stays
-        //     here.
         match self.opts.backend {
-            ProveBackend::R1cs => self.prove_r1cs(program, &prove_ir, inputs, circuit_stats),
+            ProveBackend::R1cs => match self.opts.prime_id {
+                PrimeId::Bn254 => {
+                    let (program, circuit_stats) =
+                        self.instantiate_and_stats::<Bn254Fr>(&prove_ir, scope_values)?;
+                    let inputs = collect_inputs::<Bn254Fr>(&prove_ir, scope_values)?;
+                    self.prove_r1cs_bn254(program, &prove_ir, inputs, circuit_stats)
+                }
+                PrimeId::Bls12_381 => {
+                    let bls_scope: HashMap<String, FieldElement<Bls12_381Fr>> = scope_values
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), vm_fe_to_bls12_381(v)))
+                        .collect();
+                    let (program, circuit_stats) =
+                        self.instantiate_and_stats::<Bls12_381Fr>(&prove_ir, &bls_scope)?;
+                    let inputs = collect_inputs::<Bls12_381Fr>(&prove_ir, &bls_scope)?;
+                    self.prove_r1cs_bls12_381(program, &prove_ir, inputs, circuit_stats)
+                }
+                other => Err(ProveError::ProofGeneration(format!(
+                    "Groth16 proof generation not supported for prime `{}`",
+                    other.name()
+                ))),
+            },
             ProveBackend::Plonkish => {
+                if self.opts.prime_id != PrimeId::Bn254 {
+                    return Err(ProveError::ProofGeneration(format!(
+                        "Plonkish/Halo2 proving is only supported for bn254, got `{}`",
+                        self.opts.prime_id.name()
+                    )));
+                }
+                let (program, circuit_stats) =
+                    self.instantiate_and_stats::<Bn254Fr>(&prove_ir, scope_values)?;
+                let mut inputs = collect_inputs::<Bn254Fr>(&prove_ir, scope_values)?;
                 if let Some(stats) = circuit_stats {
                     self.observer.on_circuit_stats(stats);
                 }
-                let mut artik_memo = artik::ArtikMemo::<memory::Bn254Fr>::new();
+                let mut artik_memo = artik::ArtikMemo::<Bn254Fr>::new();
                 walk_circom_hints(&prove_ir, &mut inputs, &mut artik_memo)?;
                 self.prove_plonkish(&program, &inputs)
             }

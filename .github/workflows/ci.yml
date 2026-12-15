@@ -46,6 +46,7 @@ jobs:
 
   test:
     name: Test
+    timeout-minutes: 30
     # Never schedule untrusted fork PRs on the self-hosted workstation.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-24.04' }}
     concurrency:
@@ -79,16 +80,21 @@ jobs:
         run: cargo build --workspace
 
       - name: Test
+        env:
+          AKRON_JIT_CACHE: "0"
         run: cargo test --workspace
 
       - name: Doctests
         run: cargo test --doc --workspace
 
       - name: Integration tests
+        env:
+          AKRON_JIT_CACHE: "0"
         run: bash test/run_tests.sh
 
   formal:
     name: Formal Verification (Lean 4)
+    timeout-minutes: 20
     # Never schedule untrusted fork PRs on the self-hosted workstation.
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted", "lean4"]' || '["ubuntu-24.04"]') }}
     steps:

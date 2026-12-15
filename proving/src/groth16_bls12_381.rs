@@ -19,6 +19,16 @@ use crate::groth16;
 // Public API (BLS12-381-specialized wrappers)
 // ============================================================================
 
+fn ensure_bls12_381<B: FieldBackend>() -> Result<(), String> {
+    if B::PRIME_ID != memory::field::PrimeId::Bls12_381 {
+        return Err(format!(
+            "BLS12-381 Groth16 prover requires a bls12-381 ConstraintSystem, got `{}`",
+            B::PRIME_ID.name()
+        ));
+    }
+    Ok(())
+}
+
 /// Run trusted setup (or load cached keys) for BLS12-381 Groth16.
 pub fn setup_keys<B: FieldBackend>(
     cs: &ConstraintSystem<B>,
@@ -31,6 +41,7 @@ pub fn setup_keys<B: FieldBackend>(
     ),
     String,
 > {
+    ensure_bls12_381::<B>()?;
     groth16::setup_keys::<_, Bls12_381>(cs, cache_dir, "bls12-381", key_source)
 }
 
@@ -40,6 +51,7 @@ pub fn setup_vk_only<B: FieldBackend>(
     cache_dir: &Path,
     key_source: &groth16::ProvingKeySource,
 ) -> Result<ark_groth16::VerifyingKey<Bls12_381>, String> {
+    ensure_bls12_381::<B>()?;
     groth16::setup_vk_only::<_, Bls12_381>(cs, cache_dir, "bls12-381", key_source)
 }
 
@@ -50,6 +62,7 @@ pub fn generate_proof<B: FieldBackend>(
     cache_dir: &Path,
     key_source: &groth16::ProvingKeySource,
 ) -> Result<ProveResult, String> {
+    ensure_bls12_381::<B>()?;
     let (proof, vk, public_inputs) = groth16::generate_proof_raw::<_, Bls12_381>(
         cs,
         witness,

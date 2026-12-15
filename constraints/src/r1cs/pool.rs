@@ -51,19 +51,19 @@ impl ArmRef {
 
     #[inline]
     pub fn unit_var(var: u32) -> Self {
-        debug_assert!(var <= PAYLOAD_MASK, "variable index exceeded 2^30");
+        assert!(var <= PAYLOAD_MASK, "variable index exceeded 2^30");
         Self((TAG_UNIT << TAG_SHIFT) | var)
     }
 
     #[inline]
     fn single_idx(idx: u32) -> Self {
-        debug_assert!(idx <= PAYLOAD_MASK, "term index exceeded 2^30");
+        assert!(idx <= PAYLOAD_MASK, "term index exceeded 2^30");
         Self((TAG_SINGLE << TAG_SHIFT) | idx)
     }
 
     #[inline]
     fn span_idx(idx: u32) -> Self {
-        debug_assert!(idx <= PAYLOAD_MASK, "span index exceeded 2^30");
+        assert!(idx <= PAYLOAD_MASK, "span index exceeded 2^30");
         Self((TAG_SPAN << TAG_SHIFT) | idx)
     }
 
@@ -149,11 +149,13 @@ impl<F: FieldBackend> ConstraintPool<F> {
     }
 
     #[inline]
-    pub fn push_lc(&mut self, lc: &LinearCombination<F>) -> ArmRef {
-        let terms = lc.terms();
+    fn push_simplified_terms(&mut self, terms: &[(Variable, FieldElement<F>)]) -> ArmRef {
         match terms {
             [] => ArmRef::ZERO,
             [(var, coeff)] => {
+                if coeff.is_zero() {
+                    return ArmRef::ZERO;
+                }
                 let v = u32::try_from(var.index()).expect("variable index exceeded u32");
                 if *coeff == FieldElement::<F>::one() {
                     ArmRef::unit_var(v)
@@ -177,6 +179,16 @@ impl<F: FieldBackend> ConstraintPool<F> {
                 self.spans.push((start, len));
                 ArmRef::span_idx(span_idx as u32)
             }
+        }
+    }
+
+    #[inline]
+    pub fn push_lc(&mut self, lc: &LinearCombination<F>) -> ArmRef {
+        if lc.is_simplified() {
+            self.push_simplified_terms(lc.terms())
+        } else {
+            let simplified = lc.simplify();
+            self.push_simplified_terms(simplified.terms())
         }
     }
 
@@ -511,7 +523,7 @@ impl<F: FieldBackend> ConstraintPool<F> {
         buf.extend_from_slice(&n.to_le_bytes());
         self.for_each_arm_term(arm, |v, c| {
             buf.extend_from_slice(&(v as u32).to_le_bytes());
-            buf.extend_from_slice(&c.to_le_bytes());
+            buf.extend_from_slice(&c.to_le_bytes()[..F::BYTE_SIZE]);
         });
     }
 

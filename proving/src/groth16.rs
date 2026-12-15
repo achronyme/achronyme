@@ -21,7 +21,7 @@ use memory::{Bn254Fr, FieldBackend, FieldElement};
 
 mod cache;
 pub use cache::cache_key;
-use cache::{load_cached_keys, load_cached_vk, save_cached_keys, save_cached_vk};
+use cache::{load_cached_keys, load_cached_vk, save_cached_keys};
 
 // ============================================================================
 // Trusted-setup honesty
@@ -266,6 +266,13 @@ pub fn setup_keys<B: FieldBackend, E: Pairing>(
 ) -> Result<(ark_groth16::ProvingKey<E>, ark_groth16::VerifyingKey<E>), String> {
     authorize_local_setup(key_source)?;
     let (compacted, _gather) = cs.compact_referenced();
+    if compacted.num_constraints() != cs.num_constraints() {
+        return Err(format!(
+            "compaction lost constraints ({} != {})",
+            compacted.num_constraints(),
+            cs.num_constraints()
+        ));
+    }
     setup_keys_compacted(compacted, cache_dir, curve_tag)
 }
 
@@ -278,7 +285,7 @@ fn setup_keys_compacted<B: FieldBackend, E: Pairing>(
     let key = cache_key(&cs, curve_tag);
     let cache_subdir = cache_dir.join(&key);
 
-    if let Some(keys) = load_cached_keys::<E>(&cache_subdir) {
+    if let Some(keys) = load_cached_keys::<E>(&cache_subdir, cs.num_pub_inputs()) {
         Ok(keys)
     } else {
         let setup_circuit = AchronymeCircuit { cs, witness: None };
@@ -292,8 +299,9 @@ fn setup_keys_compacted<B: FieldBackend, E: Pairing>(
 /// Run trusted setup and return only the verifying key.
 ///
 /// Compacts the system exactly like [`setup_keys`] and
-/// [`generate_proof_raw`], so the verifying key matches the proofs
-/// those produce.
+/// [`generate_proof_raw`], and caches both `pk` and `vk` so a subsequent
+/// proof generation hits the exact same verifying key instead of regenerating
+/// and clobbering it.
 pub fn setup_vk_only<B: FieldBackend, E: Pairing>(
     cs: &ConstraintSystem<B>,
     cache_dir: &Path,
@@ -302,10 +310,17 @@ pub fn setup_vk_only<B: FieldBackend, E: Pairing>(
 ) -> Result<ark_groth16::VerifyingKey<E>, String> {
     authorize_local_setup(key_source)?;
     let (compacted, _gather) = cs.compact_referenced();
+    if compacted.num_constraints() != cs.num_constraints() {
+        return Err(format!(
+            "compaction lost constraints ({} != {})",
+            compacted.num_constraints(),
+            cs.num_constraints()
+        ));
+    }
     let key = cache_key(&compacted, curve_tag);
     let cache_subdir = cache_dir.join(&key);
 
-    if let Some(vk) = load_cached_vk::<E>(&cache_subdir) {
+    if let Some(vk) = load_cached_vk::<E>(&cache_subdir, compacted.num_pub_inputs()) {
         return Ok(vk);
     }
 
@@ -313,9 +328,9 @@ pub fn setup_vk_only<B: FieldBackend, E: Pairing>(
         cs: compacted,
         witness: None,
     };
-    let (_pk, vk) = Groth16::<E>::circuit_specific_setup(setup_circuit, &mut OsRng)
+    let (pk, vk) = Groth16::<E>::circuit_specific_setup(setup_circuit, &mut OsRng)
         .map_err(|e| format!("Groth16 setup failed: {e}"))?;
-    save_cached_vk(&cache_subdir, &vk)?;
+    save_cached_keys(&cache_subdir, &pk, &vk)?;
     Ok(vk)
 }
 
@@ -344,7 +359,21 @@ pub fn generate_proof_raw<B: FieldBackend, E: Pairing>(
     String,
 > {
     authorize_local_setup(key_source)?;
+    if witness.len() != cs.num_variables() {
+        return Err(format!(
+            "witness length {} does not match circuit variable count {}",
+            witness.len(),
+            cs.num_variables()
+        ));
+    }
     let (compacted, gather) = cs.compact_referenced();
+    if compacted.num_constraints() != cs.num_constraints() {
+        return Err(format!(
+            "compaction lost constraints ({} != {})",
+            compacted.num_constraints(),
+            cs.num_constraints()
+        ));
+    }
     let gathered_witness: Vec<FieldElement<B>> = gather.iter().map(|&old| witness[old]).collect();
     drop(gather);
 
@@ -557,6 +586,117 @@ mod tests {
         let valid2 =
             Groth16::<Bn254>::verify(&vk_only, &public_inputs2, &proof2).expect("verification ran");
         assert!(valid2);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Regression for CRITICAL #1: a `ConstraintSystem` in compact-pool mode
+    /// (`enable_compact_pool()`) must preserve all pool constraints through
+    /// `compact_referenced` inside `generate_proof_raw` and `setup_vk_only`,
+    /// rejecting forged public inputs.
+    #[test]
+    fn compact_pool_groth16_proves_honest_and_rejects_forged_public_input() {
+        use ark_bn254::{Bn254, Fr as ArkFr};
+        use constraints::r1cs::LinearCombination;
+
+        let mut cs = ConstraintSystem::<Bn254Fr>::new();
+        cs.enable_compact_pool();
+        let public = cs.alloc_input();
+        let x = cs.alloc_witness();
+        let _dead = cs.alloc_witness();
+        cs.enforce(
+            LinearCombination::from_variable(x),
+            LinearCombination::from_variable(x),
+            LinearCombination::from_variable(public),
+        );
+        assert_eq!(cs.num_constraints(), 1);
+
+        let witness = vec![
+            FieldElement::<Bn254Fr>::from_u64(1),
+            FieldElement::<Bn254Fr>::from_u64(49),
+            FieldElement::<Bn254Fr>::from_u64(7),
+            FieldElement::<Bn254Fr>::from_u64(999),
+        ];
+        cs.verify(&witness).expect("pool witness satisfies");
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("ach-groth16-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let (proof, vk, public_inputs) = generate_proof_raw::<Bn254Fr, Bn254>(
+            &cs,
+            &witness,
+            &cache_dir,
+            "bn254-pool-test",
+            &ProvingKeySource::InsecureLocal,
+        )
+        .expect("proof over compact-pool system");
+
+        assert!(
+            Groth16::<Bn254>::verify(&vk, &public_inputs, &proof).expect("verify honest"),
+            "honest proof over compact-pool R1CS must verify"
+        );
+        let forged_public = vec![ArkFr::from(48u64)];
+        assert!(
+            !Groth16::<Bn254>::verify(&vk, &forged_public, &proof).expect("verify forged"),
+            "forged public input MUST be rejected on compact-pool R1CS"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Regression for HIGH VK-clobbering bug: calling `setup_vk_only` first
+    /// (e.g. `--solidity`) and then `generate_proof_raw` on the same cache dir
+    /// must keep a consistent `(pk, vk)` pair so proofs verify against the
+    /// earlier exported verifying key.
+    #[test]
+    fn setup_vk_only_then_generate_proof_preserves_verifying_key() {
+        use ark_bn254::Bn254;
+        use constraints::r1cs::LinearCombination;
+
+        let mut cs = ConstraintSystem::<Bn254Fr>::new();
+        let public = cs.alloc_input();
+        let x = cs.alloc_witness();
+        cs.enforce(
+            LinearCombination::from_variable(x),
+            LinearCombination::from_variable(x),
+            LinearCombination::from_variable(public),
+        );
+        let witness = vec![
+            FieldElement::<Bn254Fr>::from_u64(1),
+            FieldElement::<Bn254Fr>::from_u64(81),
+            FieldElement::<Bn254Fr>::from_u64(9),
+        ];
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("ach-groth16-vkfirst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let vk_first = setup_vk_only::<Bn254Fr, Bn254>(
+            &cs,
+            &cache_dir,
+            "bn254-vkfirst",
+            &ProvingKeySource::InsecureLocal,
+        )
+        .expect("setup_vk_only first");
+
+        let (proof, vk_after, public_inputs) = generate_proof_raw::<Bn254Fr, Bn254>(
+            &cs,
+            &witness,
+            &cache_dir,
+            "bn254-vkfirst",
+            &ProvingKeySource::InsecureLocal,
+        )
+        .expect("generate_proof_raw after setup_vk_only");
+
+        assert_eq!(
+            vk_first, vk_after,
+            "generate_proof_raw must reuse the keypair created by setup_vk_only"
+        );
+        assert!(
+            Groth16::<Bn254>::verify(&vk_first, &public_inputs, &proof).expect("verify"),
+            "proof must verify against VK produced earlier by setup_vk_only"
+        );
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

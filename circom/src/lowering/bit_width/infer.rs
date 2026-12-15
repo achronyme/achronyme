@@ -1,6 +1,6 @@
 use ir_forge::types::{CircuitBinOp, CircuitExpr, CircuitUnaryOp, FieldConst};
 
-use super::{BitWidth, InferenceCtx, FIELD_BITS};
+use super::{BitWidth, InferenceCtx};
 
 /// Bit-length of a `FieldConst` interpreted as an unsigned integer.
 /// Returns `0` for the zero constant; `1` for `1`; `n` for a value in
@@ -197,7 +197,9 @@ fn shift_right_width(op_w: BitWidth, shift: u32) -> BitWidth {
     match op_w {
         BitWidth::Exact(n) => BitWidth::AtMost(n.saturating_sub(shift)),
         BitWidth::AtMost(n) => BitWidth::AtMost(n.saturating_sub(shift)),
-        BitWidth::Field => BitWidth::AtMost(FIELD_BITS.saturating_sub(shift)),
+        BitWidth::Field => {
+            BitWidth::AtMost(crate::lowering::const_fold::active_field_bits().saturating_sub(shift))
+        }
     }
 }
 

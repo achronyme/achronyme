@@ -111,7 +111,7 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
             final_rows = final_rows.max(table.values.len());
         }
         self.system.num_rows = final_rows;
-        self.system.assignments.ensure_rows(self.system.num_rows);
+        self.system.assignments.set_num_rows(self.system.num_rows);
 
         // B4 fix: pad lookup table fixed columns by duplicating the last valid
         // entry instead of leaving zeros. Zero-filled lookup columns are a
@@ -174,5 +174,10 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         let mut bits: Vec<u32> = self.range_tables.keys().copied().collect();
         bits.sort();
         bits
+    }
+
+    /// Look up the lookup-table index for a given range-table bit width.
+    pub fn range_table_index(&self, bits: u32) -> Option<usize> {
+        self.range_tables.get(&bits).copied()
     }
 }

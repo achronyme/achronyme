@@ -45,7 +45,10 @@ pub(super) fn run_r1cs_pipeline<F, H>(
     key_source: &proving::groth16::ProvingKeySource,
 ) -> Result<(Option<ReusableProver<F>>, usize)>
 where
-    F: FieldBackend + PoseidonParamsProvider + Groth16Field,
+    F: FieldBackend
+        + PoseidonParamsProvider
+        + Groth16Field
+        + crate::commands::circuit::bn254::Bn254Ops,
     H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HintOutput<F>>,
 {
     // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
@@ -391,19 +394,14 @@ where
         }
     }
 
-    // Solidity verifier (BN254-only, same cast pattern as proof generation)
+    // Solidity verifier (BN254-only, dispatched safely through Bn254Ops without unsafe casts)
     if let Some(sol_path) = solidity_path {
         if F::PRIME_ID != PrimeId::Bn254 {
             return Err(anyhow::anyhow!("--solidity is only supported with BN254"));
         }
         let cache_dir = crate::cache_dir();
-        let cs_bn254 = unsafe {
-            &*(&cs as *const constraints::r1cs::ConstraintSystem<F>
-                as *const constraints::r1cs::ConstraintSystem<memory::Bn254Fr>)
-        };
-        let vk = proving::groth16_bn254::setup_vk_only(cs_bn254, &cache_dir, key_source)
-            .map_err(|e| anyhow::anyhow!("Groth16 setup failed: {e}"))?;
-        let sol_source = proving::solidity::generate_solidity_verifier(&vk);
+        let sol_source =
+            F::solidity_from_cs(&cs, &cache_dir, key_source).map_err(|e| anyhow::anyhow!("{e}"))?;
         fs::write(sol_path, &sol_source).with_context(|| format!("cannot write {sol_path}"))?;
         if verbose {
             eprintln!(
@@ -475,32 +473,21 @@ fn trim_allocator_if_large(scale_hint: usize) {
     }
     #[cfg(not(target_env = "msvc"))]
     {
-        use std::ffi::c_char;
         use std::sync::Once;
-
-        unsafe extern "C" {
-            fn _rjem_mallctl(
-                name: *const c_char,
-                oldp: *mut std::ffi::c_void,
-                oldlenp: *mut usize,
-                newp: *mut std::ffi::c_void,
-                newlen: usize,
-            ) -> i32;
-        }
 
         static TUNE_DECAY: Once = Once::new();
         TUNE_DECAY.call_once(|| {
             let mut decay_ms: isize = 500;
             let len = std::mem::size_of::<isize>();
             unsafe {
-                let _ = _rjem_mallctl(
+                let _ = tikv_jemalloc_sys::mallctl(
                     c"arenas.dirty_decay_ms".as_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     (&raw mut decay_ms).cast(),
                     len,
                 );
-                let _ = _rjem_mallctl(
+                let _ = tikv_jemalloc_sys::mallctl(
                     c"arenas.muzzy_decay_ms".as_ptr(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
@@ -511,7 +498,7 @@ fn trim_allocator_if_large(scale_hint: usize) {
         });
 
         let flush_tcache = || unsafe {
-            let _ = _rjem_mallctl(
+            let _ = tikv_jemalloc_sys::mallctl(
                 c"thread.tcache.flush".as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -528,7 +515,7 @@ fn trim_allocator_if_large(scale_hint: usize) {
         // `arena.4096.purge` = `MALLCTL_ARENAS_ALL`: purge all dirty pages across
         // every jemalloc arena back to the OS immediately.
         unsafe {
-            let _ = _rjem_mallctl(
+            let _ = tikv_jemalloc_sys::mallctl(
                 c"arena.4096.purge".as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),

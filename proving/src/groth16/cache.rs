@@ -17,8 +17,10 @@ use memory::FieldBackend;
 /// cached proving/verifying keys.
 pub fn cache_key<B: FieldBackend>(cs: &ConstraintSystem<B>, curve_tag: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"achronyme-groth16-cache-v2");
+    hasher.update(b"achronyme-groth16-cache-v3");
     hasher.update(curve_tag.as_bytes());
+    hasher.update(b":");
+    hasher.update(B::PRIME_ID.name().as_bytes());
     hasher.update(cs.num_variables().to_le_bytes());
     hasher.update(cs.num_pub_inputs().to_le_bytes());
     hasher.update(cs.num_constraints().to_le_bytes());
@@ -45,27 +47,22 @@ fn hash_terms<B: FieldBackend>(
     }
 }
 
-pub(super) fn load_cached_vk<E: Pairing>(dir: &Path) -> Option<ark_groth16::VerifyingKey<E>> {
+pub(super) fn load_cached_vk<E: Pairing>(
+    dir: &Path,
+    expected_num_pub: usize,
+) -> Option<ark_groth16::VerifyingKey<E>> {
     let vk_path = dir.join("verifying_key.bin");
     let vk_bytes = std::fs::read(&vk_path).ok()?;
-    ark_groth16::VerifyingKey::<E>::deserialize_compressed(&vk_bytes[..]).ok()
-}
-
-pub(super) fn save_cached_vk<E: Pairing>(
-    dir: &Path,
-    vk: &ark_groth16::VerifyingKey<E>,
-) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create cache dir: {e}"))?;
-    let mut vk_buf = Vec::new();
-    vk.serialize_compressed(&mut vk_buf)
-        .map_err(|e| format!("failed to serialize verifying key: {e}"))?;
-    std::fs::write(dir.join("verifying_key.bin"), &vk_buf)
-        .map_err(|e| format!("failed to write verifying key: {e}"))?;
-    Ok(())
+    let vk = ark_groth16::VerifyingKey::<E>::deserialize_compressed(&vk_bytes[..]).ok()?;
+    if vk.gamma_abc_g1.len() != expected_num_pub + 1 {
+        return None;
+    }
+    Some(vk)
 }
 
 pub(super) fn load_cached_keys<E: Pairing>(
     dir: &Path,
+    expected_num_pub: usize,
 ) -> Option<(ark_groth16::ProvingKey<E>, ark_groth16::VerifyingKey<E>)> {
     let pk_path = dir.join("proving_key.bin");
     let vk_path = dir.join("verifying_key.bin");
@@ -79,6 +76,9 @@ pub(super) fn load_cached_keys<E: Pairing>(
     let pk = ark_groth16::ProvingKey::<E>::deserialize_compressed(pk_file).ok()?;
     let vk_file = std::io::BufReader::new(std::fs::File::open(&vk_path).ok()?);
     let vk = ark_groth16::VerifyingKey::<E>::deserialize_compressed(vk_file).ok()?;
+    if vk.gamma_abc_g1.len() != expected_num_pub + 1 || pk.vk != vk {
+        return None;
+    }
     Some((pk, vk))
 }
 
@@ -88,22 +88,30 @@ pub(super) fn save_cached_keys<E: Pairing>(
     vk: &ark_groth16::VerifyingKey<E>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("failed to create cache dir: {e}"))?;
+    let pid = std::process::id();
 
-    // Stream to disk: serializing into a `Vec<u8>` first would hold a
-    // second proving-key-sized buffer resident next to the key itself.
-    let pk_file = std::fs::File::create(dir.join("proving_key.bin"))
-        .map_err(|e| format!("failed to create proving key file: {e}"))?;
-    let mut pk_writer = std::io::BufWriter::with_capacity(1 << 20, pk_file);
-    pk.serialize_compressed(&mut pk_writer)
-        .map_err(|e| format!("failed to serialize proving key: {e}"))?;
-    std::io::Write::flush(&mut pk_writer)
-        .map_err(|e| format!("failed to write proving key: {e}"))?;
+    // Stream to a temporary file and atomically rename into place so partial
+    // writes from interrupted runs never poison the key cache.
+    let pk_tmp = dir.join(format!("proving_key.bin.tmp.{pid}"));
+    {
+        let pk_file = std::fs::File::create(&pk_tmp)
+            .map_err(|e| format!("failed to create proving key file: {e}"))?;
+        let mut pk_writer = std::io::BufWriter::with_capacity(1 << 20, pk_file);
+        pk.serialize_compressed(&mut pk_writer)
+            .map_err(|e| format!("failed to serialize proving key: {e}"))?;
+        std::io::Write::flush(&mut pk_writer)
+            .map_err(|e| format!("failed to write proving key: {e}"))?;
+    }
+    std::fs::rename(&pk_tmp, dir.join("proving_key.bin"))
+        .map_err(|e| format!("failed to commit proving key file: {e}"))?;
 
     let mut vk_buf = Vec::new();
     vk.serialize_compressed(&mut vk_buf)
         .map_err(|e| format!("failed to serialize verifying key: {e}"))?;
-    std::fs::write(dir.join("verifying_key.bin"), &vk_buf)
-        .map_err(|e| format!("failed to write verifying key: {e}"))?;
+    let vk_tmp = dir.join(format!("verifying_key.bin.tmp.{pid}"));
+    std::fs::write(&vk_tmp, &vk_buf).map_err(|e| format!("failed to write verifying key: {e}"))?;
+    std::fs::rename(&vk_tmp, dir.join("verifying_key.bin"))
+        .map_err(|e| format!("failed to commit verifying key file: {e}"))?;
 
     Ok(())
 }
