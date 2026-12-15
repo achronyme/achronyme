@@ -28,3 +28,5 @@ import Achronyme.Gadgets.Poseidon
 import Achronyme.Bridge.SpecCheck
 import Achronyme.Bridge.OptCheck
 import Achronyme.Bridge.OptCheckFast
+import Achronyme.Bridge.PoseidonCheck
+import Achronyme.Bridge.PlonkCheck
