@@ -73,8 +73,8 @@ def strip_comments(src: str) -> str:
 forbidden = [
     ("sorry", re.compile(r"\bsorry\b")),
     ("admit", re.compile(r"\badmit\b")),
-    ("axiom", re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?axiom\b")),
-    ("unsafe", re.compile(r"(?m)^\s*unsafe\b")),
+    ("axiom", re.compile(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|local|scoped|noncomputable)\s+)*axiom\b")),
+    ("unsafe", re.compile(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|local|scoped|noncomputable)\s+)*unsafe\b")),
     ("implemented_by", re.compile(r"@\[[^\]]*implemented_by\b")),
     ("extern", re.compile(r"@\[[^\]]*extern\b")),
 ]
