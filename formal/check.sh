@@ -102,10 +102,16 @@ echo "==> [3/3] Auditing #print axioms via AxiomAudit.lean..."
 AUDIT_OUT="$(lake env lean AxiomAudit.lean 2>&1)"
 printf '%s\n' "$AUDIT_OUT"
 
-python3 - "$AUDIT_OUT" <<'PY'
-import re, sys
+# The report is handed over through a file: as a single argv string it exceeds the kernel
+# limit (MAX_ARG_STRLEN, 128 KiB) once enough theorems are audited.
+AUDIT_FILE="$(mktemp)"
+trap 'rm -f "$AUDIT_FILE"' EXIT
+printf '%s\n' "$AUDIT_OUT" > "$AUDIT_FILE"
 
-out = sys.argv[1]
+python3 - "$AUDIT_FILE" <<'PY'
+import pathlib, re, sys
+
+out = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 allowed = {"propext", "Classical.choice", "Quot.sound"}
 checked = 0
 bad = []
@@ -156,6 +162,8 @@ if [[ "${1:-}" == "--with-rust" ]]; then
     echo "==> [4/4] Running Rust <-> Lean translation validation harnesses..."
     export PATH="${HOME}/.cargo/bin:${PATH}"
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p zkc --test formal_translation_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p zkc --test formal_poseidon_validation)
+    (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p proving --test formal_plonkish_validation)
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p constraints --test formal_optimizer_validation)
     (cd "$SCRIPT_DIR/.." && ACH_VERIFY_LEAN=1 cargo test -p circom --test formal_circomlib_validation)
 fi

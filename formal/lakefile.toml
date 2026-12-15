@@ -1,6 +1,6 @@
 name = "achronyme_formal"
 version = "0.1.0"
-defaultTargets = ["Achronyme", "spec-check", "opt-check"]
+defaultTargets = ["Achronyme", "spec-check", "opt-check", "poseidon-check", "plonk-check"]
 
 [leanOptions]
 autoImplicit = false
@@ -17,3 +17,11 @@ root = "SpecCheckMain"
 [[lean_exe]]
 name = "opt-check"
 root = "OptCheckMain"
+
+[[lean_exe]]
+name = "poseidon-check"
+root = "PoseidonCheckMain"
+
+[[lean_exe]]
+name = "plonk-check"
+root = "PlonkCheckMain"

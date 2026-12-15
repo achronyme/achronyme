@@ -21,10 +21,15 @@ use zkc::plonkish_backend::PlonkishCompiler;
 
 mod serialization;
 mod timing;
+mod trace;
 
 use serialization::{serialize_proof_json, serialize_public_json, serialize_vkey_json};
 pub use timing::{
     generate_plonkish_proof, generate_plonkish_proof_timed, PlonkishProofTiming, TimedPlonkishProof,
+};
+pub use trace::{
+    trace_halo2_circuit, Halo2CellRef, Halo2ColKind, Halo2Expr, Halo2GateTrace, Halo2LookupTrace,
+    Halo2SynthesisTrace,
 };
 
 // ============================================================================
@@ -130,13 +135,14 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
             }
         }
 
-        // Collect `(cell, instance_row)` bindings for `layouter.constrain_instance` outside `assign_region`.
-        let mut instance_constraints: Vec<(halo2_proofs::circuit::Cell, usize)> = Vec::new();
-
-        // Single region for the main circuit
-        layouter.assign_region(
+        // Single region for the main circuit; return `(cell, instance_row)` bindings
+        // from `assign_region` so `SimpleFloorPlanner`'s shape-measurement pass does
+        // not duplicate `constrain_instance` calls.
+        let instance_constraints = layouter.assign_region(
             || "main",
             |mut region| {
+                let mut instance_constraints: Vec<(halo2_proofs::circuit::Cell, usize)> =
+                    Vec::new();
                 // Track assigned advice cells for copy constraints
                 let mut assigned_advice: Vec<
                     Vec<Option<halo2_proofs::circuit::AssignedCell<Fr, Fr>>>,
@@ -315,7 +321,7 @@ impl Circuit<Fr> for AchronymePlonkishCircuit {
                     }
                 }
 
-                Ok(())
+                Ok(instance_constraints)
             },
         )?;
 
