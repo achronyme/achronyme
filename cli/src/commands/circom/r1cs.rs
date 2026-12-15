@@ -16,7 +16,15 @@ use crate::style::{format_number, Styler};
 
 pub(super) enum R1csSource<F: FieldBackend> {
     Program(ir::IrProgram<F>),
-    Stream(ir::passes::fused::FusedInstructionStream<F>),
+    Stream(
+        ir::passes::fused::FusedInstructionStream<F>,
+        Option<std::sync::Arc<ir::SlotCatalog>>,
+    ),
+}
+
+pub(super) enum HintOutput<F: FieldBackend> {
+    Named(circom::witness::SlotEnv<F>),
+    Slotted(circom::witness::SlottedWitnessEnv<F>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -38,13 +46,14 @@ pub(super) fn run_r1cs_pipeline<F, H>(
 ) -> Result<(Option<ReusableProver<F>>, usize)>
 where
     F: FieldBackend + PoseidonParamsProvider + Groth16Field,
-    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<circom::witness::SlotEnv<F>>,
+    H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HintOutput<F>>,
 {
     // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
     // `constraint_origins`; skip populating that parallel Vec during emission.
     let mut compiler = if !no_optimize {
         let mut c = R1CSCompiler::<F>::new_prover();
         c.enable_compact_input_bindings();
+        c.cs.enable_compact_pool();
         c
     } else {
         R1CSCompiler::<F>::new()
@@ -75,9 +84,9 @@ where
                 Some(prog)
             }
         }
-        R1csSource::Stream(stream) => {
+        R1csSource::Stream(stream, slot_catalog) => {
             compiler
-                .compile_instructions(stream.into_instructions())
+                .compile_fused_stream(stream, slot_catalog)
                 .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
             None
         }
@@ -91,8 +100,9 @@ where
     }
     if stage_prof {
         eprintln!(
-            "[STAGE] compile_ir+drop_ir: {:.3}s",
-            t_emit.elapsed().as_secs_f64()
+            "[STAGE] compile_ir+drop_ir: {:.3}s ({})",
+            t_emit.elapsed().as_secs_f64(),
+            stage_mem_str()
         );
     }
 
@@ -113,8 +123,9 @@ where
         }
         if stage_prof {
             eprintln!(
-                "[STAGE] optimize_r1cs: {:.3}s",
-                t_opt.elapsed().as_secs_f64()
+                "[STAGE] optimize_r1cs: {:.3}s ({})",
+                t_opt.elapsed().as_secs_f64(),
+                stage_mem_str()
             );
         }
         if verbose && r1cs_stats.variables_eliminated > 0 {
@@ -143,8 +154,9 @@ where
     let mut input_map = Some(walk_hints(&mut artik_memo)?);
     if stage_prof {
         eprintln!(
-            "[STAGE] walk_hints: {:.3}s",
-            t_hints.elapsed().as_secs_f64()
+            "[STAGE] walk_hints: {:.3}s ({})",
+            t_hints.elapsed().as_secs_f64(),
+            stage_mem_str()
         );
     }
     compiler.set_artik_memo(artik_memo);
@@ -154,29 +166,51 @@ where
         let release_bindings = !want_reusable;
         let trim_after_inputs = release_optimized_program && !no_optimize;
         let large_hint = full_num_vars;
-        let witness_vec = {
-            let map_slot = std::cell::RefCell::new(input_map.take());
-            compiler
-                .fill_witness_seeded_and_compacted(
-                    full_num_vars,
-                    wire_gather.as_deref(),
-                    release_bindings,
-                    |name| map_slot.borrow().as_ref().and_then(|m| m.lookup(name)),
-                    || {
-                        // Drop `SlotEnv` right after Step 3a (before Step 3b replay)
-                        // so its byte arena never stacks with peak replay/export RAM.
-                        let _ = map_slot.borrow_mut().take();
-                        if trim_after_inputs {
-                            trim_allocator_if_large(large_hint);
-                        }
-                    },
-                )
-                .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+        let witness_vec = match input_map.take().expect("hint output present") {
+            HintOutput::Named(env) => {
+                let map_slot = std::cell::RefCell::new(Some(env));
+                compiler
+                    .fill_witness_seeded_and_compacted(
+                        full_num_vars,
+                        wire_gather.as_deref(),
+                        release_bindings,
+                        |name| map_slot.borrow().as_ref().and_then(|m| m.lookup(name)),
+                        || {
+                            // Drop `SlotEnv` right after Step 3a (before Step 3b replay)
+                            // so its byte arena never stacks with peak replay/export RAM.
+                            let _ = map_slot.borrow_mut().take();
+                            if trim_after_inputs {
+                                trim_allocator_if_large(large_hint);
+                            }
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+            }
+            HintOutput::Slotted(env) => {
+                let env_slot = std::cell::RefCell::new(Some(env));
+                compiler
+                    .fill_witness_slotted_and_compacted(
+                        full_num_vars,
+                        wire_gather.as_deref(),
+                        release_bindings,
+                        |name| env_slot.borrow().as_ref().and_then(|m| m.get_name(name)),
+                        |slot| env_slot.borrow().as_ref().and_then(|m| m.get_slot(slot)),
+                        || {
+                            // Drop `SlottedWitnessEnv` right after Step 3a (before Step 3b replay).
+                            let _ = env_slot.borrow_mut().take();
+                            if trim_after_inputs {
+                                trim_allocator_if_large(large_hint);
+                            }
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+            }
         };
         if stage_prof {
             eprintln!(
-                "[STAGE] fill_witness: {:.3}s",
-                t_fill.elapsed().as_secs_f64()
+                "[STAGE] fill_witness: {:.3}s ({})",
+                t_fill.elapsed().as_secs_f64(),
+                stage_mem_str()
             );
         }
 
@@ -385,6 +419,37 @@ where
         generator.map(|generator| ReusableProver::new(cs, prime_id, generator, prepared_key)),
         final_constraints,
     ))
+}
+
+fn stage_mem_str() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = fs::read_to_string("/proc/self/status") {
+            let mut rss = 0u64;
+            let mut hwm = 0u64;
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    hwm = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            return format!(
+                "rss={:.1} MiB hwm={:.1} MiB",
+                rss as f64 / 1024.0,
+                hwm as f64 / 1024.0
+            );
+        }
+    }
+    String::new()
 }
 
 fn path_stem(path: &str) -> &std::path::Path {

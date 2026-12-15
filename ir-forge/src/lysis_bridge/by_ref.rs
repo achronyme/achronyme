@@ -22,6 +22,15 @@ pub fn instruction_from_kind<F: FieldBackend>(kind: &InstructionKind<F>) -> Inst
             name: name.clone(),
             visibility: map_visibility(*visibility),
         },
+        K::InputSlot {
+            result,
+            slot,
+            visibility,
+        } => Instruction::Input {
+            result: ssa_var_from_node_id(*result),
+            name: format!("__slot_{}", slot.0),
+            visibility: map_visibility(*visibility),
+        },
         K::Add { result, lhs, rhs } => Instruction::Add {
             result: ssa_var_from_node_id(*result),
             lhs: ssa_var_from_node_id(*lhs),

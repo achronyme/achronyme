@@ -37,7 +37,7 @@
 //! programs).
 
 use diagnostics::SpanRange;
-use ir_core::{Instruction, IrProgram, IrType, SsaVar};
+use ir_core::{Instruction, IrProgram, IrType, SlotId, SsaVar, Visibility};
 use memory::FieldBackend;
 
 use crate::extended::{ExtendedInstruction, IndexedEffectKind, ShiftDirection};
@@ -52,6 +52,18 @@ pub(crate) trait InstrSink<F: FieldBackend> {
     /// the caller put in `inst.result_var()`). If `span` is `Some`,
     /// attaches it to the result var's span side-channel.
     fn push_inst(&mut self, inst: Instruction<F>, span: Option<&SpanRange>) -> SsaVar;
+
+    /// Emit a slotted internal input (`InputSlot`) directly into the sink
+    /// without allocating a mangled `String`. Only called when `SlotCatalog`
+    /// mode is enabled on a direct-interning sink.
+    fn push_input_slot(
+        &mut self,
+        _result: SsaVar,
+        _slot: SlotId,
+        _visibility: Visibility,
+    ) -> SsaVar {
+        unimplemented!("push_input_slot is only supported on slotted direct sinks")
+    }
 
     /// Bind a source-level name to an SSA var (mostly for input
     /// declarations and named bindings — used by error messages and

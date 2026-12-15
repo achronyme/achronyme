@@ -23,12 +23,24 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
     sink: Box<dyn InstrSink<F> + 'a>,
     output_names: Option<&HashSet<String>>,
 ) -> Result<(), ProveIrError> {
+    let _ = run_walk_with_catalog(prove_ir, captures, sink, output_names, false)?;
+    Ok(())
+}
+
+pub(super) fn run_walk_with_catalog<'a, F: FieldBackend>(
+    prove_ir: &'a ProveIR,
+    captures: &HashMap<String, FieldElement<F>>,
+    sink: Box<dyn InstrSink<F> + 'a>,
+    output_names: Option<&HashSet<String>>,
+    use_slot_catalog: bool,
+) -> Result<Option<ir_core::SlotCatalog>, ProveIrError> {
     let mut inst = Instantiator {
         sink,
         env: FxHashMap::default(),
         root_children: FxHashMap::default(),
         comp_stack: Vec::new(),
         active_depth: 0,
+        slot_catalog: use_slot_catalog.then(ir_core::SlotCatalog::new),
         captures: captures
             .iter()
             .map(|(name, value)| (name.clone(), *value))
@@ -126,7 +138,7 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
 
     // `inst` (and the sink it owns) drops here, releasing the
     // borrow on the caller's program / body+metadata.
-    Ok(())
+    Ok(inst.slot_catalog)
 }
 
 /// Assemble the `ExtendedSink`'s output (a body Vec + a metadata

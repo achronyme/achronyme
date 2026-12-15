@@ -22,17 +22,21 @@ pub fn cache_key<B: FieldBackend>(cs: &ConstraintSystem<B>, curve_tag: &str) -> 
     hasher.update(cs.num_variables().to_le_bytes());
     hasher.update(cs.num_pub_inputs().to_le_bytes());
     hasher.update(cs.num_constraints().to_le_bytes());
-    for c in cs.constraints() {
-        hash_lc(&mut hasher, &c.a);
-        hash_lc(&mut hasher, &c.b);
-        hash_lc(&mut hasher, &c.c);
-    }
+    let _ = cs.try_for_each_constraint_terms::<std::convert::Infallible>(|a, b, c| {
+        hash_terms(&mut hasher, a);
+        hash_terms(&mut hasher, b);
+        hash_terms(&mut hasher, c);
+        Ok(())
+    });
     let hash = hasher.finalize();
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hash_lc<B: FieldBackend>(hasher: &mut Sha256, lc: &constraints::r1cs::LinearCombination<B>) {
-    let mut terms: Vec<_> = lc.terms().iter().collect();
+fn hash_terms<B: FieldBackend>(
+    hasher: &mut Sha256,
+    lc_terms: &[(constraints::r1cs::Variable, memory::FieldElement<B>)],
+) {
+    let mut terms: Vec<_> = lc_terms.iter().collect();
     terms.sort_by_key(|(var, _)| var.index());
     hasher.update((terms.len() as u64).to_le_bytes());
     for (var, coeff) in &terms {

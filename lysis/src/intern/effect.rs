@@ -16,6 +16,7 @@
 
 use std::num::NonZeroU64;
 
+use lysis_types::SlotId;
 use memory::field::FieldBackend;
 
 use crate::intern::{InstructionKind, NodeId, Visibility, WitnessCallBody};
@@ -55,6 +56,11 @@ pub enum SideEffect {
     Input {
         output: NodeId,
         name: String,
+        visibility: Visibility,
+    },
+    InputSlot {
+        output: NodeId,
+        slot: SlotId,
         visibility: Visibility,
     },
     AssertEq {
@@ -97,6 +103,15 @@ impl SideEffect {
             } => SideEffect::Input {
                 output: result,
                 name,
+                visibility,
+            },
+            K::InputSlot {
+                result,
+                slot,
+                visibility,
+            } => SideEffect::InputSlot {
+                output: result,
+                slot,
                 visibility,
             },
             K::AssertEq {
@@ -181,6 +196,15 @@ impl SideEffect {
                 name,
                 visibility,
             },
+            SideEffect::InputSlot {
+                output,
+                slot,
+                visibility,
+            } => K::InputSlot {
+                result: output,
+                slot,
+                visibility,
+            },
             SideEffect::AssertEq {
                 result,
                 lhs,
@@ -231,7 +255,7 @@ impl SideEffect {
     /// guarantees non-empty.
     pub fn primary_result(&self) -> NodeId {
         match self {
-            SideEffect::Input { output, .. } => *output,
+            SideEffect::Input { output, .. } | SideEffect::InputSlot { output, .. } => *output,
             SideEffect::AssertEq { result, .. }
             | SideEffect::Assert { result, .. }
             | SideEffect::RangeCheck { result, .. }

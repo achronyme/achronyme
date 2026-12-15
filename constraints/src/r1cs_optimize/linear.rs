@@ -625,7 +625,7 @@ fn lc_hash64<F: FieldBackend>(lc: &LinearCombination<F>) -> u64 {
 }
 
 #[inline]
-fn constraint_hash64<F: FieldBackend>(c: &Constraint<F>) -> u64 {
+pub(super) fn constraint_hash64<F: FieldBackend>(c: &Constraint<F>) -> u64 {
     let ha = lc_hash64(&c.a);
     let hb = lc_hash64(&c.b);
     let hc = lc_hash64(&c.c);
@@ -648,7 +648,10 @@ fn lc_canon_eq<F: FieldBackend>(a: &LinearCombination<F>, b: &LinearCombination<
 }
 
 #[inline]
-fn constraints_canon_eq<F: FieldBackend>(c1: &Constraint<F>, c2: &Constraint<F>) -> bool {
+pub(super) fn constraints_canon_eq<F: FieldBackend>(
+    c1: &Constraint<F>,
+    c2: &Constraint<F>,
+) -> bool {
     if !lc_canon_eq(&c1.c, &c2.c) {
         return false;
     }

@@ -31,6 +31,7 @@ mod scan;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use diagnostics::SpanRange;
 use ir_forge::instantiate::LysisSinkBundle;
@@ -72,6 +73,9 @@ pub struct FusedStreamOutcome<F: FieldBackend> {
     pub stats: OptimizeStats,
     pub used_fallback: bool,
     pub proven_booleans: Option<DenseVarSet>,
+    /// Optional run-coalesced [`ir_core::SlotCatalog`] produced on slotted
+    /// direct-sink proving paths; shared with `R1CSCompiler` and `walk_hints`.
+    pub slot_catalog: Option<Arc<ir_core::SlotCatalog>>,
 }
 
 /// Post-optimize instruction stream backed either by the live eager
@@ -91,6 +95,7 @@ pub enum FusedInstructionStream<F: FieldBackend> {
         var_names: HashMap<SsaVar, String>,
         var_spans: HashMap<SsaVar, SpanRange>,
         input_spans: HashMap<String, SpanRange>,
+        slot_catalog: Option<Arc<ir_core::SlotCatalog>>,
     },
     Fallback(IrProgram<F>),
 }
@@ -161,6 +166,16 @@ impl<F: FieldBackend> Iterator for FusedInstructionIter<F> {
     }
 }
 
+/// One item yielded by [`FusedInstructionStream::for_each_stream_item`].
+pub enum FusedStreamItem<F: FieldBackend> {
+    Inst(Instruction<F>),
+    InputSlot {
+        result: SsaVar,
+        slot: ir_core::SlotId,
+        visibility: Visibility,
+    },
+}
+
 impl<F: FieldBackend> FusedInstructionStream<F> {
     /// Look up an SSA variable name if metadata was retained.
     pub fn get_name(&self, var: SsaVar) -> Option<&str> {
@@ -198,10 +213,18 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 watermark,
                 next_var,
                 input_spans,
+                slot_catalog,
                 ..
             } => {
+                #[derive(Clone, Copy)]
+                enum InputLabel {
+                    Named(u32),
+                    Slot(ir_core::SlotId),
+                }
+
                 let cap = (*watermark).max(*next_var) as usize;
-                let mut inputs: Vec<(SsaVar, String, Visibility)> = Vec::new();
+                let mut named_strs: Vec<&str> = Vec::new();
+                let mut inputs: Vec<(SsaVar, InputLabel, Visibility)> = Vec::new();
                 let mut used_vars = DenseVarSet::with_capacity(cap);
                 let mut constrained_vars = DenseVarSet::with_capacity(cap);
 
@@ -232,7 +255,28 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                                     lysis::intern::Visibility::Public => Visibility::Public,
                                     lysis::intern::Visibility::Witness => Visibility::Witness,
                                 };
-                                inputs.push((ssa_var_from_node_id(*output), name.clone(), vis));
+                                let idx = named_strs.len() as u32;
+                                named_strs.push(name.as_str());
+                                inputs.push((
+                                    ssa_var_from_node_id(*output),
+                                    InputLabel::Named(idx),
+                                    vis,
+                                ));
+                            }
+                            SideEffect::InputSlot {
+                                output,
+                                slot,
+                                visibility,
+                            } => {
+                                let vis = match visibility {
+                                    lysis::intern::Visibility::Public => Visibility::Public,
+                                    lysis::intern::Visibility::Witness => Visibility::Witness,
+                                };
+                                inputs.push((
+                                    ssa_var_from_node_id(*output),
+                                    InputLabel::Slot(*slot),
+                                    vis,
+                                ));
                             }
                             SideEffect::AssertEq { lhs, rhs, .. } => {
                                 let l = ssa_var_from_node_id(*lhs);
@@ -283,7 +327,7 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                                 }
                             }
                             EmissionEventRef::Effect(eff) => match eff {
-                                SideEffect::Input { .. } => {}
+                                SideEffect::Input { .. } | SideEffect::InputSlot { .. } => {}
                                 SideEffect::AssertEq {
                                     result, lhs, rhs, ..
                                 } => {
@@ -344,16 +388,28 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 }
 
                 let mut warnings = Vec::new();
-                for (var, name, visibility) in inputs {
+                for (var, label, visibility) in inputs {
+                    let is_unused = !used_vars.contains(var);
+                    let is_unconstrained = !is_unused && !constrained_vars.contains(var);
+                    if !is_unused && !is_unconstrained {
+                        continue;
+                    }
+                    let name = match label {
+                        InputLabel::Named(idx) => named_strs[idx as usize].to_string(),
+                        InputLabel::Slot(slot) => match slot_catalog.as_deref() {
+                            Some(cat) => cat.format_name(slot),
+                            None => format!("__slot_{}", slot.0),
+                        },
+                    };
                     let span = input_spans.get(&name).cloned();
-                    if !used_vars.contains(var) {
+                    if is_unused {
                         warnings.push(TaintWarning::UnusedInput {
                             name,
                             var,
                             visibility,
                             span,
                         });
-                    } else if !constrained_vars.contains(var) {
+                    } else {
                         warnings.push(TaintWarning::UnderConstrained {
                             name,
                             var,
@@ -363,6 +419,89 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                     }
                 }
                 warnings
+            }
+        }
+    }
+
+    /// Consume the stream, routing slotted internal inputs (`SideEffect::InputSlot`)
+    /// directly via [`FusedStreamItem::InputSlot`] with zero `String` allocations
+    /// and all other instructions via [`FusedStreamItem::Inst`].
+    pub fn for_each_stream_item<E>(
+        self,
+        mut on_item: impl FnMut(FusedStreamItem<F>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Fallback(program) => {
+                for inst in program.instructions {
+                    on_item(FusedStreamItem::Inst(inst))?;
+                }
+                Ok(())
+            }
+            Self::Fused {
+                interner,
+                dead,
+                taut,
+                folded,
+                rewrites,
+                ..
+            } => {
+                let events = interner
+                    .into_emission_events()
+                    .unwrap_or_else(|_| unreachable!("eager-mode checked above"));
+                for (e, event) in events.enumerate() {
+                    if dead[e] || taut[e] {
+                        continue;
+                    }
+                    let e32 = e as u32;
+                    match event {
+                        EmissionEvent::Pure { id, key } => {
+                            let result = ssa_var_from_node_id(id);
+                            let inst = if let Some(&value) = folded.get(&e32) {
+                                Instruction::Const { result, value }
+                            } else if let Some(&bitwidth) = rewrites.get(&e32) {
+                                match key {
+                                    NodeKey::IsLt(lhs, rhs) => Instruction::IsLtBounded {
+                                        result,
+                                        lhs: ssa_var_from_node_id(lhs),
+                                        rhs: ssa_var_from_node_id(rhs),
+                                        bitwidth,
+                                    },
+                                    NodeKey::IsLe(lhs, rhs) => Instruction::IsLeBounded {
+                                        result,
+                                        lhs: ssa_var_from_node_id(lhs),
+                                        rhs: ssa_var_from_node_id(rhs),
+                                        bitwidth,
+                                    },
+                                    _ => instruction_from_kind_owned(key.into_instruction(id)),
+                                }
+                            } else {
+                                instruction_from_kind_owned(key.into_instruction(id))
+                            };
+                            on_item(FusedStreamItem::Inst(inst))?;
+                        }
+                        EmissionEvent::Effect(SideEffect::InputSlot {
+                            output,
+                            slot,
+                            visibility,
+                        }) => {
+                            let visibility = match visibility {
+                                lysis::intern::Visibility::Public => Visibility::Public,
+                                lysis::intern::Visibility::Witness => Visibility::Witness,
+                            };
+                            on_item(FusedStreamItem::InputSlot {
+                                result: ssa_var_from_node_id(output),
+                                slot,
+                                visibility,
+                            })?;
+                        }
+                        EmissionEvent::Effect(eff) => {
+                            on_item(FusedStreamItem::Inst(instruction_from_kind_owned(
+                                eff.into_instruction::<F>(),
+                            )))?;
+                        }
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -456,6 +595,7 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
         stats,
         used_fallback,
         proven_booleans,
+        slot_catalog: _,
     } = optimize_lean_sink_streaming(bundle);
     FusedOutcome {
         program: stream.into_program(),
@@ -477,13 +617,16 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
         var_types,
         var_spans,
         input_spans,
+        slot_catalog,
     } = bundle;
+    let slot_catalog = slot_catalog.map(Arc::new);
     let interner = sink.into_interner();
     if !interner.is_eager() {
         return reference_fallback_stream(
             interner,
             next_var,
             (var_names, var_types, var_spans, input_spans),
+            slot_catalog.as_deref(),
         );
     }
     let mut scan = match scan::scan(&interner) {
@@ -493,6 +636,7 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
                 interner,
                 next_var,
                 (var_names, var_types, var_spans, input_spans),
+                slot_catalog.as_deref(),
             )
         }
     };
@@ -514,6 +658,7 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
             interner,
             next_var,
             (var_names, var_types, var_spans, input_spans),
+            slot_catalog.as_deref(),
         );
     }
 
@@ -579,10 +724,12 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
             var_names,
             var_spans,
             input_spans,
+            slot_catalog: slot_catalog.clone(),
         },
         stats,
         used_fallback: false,
         proven_booleans: Some(proven_booleans),
+        slot_catalog,
     }
 }
 
@@ -600,8 +747,20 @@ fn reference_fallback_stream<F: FieldBackend>(
     interner: NodeInterner<F>,
     next_var: u64,
     (var_names, var_types, var_spans, input_spans): MetadataMaps,
+    slot_catalog: Option<&ir_core::SlotCatalog>,
 ) -> FusedStreamOutcome<F> {
-    let instructions = materialize_interner(interner);
+    let mut instructions = materialize_interner(interner);
+    if let Some(cat) = slot_catalog {
+        for inst in &mut instructions {
+            if let Instruction::Input { name, .. } = inst {
+                if let Some(raw) = name.strip_prefix("__slot_") {
+                    if let Ok(id) = raw.parse::<u32>() {
+                        *name = cat.format_name(ir_core::SlotId(id));
+                    }
+                }
+            }
+        }
+    }
     // Mirror of the reassembly watermark formula used by the
     // materializing instantiate entries.
     let mut watermark: u64 = 0;
@@ -626,5 +785,6 @@ fn reference_fallback_stream<F: FieldBackend>(
         stats,
         used_fallback: true,
         proven_booleans: None,
+        slot_catalog: None,
     }
 }

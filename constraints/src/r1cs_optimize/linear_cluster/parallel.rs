@@ -20,14 +20,14 @@ const PARALLEL_SUBSTITUTION_THRESHOLD: usize = 512;
 /// Input to one cluster solve. ~98% of clusters in bit-heavy circuits are
 /// size-1 singletons; storing them inline avoids allocating millions of
 /// 1-element `Vec<Constraint<F>>` buffers.
-pub(super) enum ClusterInput<F: FieldBackend> {
+pub(in crate::r1cs_optimize) enum ClusterInput<F: FieldBackend> {
     Single(Constraint<F>),
     Multi(Vec<Constraint<F>>),
 }
 
 /// Substitutions produced by one cluster solve. Avoids allocating a
 /// `SubstitutionMap` (`FxHashMap`) for every size-1 singleton cluster.
-pub(super) enum ClusterSubs<F: FieldBackend> {
+pub(in crate::r1cs_optimize) enum ClusterSubs<F: FieldBackend> {
     Empty,
     Single(usize, LinearCombination<F>),
     Map(SubstitutionMap<F>),
@@ -35,7 +35,7 @@ pub(super) enum ClusterSubs<F: FieldBackend> {
 
 impl<F: FieldBackend> ClusterSubs<F> {
     #[inline]
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::r1cs_optimize) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::Single(_, _) => 1,
@@ -43,7 +43,7 @@ impl<F: FieldBackend> ClusterSubs<F> {
         }
     }
 
-    pub(super) fn insert_into(self, dst: &mut SubstitutionMap<F>) {
+    pub(in crate::r1cs_optimize) fn insert_into(self, dst: &mut SubstitutionMap<F>) {
         match self {
             Self::Empty => {}
             Self::Single(k, v) => {
@@ -58,21 +58,21 @@ impl<F: FieldBackend> ClusterSubs<F> {
     }
 }
 
-pub(super) struct SolvedCluster<F: FieldBackend> {
-    pub(super) subs: ClusterSubs<F>,
-    pub(super) residual: Vec<Constraint<F>>,
+pub(in crate::r1cs_optimize) struct SolvedCluster<F: FieldBackend> {
+    pub(in crate::r1cs_optimize) subs: ClusterSubs<F>,
+    pub(in crate::r1cs_optimize) residual: Vec<Constraint<F>>,
     /// The cluster's pristine input rows, returned ONLY when the
     /// cluster yielded no substitutions. An all-empty (final) round
     /// restores them into the constraint set untouched; rounds that
     /// solved anything free them inside the solve instead.
-    pub(super) unsolved_rows: Option<ClusterInput<F>>,
+    pub(in crate::r1cs_optimize) unsolved_rows: Option<ClusterInput<F>>,
     /// True when a giant fallback cluster yielded zero substitutions and
     /// moved its untouched input rows into `unsolved_rows` instead of cloning
     /// them into `residual`. If another cluster in the same round did make
     /// progress, the driver cleans and emits `unsolved_rows` as `residual`.
-    pub(super) fallback_unsolved_reuses_rows: bool,
-    pub(super) fallback_len: usize,
-    pub(super) fallback_rounds: usize,
+    pub(in crate::r1cs_optimize) fallback_unsolved_reuses_rows: bool,
+    pub(in crate::r1cs_optimize) fallback_len: usize,
+    pub(in crate::r1cs_optimize) fallback_rounds: usize,
 }
 
 pub(super) fn apply_substitutions_to_all_constraints<F: FieldBackend>(
@@ -251,7 +251,7 @@ fn signal_chunk_sequential<F: FieldBackend, P: WireSet>(
     }
 }
 
-pub(super) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
+pub(in crate::r1cs_optimize) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
     cluster_inputs: Vec<ClusterInput<F>>,
     round_protected: &P,
     var_freq: &VarFreq,
@@ -264,11 +264,64 @@ pub(super) fn solve_clusters_ordered<F: FieldBackend, P: WireSet>(
             .collect();
     }
 
-    cluster_inputs
+    // Separate giant clusters (`>= 16_384` rows, e.g. the 696k-row fallback
+    // cluster on ECDSAVerify) from small/medium clusters so:
+    // 1. All small/medium clusters solve in parallel and free their input rows
+    //    first, instead of overlapping in memory with the giant cluster's
+    //    ~350 MiB internal working set; and
+    // 2. Each giant cluster runs with full Rayon parallelism across all cores
+    //    without contending against small-cluster workers.
+    // Results are placed back in exact original `cluster_idx` order.
+    const GIANT_CLUSTER_THRESHOLD: usize = 16_384;
+    let total = cluster_inputs.len();
+    let has_giant = cluster_inputs
+        .iter()
+        .any(|c| matches!(c, ClusterInput::Multi(v) if v.len() >= GIANT_CLUSTER_THRESHOLD));
+    if !has_giant {
+        return cluster_inputs
+            .into_par_iter()
+            .map_init(FxHashMap::default, |inv_cache, rows| {
+                solve_one_cluster(rows, round_protected, var_freq, inv_cache)
+            })
+            .collect();
+    }
+
+    let mut small: Vec<(usize, ClusterInput<F>)> = Vec::with_capacity(total);
+    let mut giant: Vec<(usize, ClusterInput<F>)> = Vec::new();
+    for (idx, ci) in cluster_inputs.into_iter().enumerate() {
+        if matches!(&ci, ClusterInput::Multi(v) if v.len() >= GIANT_CLUSTER_THRESHOLD) {
+            giant.push((idx, ci));
+        } else {
+            small.push((idx, ci));
+        }
+    }
+
+    let mut out: Vec<Option<SolvedCluster<F>>> = (0..total).map(|_| None).collect();
+    let small_solved: Vec<(usize, SolvedCluster<F>)> = small
         .into_par_iter()
-        .map_init(FxHashMap::default, |inv_cache, rows| {
-            solve_one_cluster(rows, round_protected, var_freq, inv_cache)
+        .map_init(FxHashMap::default, |inv_cache, (idx, rows)| {
+            (
+                idx,
+                solve_one_cluster(rows, round_protected, var_freq, inv_cache),
+            )
         })
+        .collect();
+    for (idx, solved) in small_solved {
+        out[idx] = Some(solved);
+    }
+
+    let mut inv_cache: InvCache<F> = FxHashMap::default();
+    for (idx, rows) in giant {
+        out[idx] = Some(solve_one_cluster(
+            rows,
+            round_protected,
+            var_freq,
+            &mut inv_cache,
+        ));
+    }
+
+    out.into_iter()
+        .map(|s| s.expect("every cluster solved"))
         .collect()
 }
 

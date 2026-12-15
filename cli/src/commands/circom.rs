@@ -302,45 +302,60 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
         .collect();
     let lean_r1cs =
         backend == "r1cs" && (prove || low_memory) && !no_optimize && !dump_ir && !circuit_stats;
+    let want_reusable = input_files.len() > 1;
+    let use_slotted_r1cs = lean_r1cs && !want_reusable;
     let t_inst = std::time::Instant::now();
-    let (mut program, mut fused_stream, fused_stats, fused_proven_dense) = if lean_r1cs {
-        // Streaming fused pipeline: the pass pipeline runs against the
-        // interner's emission events and streams directly into R1CS
-        // emission — neither the unoptimized nor the post-optimize
-        // `Vec<Instruction<F>>` is ever allocated on the fast path.
-        let bundle = prove_ir
-            .as_ref()
-            .unwrap()
-            .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &output_names)
+    let (mut program, mut fused_stream, mut fused_slot_catalog, fused_stats, fused_proven_dense) =
+        if lean_r1cs {
+            // Streaming fused pipeline: the pass pipeline runs against the
+            // interner's emission events and streams directly into R1CS
+            // emission — neither the unoptimized nor the post-optimize
+            // `Vec<Instruction<F>>` is ever allocated on the fast path.
+            // Single-shot runs additionally use run-coalesced `SlotCatalog`
+            // IDs (`InputSlot(SlotId)`) so internal component signals never
+            // allocate heap `String`s across Instantiator, Lysis, R1CSCompiler,
+            // or `walk_hints`.
+            let bundle = if use_slotted_r1cs {
+                prove_ir
+                    .as_ref()
+                    .unwrap()
+                    .instantiate_lysis_lean_sink_slotted_with_outputs(&fe_captures, &output_names)
+            } else {
+                prove_ir
+                    .as_ref()
+                    .unwrap()
+                    .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &output_names)
+            }
             .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
-        if stage_prof {
-            eprintln!(
-                "[STAGE] instantiate_lysis_lean: {:.3}s",
-                t_inst.elapsed().as_secs_f64()
-            );
-        }
-        let t_fused = std::time::Instant::now();
-        let outcome = ir::passes::fused::optimize_lean_sink_streaming(bundle);
-        if stage_prof {
-            eprintln!(
-                "[STAGE] fused::optimize_lean_sink: {:.3}s",
-                t_fused.elapsed().as_secs_f64()
-            );
-        }
-        (
-            None,
-            Some(outcome.stream),
-            Some(outcome.stats),
-            outcome.proven_booleans,
-        )
-    } else {
-        let program = prove_ir
-            .as_ref()
-            .unwrap()
-            .instantiate_lysis_with_outputs(&fe_captures, &output_names)
-            .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
-        (Some(program), None, None, None)
-    };
+            if stage_prof {
+                eprintln!(
+                    "[STAGE] instantiate_lysis_lean: {:.3}s",
+                    t_inst.elapsed().as_secs_f64()
+                );
+            }
+            let t_fused = std::time::Instant::now();
+            let outcome = ir::passes::fused::optimize_lean_sink_streaming(bundle);
+            if stage_prof {
+                eprintln!(
+                    "[STAGE] fused::optimize_lean_sink: {:.3}s",
+                    t_fused.elapsed().as_secs_f64()
+                );
+            }
+            (
+                None,
+                Some(outcome.stream),
+                outcome.slot_catalog,
+                Some(outcome.stats),
+                outcome.proven_booleans,
+            )
+        } else {
+            let program = prove_ir
+                .as_ref()
+                .unwrap()
+                .instantiate_lysis_with_outputs(&fe_captures, &output_names)
+                .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
+            (Some(program), None, None, None, None)
+        };
 
     if verbose {
         let ir_len = fused_stats.as_ref().map_or_else(
@@ -530,9 +545,9 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
 
     match backend {
         "r1cs" => {
-            let want_reusable = input_files.len() > 1;
+            let slot_catalog = fused_slot_catalog.take();
             let r1cs_source = if let Some(stream) = fused_stream.take() {
-                R1csSource::Stream(stream)
+                R1csSource::Stream(stream, slot_catalog.clone())
             } else {
                 R1csSource::Program(
                     program
@@ -541,23 +556,39 @@ fn circom_command_inner<F: FieldBackend + PoseidonParamsProvider + Groth16Field>
                 )
             };
             let mut single_shot_prove_ir = (!want_reusable).then(|| prove_ir.take().unwrap());
+            let mut walk_slot_catalog = slot_catalog;
             let prove_ir_ref = prove_ir.as_ref();
-            let walk_hints_env = |memo: &mut artik::ArtikMemo<F>| {
+            let walk_hints_env = |memo: &mut artik::ArtikMemo<F>| -> Result<r1cs::HintOutput<F>> {
                 let res = {
                     let ir_ref = single_shot_prove_ir
                         .as_ref()
                         .or(prove_ir_ref)
                         .expect("ProveIR present for hint walk");
-                    circom::witness::compute_witness_hints_with_captures_memo_env::<F>(
-                        ir_ref,
-                        &user_inputs,
-                        &capture_values,
-                        memo,
-                    )
-                    .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))
+                    if let Some(ref catalog) = walk_slot_catalog {
+                        circom::witness::compute_witness_hints_slotted::<F>(
+                            ir_ref,
+                            &user_inputs,
+                            &capture_values,
+                            Some(memo),
+                            catalog,
+                        )
+                        .map(r1cs::HintOutput::Slotted)
+                        .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))
+                    } else {
+                        circom::witness::compute_witness_hints_with_captures_memo_env::<F>(
+                            ir_ref,
+                            &user_inputs,
+                            &capture_values,
+                            memo,
+                        )
+                        .map(r1cs::HintOutput::Named)
+                        .map_err(|e| anyhow::anyhow!("witness computation failed: {e}"))
+                    }
                 };
-                // On single-input runs `ProveIR` is dead as soon as `walk_hints` finishes.
+                // On single-input runs `ProveIR` and `SlotCatalog` are dead as
+                // soon as `walk_hints` finishes.
                 drop(single_shot_prove_ir.take());
+                drop(walk_slot_catalog.take());
                 res
             };
             let (prover, final_constraints) = run_r1cs_pipeline(

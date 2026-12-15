@@ -91,6 +91,38 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     /// witness vector of the original length can also be compacted in place via
     /// `for (new_idx, &old_idx) in gather.iter().enumerate() { w[new_idx] = w[old_idx]; }`.
     pub fn compact_referenced_in_place(&mut self) -> Vec<usize> {
+        if self.pool.is_some() {
+            let nv = self.num_variables();
+            let num_pub = self.num_pub_inputs();
+            let mut keep = vec![false; nv];
+            for slot in keep.iter_mut().take(num_pub + 1) {
+                *slot = true;
+            }
+            if let Some(ref pool) = self.pool {
+                pool.nonlinear.mark_referenced_vars(&mut keep);
+                pool.linear.mark_referenced_vars(&mut keep);
+            }
+            let kept_count = keep.iter().filter(|k| **k).count();
+            if kept_count == nv {
+                return (0..nv).collect();
+            }
+            let mut old_to_new = vec![usize::MAX; nv];
+            let mut gather = Vec::with_capacity(kept_count);
+            for (old, &kept) in keep.iter().enumerate() {
+                if kept {
+                    old_to_new[old] = gather.len();
+                    gather.push(old);
+                }
+            }
+            drop(keep);
+            if let Some(ref mut pool) = self.pool {
+                pool.nonlinear.remap_vars_in_place(&old_to_new);
+                pool.linear.remap_vars_in_place(&old_to_new);
+            }
+            let (num_variables, _, _) = self.compaction_parts_mut();
+            *num_variables = gather.len();
+            return gather;
+        }
         let (num_variables, num_pub_inputs, constraints) = self.compaction_parts_mut();
         let nv = *num_variables;
         let mut keep = vec![false; nv];

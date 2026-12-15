@@ -1,6 +1,7 @@
 use memory::{Bn254Fr, FieldBackend, FieldElement};
 use rayon::prelude::*;
 
+use super::pool::{ArmRef, SplitPool};
 use super::{ConstraintError, LinearCombination, Variable};
 
 const PARALLEL_VERIFY_THRESHOLD: usize = 4096;
@@ -68,6 +69,11 @@ pub struct ConstraintSystem<F: FieldBackend = Bn254Fr> {
     num_pub_inputs: usize,
     /// All constraints: each is (A, B, C) with A * B = C.
     constraints: Vec<Constraint<F>>,
+    /// Opt-in segmented SoA CSR split storage (`nonlinear` + `linear` pools).
+    /// When `Some`, emitted constraints go directly into the compact pools
+    /// instead of `constraints: Vec<Constraint<F>>`, eliminating millions of
+    /// per-LC heap allocations and Vec doubling spikes.
+    pub(crate) pool: Option<SplitPool<F>>,
     /// Logical number of emitted constraints. Normally this matches
     /// `constraints.len()`. In compile-only count mode, rows are not retained
     /// but this counter keeps progress and size reporting exact.
@@ -99,9 +105,77 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             num_variables: 1,
             num_pub_inputs: 0,
             constraints: Vec::new(),
+            pool: None,
             constraint_count: 0,
             retain_constraints: true,
             collapse: None,
+        }
+    }
+
+    /// Enable segmented SoA CSR linear/non-linear split storage for emitted
+    /// constraints. Must be called before emitting any constraints.
+    pub fn enable_compact_pool(&mut self) {
+        debug_assert_eq!(
+            self.constraint_count, 0,
+            "enable_compact_pool must be called before emission"
+        );
+        self.pool = Some(SplitPool::new());
+    }
+
+    /// True if compact SoA pool storage is active on this constraint system.
+    #[inline]
+    pub fn uses_compact_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// Materialize split pool rows back into `self.constraints` (used only if a
+    /// non-pool pass such as `optimize_o2` is invoked after `enable_compact_pool`).
+    fn materialize_pool_if_active(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let mut out = Vec::with_capacity(pool.len());
+            for i in 0..pool.nonlinear.len() {
+                out.push(pool.nonlinear.row_to_constraint(i));
+            }
+            for i in 0..pool.linear.len() {
+                out.push(pool.linear.row_to_constraint(i));
+            }
+            self.constraints = out;
+            self.constraint_count = self.constraints.len();
+        }
+    }
+
+    /// Visit every constraint's `(A, B, C)` term slices regardless of whether
+    /// storage is `Vec<Constraint<F>>` or the compact SoA `ConstraintPool`.
+    pub fn try_for_each_constraint_terms<E>(
+        &self,
+        mut f: impl FnMut(
+            &[(Variable, FieldElement<F>)],
+            &[(Variable, FieldElement<F>)],
+            &[(Variable, FieldElement<F>)],
+        ) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(ref pool) = self.pool {
+            let mut a_buf = Vec::new();
+            let mut b_buf = Vec::new();
+            let mut c_buf = Vec::new();
+            for sub in [&pool.nonlinear, &pool.linear] {
+                for idx in 0..sub.len() {
+                    let [a, b, c] = sub.row_arms(idx);
+                    a_buf.clear();
+                    b_buf.clear();
+                    c_buf.clear();
+                    sub.for_each_arm_term(a, |v, coeff| a_buf.push((Variable(v), coeff)));
+                    sub.for_each_arm_term(b, |v, coeff| b_buf.push((Variable(v), coeff)));
+                    sub.for_each_arm_term(c, |v, coeff| c_buf.push((Variable(v), coeff)));
+                    f(&a_buf, &b_buf, &c_buf)?;
+                }
+            }
+            Ok(())
+        } else {
+            for c in &self.constraints {
+                f(c.a.terms(), c.b.terms(), c.c.terms())?;
+            }
+            Ok(())
         }
     }
 
@@ -119,6 +193,7 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             num_pub_inputs,
             constraint_count: constraints.len(),
             constraints,
+            pool: None,
             retain_constraints: true,
             collapse: None,
         }
@@ -249,6 +324,19 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         b: LinearCombination<F>,
         c: LinearCombination<F>,
     ) {
+        if self.collapse.is_none() {
+            if let Some(ref mut pool) = self.pool {
+                self.constraint_count += 1;
+                if self.retain_constraints {
+                    if a.is_constant() || b.is_constant() {
+                        pool.linear.push_constraint(&a, &b, &c);
+                    } else {
+                        pool.nonlinear.push_constraint(&a, &b, &c);
+                    }
+                }
+                return;
+            }
+        }
         let constraint = Constraint { a, b, c };
         match self.collapse.take() {
             // Default path: store verbatim, byte-identical to before.
@@ -268,12 +356,31 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     fn record_constraint(&mut self, constraint: Constraint<F>) {
         self.constraint_count += 1;
         if self.retain_constraints {
-            self.constraints.push(constraint);
+            if let Some(ref mut pool) = self.pool {
+                if constraint.a.is_constant() || constraint.b.is_constant() {
+                    pool.linear
+                        .push_constraint(&constraint.a, &constraint.b, &constraint.c);
+                } else {
+                    pool.nonlinear
+                        .push_constraint(&constraint.a, &constraint.b, &constraint.c);
+                }
+            } else {
+                self.constraints.push(constraint);
+            }
         }
     }
 
     /// Convenience: constrain x = y via x * 1 = y.
     pub fn enforce_equal(&mut self, x: LinearCombination<F>, y: LinearCombination<F>) {
+        if self.collapse.is_none() {
+            if let Some(ref mut pool) = self.pool {
+                self.constraint_count += 1;
+                if self.retain_constraints {
+                    pool.linear.push_equal(&x, &y);
+                }
+                return;
+            }
+        }
         self.enforce(x, LinearCombination::from_variable(Variable::ONE), y);
     }
 
@@ -318,6 +425,7 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             self.retain_constraints,
             "cannot optimize constraints after row retention has been disabled"
         );
+        self.materialize_pool_if_active();
         let result =
             crate::r1cs_optimize::optimize_linear(&mut self.constraints, self.num_pub_inputs);
         self.constraint_count = self.constraints.len();
@@ -349,6 +457,16 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             self.retain_constraints,
             "cannot optimize constraints after row retention has been disabled"
         );
+        if let Some(ref mut pool) = self.pool {
+            let stats = crate::r1cs_optimize::optimize_linear_pool_drop_subs(
+                &mut pool.nonlinear,
+                &mut pool.linear,
+                self.num_pub_inputs,
+            );
+            self.constraint_count = pool.len();
+            let gather = self.compact_referenced_in_place();
+            return (gather, stats);
+        }
         let stats = crate::r1cs_optimize::optimize_linear_drop_subs(
             &mut self.constraints,
             self.num_pub_inputs,
@@ -379,6 +497,7 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             self.retain_constraints,
             "cannot optimize constraints after row retention has been disabled"
         );
+        self.materialize_pool_if_active();
         let result = crate::r1cs_optimize::optimize_o2(&mut self.constraints, self.num_pub_inputs);
         self.constraint_count = self.constraints.len();
         result
@@ -401,6 +520,7 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             self.retain_constraints,
             "cannot optimize constraints after row retention has been disabled"
         );
+        self.materialize_pool_if_active();
         let result =
             crate::r1cs_optimize::optimize_o2_sparse(&mut self.constraints, self.num_pub_inputs);
         self.constraint_count = self.constraints.len();
@@ -425,6 +545,12 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         // witness[0] must be 1
         if witness[0] != FieldElement::<F>::one() {
             return Err(ConstraintError::BadConstantWire);
+        }
+
+        if let Some(ref pool) = self.pool {
+            pool.nonlinear.verify(witness, 0)?;
+            pool.linear.verify(witness, pool.nonlinear.len())?;
+            return Ok(());
         }
 
         if self.constraints.len() >= PARALLEL_VERIFY_THRESHOLD {
@@ -504,6 +630,23 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     /// ```
     pub fn mul_lc(&mut self, a: &LinearCombination<F>, b: &LinearCombination<F>) -> Variable {
         let out = self.alloc_witness();
+        if self.collapse.is_none() {
+            if let Some(ref mut pool) = self.pool {
+                self.constraint_count += 1;
+                if self.retain_constraints {
+                    let target = if a.is_constant() || b.is_constant() {
+                        &mut pool.linear
+                    } else {
+                        &mut pool.nonlinear
+                    };
+                    let ra = target.push_lc(a);
+                    let rb = target.push_lc(b);
+                    let rc = ArmRef::unit_var(u32::try_from(out.index()).expect("var > u32"));
+                    target.push_constraint_arms(ra, rb, rc);
+                }
+                return out;
+            }
+        }
         self.enforce(a.clone(), b.clone(), LinearCombination::from_variable(out));
         out
     }

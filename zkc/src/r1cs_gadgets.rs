@@ -39,6 +39,23 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         if let Some(var) = lc.as_single_variable() {
             return var;
         }
+        if self.peephole_mul_assert_eq {
+            if let Some(c) = lc.constant_value() {
+                if let Some(&existing) = self.const_witness_wires.get(&c) {
+                    return existing;
+                }
+                let var = self.cs.alloc_witness();
+                let canon_lc = LinearCombination::from_constant(c);
+                self.push_witness_op(WitnessOp::AssignLC {
+                    target: var,
+                    lc: canon_lc.clone(),
+                });
+                self.cs
+                    .enforce_equal(canon_lc, LinearCombination::from_variable(var));
+                self.const_witness_wires.insert(c, var);
+                return var;
+            }
+        }
         let var = self.cs.alloc_witness();
         self.push_witness_op(WitnessOp::AssignLC {
             target: var,
@@ -47,6 +64,72 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.cs
             .enforce_equal(lc.clone(), LinearCombination::from_variable(var));
         var
+    }
+
+    /// Flush any deferred `Mul` into its standard `mul_lc` + `WitnessOp` + `lc_map`
+    /// entry. Called automatically before any non-matching instruction and at the
+    /// end of compilation batches.
+    #[inline]
+    pub(crate) fn flush_pending_mul(&mut self) {
+        if let Some(p) = self.pending_mul.take() {
+            let out = self.cs.mul_lc(&p.a_mat, &p.b_mat);
+            if let (Some(av), Some(bv)) =
+                (p.a_mat.as_single_variable(), p.b_mat.as_single_variable())
+            {
+                self.push_witness_op(WitnessOp::MulVars {
+                    target: out,
+                    a: av,
+                    b: bv,
+                });
+            } else {
+                self.push_witness_op(WitnessOp::Multiply(Box::new(crate::witness::MultiplyOp {
+                    target: out,
+                    a: p.a_mat,
+                    b: p.b_mat,
+                })));
+            }
+            self.cache_lc(p.result, LinearCombination::from_variable(out));
+        }
+    }
+
+    /// Prepare a `Mul` for the 1-instruction `Mul + AssertEq(m, deg1_rhs)` peephole.
+    /// Constant products are folded immediately with 0 constraints; non-constant
+    /// products materialize multi-term operands as usual and defer the `mul_lc`
+    /// output wire until the next instruction is inspected.
+    pub(crate) fn multiply_lcs_deferred(
+        &mut self,
+        result: ir::types::SsaVar,
+        a: &LinearCombination<F>,
+        b: &LinearCombination<F>,
+    ) {
+        if let Some(scalar) = a.constant_value() {
+            self.cache_lc(result, b.clone() * scalar);
+            return;
+        }
+        if let Some(scalar) = b.constant_value() {
+            self.cache_lc(result, a.clone() * scalar);
+            return;
+        }
+        let (a_mat, b_mat) = if a.terms().len() > 1 || b.terms().len() > 1 {
+            let a_clean = if a.terms().len() > 1 {
+                LinearCombination::from_variable(self.materialize_lc(a))
+            } else {
+                a.clone()
+            };
+            let b_clean = if b.terms().len() > 1 {
+                LinearCombination::from_variable(self.materialize_lc(b))
+            } else {
+                b.clone()
+            };
+            (a_clean, b_clean)
+        } else {
+            (a.clone(), b.clone())
+        };
+        self.pending_mul = Some(crate::r1cs_backend::PendingMul {
+            result,
+            a_mat,
+            b_mat,
+        });
     }
 
     /// Multiply two LCs. If either operand is a constant, uses scalar

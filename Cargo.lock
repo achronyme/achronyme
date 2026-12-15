@@ -1663,6 +1663,7 @@ name = "ir-core"
 version = "0.1.2"
 dependencies = [
  "diagnostics",
+ "lysis-types",
  "memory",
  "serde",
 ]

@@ -899,18 +899,21 @@ impl ReachableDag {
         let mut rem_parents: Vec<usize> = self.consumed.clone();
 
         let use_parallel = rayon::current_num_threads() > 1;
+        const LAYER_BATCH: usize = 16_384;
         for layer in &self.layers {
             if use_parallel && layer.len() >= PARALLEL_FLATTEN_LAYER_THRESHOLD {
-                let built: Vec<(usize, Option<LinearCombination<F>>)> = layer
-                    .par_iter()
-                    .map(|&u| {
-                        let uid = u as usize;
-                        (uid, self.build_one(uid, raw_subs, None, &flat))
-                    })
-                    .collect();
-                for (uid, lc) in built {
-                    flat[uid] = lc;
-                    flat_lens[uid] = self.flat_len_raw(uid, &flat, raw_subs) as u32;
+                for chunk in layer.chunks(LAYER_BATCH) {
+                    let built: Vec<(usize, Option<LinearCombination<F>>)> = chunk
+                        .par_iter()
+                        .map(|&u| {
+                            let uid = u as usize;
+                            (uid, self.build_one(uid, raw_subs, None, &flat))
+                        })
+                        .collect();
+                    for (uid, lc) in built {
+                        flat[uid] = lc;
+                        flat_lens[uid] = self.flat_len_raw(uid, &flat, raw_subs) as u32;
+                    }
                 }
             } else {
                 for &u in layer {
@@ -1078,5 +1081,243 @@ impl<F: FieldBackend> RawSubs<'_, F> {
             Self::Map(m) => m.remove(&key),
             Self::Dense(v) => Some(std::mem::take(&mut v[u])),
         }
+    }
+}
+
+/// Pool-native counterpart of [`canonicalize_against_constraints_dropping_subs`].
+///
+/// Consumes and drops `all_subs` before Pass 1 allocates `flat`, then streams
+/// the apply pass over `pool` in bounded parallel chunks (writing directly into
+/// a fresh compact `ConstraintPool`) so no full `Vec<Constraint<F>>` ever
+/// materializes. Produces the exact same constraints and revert set as the
+/// `Vec<Constraint<F>>` path.
+pub(super) fn canonicalize_against_pool_dropping_subs<F: FieldBackend>(
+    mut all_subs: SubstitutionMap<F>,
+    pool: &mut crate::r1cs::ConstraintPool<F>,
+) {
+    let prof = super::timing::O1Timings::from_env().enabled();
+    let t0 = prof.then(std::time::Instant::now);
+    let leftovers = resolve_cycles(&mut all_subs);
+    let dt_cycles = t0.map(|t| t.elapsed());
+    for c in leftovers {
+        pool.push_constraint(&c.a, &c.b, &c.c);
+    }
+
+    if all_subs.is_empty() || pool.is_empty() {
+        return;
+    }
+
+    let t1 = prof.then(std::time::Instant::now);
+    let subs_before = all_subs.len();
+    let key_filter = SubKeyFilter::from_subs(&all_subs);
+
+    // Count direct references to substitution keys across the pool with zero
+    // LC allocations.
+    let n = pool.len();
+    let (referenced_keys, direct_counts): (Vec<usize>, Vec<usize>) =
+        if n >= PARALLEL_CLEAN_THRESHOLD && rayon::current_num_threads() > 1 {
+            let max_key = all_subs.keys().copied().max().unwrap_or(0);
+            let counts: Vec<AtomicU32> = (0..=max_key).map(|_| AtomicU32::new(0)).collect();
+            let pool_ref: &crate::r1cs::ConstraintPool<F> = pool;
+            const CHUNK: usize = 2048;
+            let num_chunks = n.div_ceil(CHUNK);
+            (0..num_chunks).into_par_iter().for_each(|ci| {
+                let s = ci * CHUNK;
+                let e = (s + CHUNK).min(n);
+                for idx in s..e {
+                    let [a, b, c] = pool_ref.row_arms(idx);
+                    for arm in [a, b, c] {
+                        pool_ref.for_each_arm_var(arm, |v| {
+                            if key_filter.contains(&all_subs, v) {
+                                counts[v].fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                }
+            });
+            let mut keys = Vec::new();
+            let mut cnts = Vec::new();
+            for (v, c) in counts.into_iter().enumerate() {
+                let count = c.into_inner() as usize;
+                if count > 0 {
+                    keys.push(v);
+                    cnts.push(count);
+                }
+            }
+            (keys, cnts)
+        } else {
+            let mut map: FxHashMap<usize, usize> = FxHashMap::default();
+            for idx in 0..n {
+                let [a, b, c] = pool.row_arms(idx);
+                for arm in [a, b, c] {
+                    pool.for_each_arm_var(arm, |v| {
+                        if key_filter.contains(&all_subs, v) {
+                            *map.entry(v).or_insert(0) += 1;
+                        }
+                    });
+                }
+            }
+            let mut keys = Vec::with_capacity(map.len());
+            let mut cnts = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                keys.push(k);
+                cnts.push(v);
+            }
+            (keys, cnts)
+        };
+
+    if referenced_keys.is_empty() {
+        return;
+    }
+
+    let dag = ReachableDag::build(&referenced_keys, &all_subs, &key_filter);
+    drop(key_filter);
+    let num_nodes = dag.id_to_key.len();
+
+    let mut dense = Vec::with_capacity(num_nodes);
+    for &k in &dag.id_to_key {
+        dense.push(all_subs.remove(&k).unwrap_or_else(LinearCombination::zero));
+    }
+    drop(all_subs);
+    let mut raw_subs = RawSubs::Dense(dense);
+
+    let mut is_referenced = vec![false; num_nodes];
+    let mut node_uses = dag.consumed.clone();
+    for (&k, &direct) in referenced_keys.iter().zip(direct_counts.iter()) {
+        if let Some(id) = dag.get_id(k) {
+            is_referenced[id] = true;
+            node_uses[id] += direct;
+        }
+    }
+    drop(referenced_keys);
+    drop(direct_counts);
+
+    let (mut flat, flat_lens) = dag.flatten_all_streaming(&raw_subs, &is_referenced);
+
+    let mass: usize = (0..num_nodes)
+        .map(|id| node_uses[id] * (flat_lens[id] as usize))
+        .sum();
+    let mut revert: Vec<usize> = if mass >= REVERT_ACTIVATION_MASS {
+        (0..num_nodes)
+            .filter_map(|id| {
+                let u = node_uses[id];
+                (u > 1 && (u - 1) * (flat_lens[id] as usize) >= REVERT_SCORE_THRESHOLD)
+                    .then_some(dag.id_to_key[id])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    drop(node_uses);
+    drop(flat_lens);
+
+    let mut is_terminal = vec![false; num_nodes];
+    let mut reverted_rows: Vec<Constraint<F>> = Vec::new();
+    if !revert.is_empty() {
+        for &k in &revert {
+            let id = dag.get_id(k).expect("reverted pivot is in reachable DAG");
+            is_terminal[id] = true;
+        }
+        let _ = dag.rebuild_for_revert(&raw_subs, &is_terminal, &is_referenced, &mut flat);
+
+        revert.sort_unstable();
+        reverted_rows.reserve(revert.len());
+        for &k in &revert {
+            let id = dag.get_id(k).expect("reverted pivot is in reachable DAG");
+            let removed = raw_subs.take_entry(id, k);
+            let value = flat[id]
+                .take()
+                .or(removed)
+                .unwrap_or_else(LinearCombination::zero);
+            let mut row = LinearCombination::zero();
+            row.terms.reserve(value.terms().len() + 1);
+            row.add_term(Variable(k), FieldElement::<F>::one());
+            for (var, coeff) in value.terms() {
+                row.add_term(*var, coeff.neg());
+            }
+            row.simplify_in_place();
+            reverted_rows.push(Constraint {
+                a: LinearCombination::from_constant(FieldElement::<F>::one()),
+                b: row,
+                c: LinearCombination::zero(),
+            });
+        }
+    }
+    drop(revert);
+
+    for id in 0..num_nodes {
+        if !is_referenced[id] || is_terminal[id] {
+            flat[id] = None;
+        }
+    }
+    let RawSubs::Dense(mut dense) = raw_subs else {
+        unreachable!()
+    };
+    for id in 0..num_nodes {
+        if is_referenced[id] && !is_terminal[id] && flat[id].is_none() {
+            flat[id] = Some(std::mem::take(&mut dense[id]));
+        }
+    }
+    drop(dense);
+    drop(is_referenced);
+    let ReachableDag { key_to_id, .. } = dag;
+
+    // Stream apply in bounded super-batches from the old pool into a fresh
+    // compact pool, then drop the old pool immediately.
+    let old_pool = std::mem::take(pool);
+    let mut new_pool = crate::r1cs::ConstraintPool::<F>::new();
+    let old_n = old_pool.len();
+    const APPLY_SUPER_BATCH: usize = 16_384;
+    const APPLY_CHUNK: usize = 1024;
+
+    if old_n < PARALLEL_CLEAN_THRESHOLD || rayon::current_num_threads() <= 1 {
+        for idx in 0..old_n {
+            let mut c = old_pool.row_to_constraint(idx);
+            apply_flat_only_to_constraint(&mut c, &key_to_id, &flat, &is_terminal);
+            new_pool.push_constraint(&c.a, &c.b, &c.c);
+        }
+    } else {
+        let mut bs = 0usize;
+        while bs < old_n {
+            let be = (bs + APPLY_SUPER_BATCH).min(old_n);
+            let num_chunks = (be - bs).div_ceil(APPLY_CHUNK);
+            let chunks: Vec<Vec<Constraint<F>>> = (0..num_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let s = bs + ci * APPLY_CHUNK;
+                    let e = (s + APPLY_CHUNK).min(be);
+                    let mut out = Vec::with_capacity(e - s);
+                    for idx in s..e {
+                        let mut c = old_pool.row_to_constraint(idx);
+                        apply_flat_only_to_constraint(&mut c, &key_to_id, &flat, &is_terminal);
+                        out.push(c);
+                    }
+                    out
+                })
+                .collect();
+            for chunk in chunks {
+                for c in chunk {
+                    new_pool.push_constraint(&c.a, &c.b, &c.c);
+                }
+            }
+            bs = be;
+        }
+    }
+    drop(old_pool);
+
+    for mut c in reverted_rows {
+        apply_flat_only_to_constraint(&mut c, &key_to_id, &flat, &is_terminal);
+        new_pool.push_constraint(&c.a, &c.b, &c.c);
+    }
+
+    *pool = new_pool;
+    if prof {
+        eprintln!(
+            "[O1] canonicalize_pool detail: resolve_cycles={:.3}s clean={:.3}s (subs={} constraints={})",
+            dt_cycles.unwrap_or_default().as_secs_f64(),
+            t1.map(|t| t.elapsed()).unwrap_or_default().as_secs_f64(),
+            subs_before,
+            pool.len(),
+        );
     }
 }

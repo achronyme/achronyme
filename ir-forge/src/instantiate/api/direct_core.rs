@@ -109,6 +109,30 @@ impl DirectInternState {
         self.bind(result, id);
     }
 
+    /// Emit a slotted internal input (`InputSlot`) directly into `sink` without
+    /// constructing a mangled `String`.
+    pub(super) fn feed_input_slot<F: FieldBackend, S: IrSink<F>>(
+        &mut self,
+        sink: &mut S,
+        result: SsaVar,
+        slot: ir_core::SlotId,
+        visibility: Visibility,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        let id = sink.fresh_id();
+        sink.emit_effect(InstructionKind::InputSlot {
+            result: id,
+            slot,
+            visibility: match visibility {
+                Visibility::Public => lysis::Visibility::Public,
+                Visibility::Witness => lysis::Visibility::Witness,
+            },
+        });
+        self.bind(result, id);
+    }
+
     /// Feed one Plain instruction, performing the same sink-call
     /// sequence the executor performs for the walker's lowering of it.
     pub(super) fn feed_plain<F: FieldBackend, S: IrSink<F>>(
