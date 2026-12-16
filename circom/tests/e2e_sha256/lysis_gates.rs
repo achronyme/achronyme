@@ -11,7 +11,7 @@ use super::*;
 /// (vs. (64) where it would dominate the perf/correctness signal)
 /// is by definition specific to the larger-message wiring path.
 #[test]
-#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_8_lysis_hard_gate` locally before pushing changes that touch the Lysis walker, R1CS optimizer, or instantiate path."]
+#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_8_lysis_hard_gate` locally before pushing changes that touch the R1CS optimizer or the instantiate path."]
 fn sha256_8_lysis_hard_gate() {
     run_sha256_lysis_hard_gate(
         "SHA-256(8)",
@@ -29,7 +29,7 @@ fn sha256_8_lysis_hard_gate() {
 /// (32) — single 512-bit block dominates the post-O2 count; only
 /// the frontend wiring scales with `nBits`, all of which O2 eats).
 #[test]
-#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_16_lysis_hard_gate` locally before pushing changes that touch the Lysis walker, R1CS optimizer, or instantiate path."]
+#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_16_lysis_hard_gate` locally before pushing changes that touch the R1CS optimizer or the instantiate path."]
 fn sha256_16_lysis_hard_gate() {
     run_sha256_lysis_hard_gate(
         "SHA-256(16)",
@@ -49,7 +49,7 @@ fn sha256_16_lysis_hard_gate() {
 /// per-iteration body sharing on the `for(i=0..32) { ... in[i] ... }`
 /// expansion.
 #[test]
-#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_32_lysis_hard_gate` locally before pushing changes that touch the Lysis walker, R1CS optimizer, or instantiate path."]
+#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host. Run with `--ignored sha256_32_lysis_hard_gate` locally before pushing changes that touch the R1CS optimizer or the instantiate path."]
 fn sha256_32_lysis_hard_gate() {
     run_sha256_lysis_hard_gate(
         "SHA-256(32)",
@@ -107,36 +107,22 @@ fn sha256_32_lysis_hard_gate() {
 ///
 /// **Architectural invariants this gate depends on**:
 ///
-///   - Lifted-template frame overflow handling (the lifter splits
-///     captures across template boundaries).
-///   - Live-set > 64 captures supported via heap-backed slots.
-///   - `SymbolicIndexedEffectNotEmittable` does not fire after a
-///     mid-emission split (walker_const forwards across splits).
-///   - Cold WitnessCall inputs route through `EmitWitnessCallHeap`,
-///     mixing reg/slot operands.
-///   - Validator rule 9 pre-initialises template capture regs and
-///     tracks `StoreHeap` reads and `LoadHeap` writes.
-///   - Default `MaxCallDepth` is high enough for the round chain
-///     (currently 8192).
+///   - The direct interning path replays symbolic loops per
+///     iteration and const-folds every symbolic index / shift amount
+///     (`SymbolicIndexedEffectNotEmittable` must not fire).
 ///   - `const_fold` keys its expansion by instruction index, not
 ///     `result_var`, so alias-Decompose doesn't produce dangling
 ///     SsaVars.
 ///   - The gate calls `optimize_r1cs()` — without it, the 40k+
 ///     linear constraints that O1 eliminates inflate the count
 ///     well beyond the +/-15% tolerance.
-///   - `lysis::bytecode::validate` is gated behind
-///     `cfg(debug_assertions)` so release-mode instantiate stays
-///     fast.
 ///
 /// **Remaining work (independent of this gate)**:
 ///
 ///   - **Compile time** ~13s on this host. Tracked as a separate
 ///     workstream.
-///   - **Lazy-reload-without-recycling frame growth** — placeholder
-///     in `ir-forge/tests/walker_adversarial.rs`; not hit by
-///     SHA-256(64), would surface for larger circuits.
 #[test]
-#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host (down from ~47s pre-perf work). Run with `--ignored sha256_64_lysis_hard_gate` locally before pushing changes that touch the Lysis walker, R1CS optimizer, or instantiate path. Once compile time drops further, this can become a CI-default gate."]
+#[ignore = "SHA-256 compile + instantiate + R1CS-O1 takes ~15s on this host (down from ~47s pre-perf work). Run with `--ignored sha256_64_lysis_hard_gate` locally before pushing changes that touch the R1CS optimizer or the instantiate path. Once compile time drops further, this can become a CI-default gate."]
 fn sha256_64_lysis_hard_gate() {
     run_sha256_lysis_hard_gate(
         "SHA-256(64)",

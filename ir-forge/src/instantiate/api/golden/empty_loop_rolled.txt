@@ -1,0 +1,6 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(1) }
+Const { result: SsaVar(2), value: Field(9) }
+RangeCheck { result: SsaVar(3), operand: SsaVar(0), bits: 1 }
+Sub { result: SsaVar(4), lhs: SsaVar(1), rhs: SsaVar(0) }

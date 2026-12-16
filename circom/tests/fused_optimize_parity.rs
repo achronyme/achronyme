@@ -36,7 +36,7 @@ fn assert_fused_parity(name: &str, circom_file: &str, expect_fallback: Option<bo
 
     let mut reference = prove_ir
         .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
-        .map(ir_forge::LysisSinkBundle::into_program)
+        .map(ir_forge::SinkBundle::into_program)
         .unwrap_or_else(|e| panic!("{name}: reference instantiation failed: {e}"));
     let ref_stats = ir::passes::optimize(&mut reference);
 

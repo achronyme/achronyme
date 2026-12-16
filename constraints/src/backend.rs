@@ -50,7 +50,7 @@ pub trait ConstraintBackend<F: FieldBackend> {
     /// Streaming counterpart of [`compile_ir`](Self::compile_ir): consume
     /// owned instructions one-at-a-time so each `Instruction<F>` drops
     /// the moment its constraints are emitted. The bridge code can feed
-    /// `lysis::NodeInterner::into_instruction_stream().map(...)` here to
+    /// `ir_core::intern::NodeInterner::into_instruction_stream().map(...)` here to
     /// avoid materializing a `Vec<Instruction<F>>` between the interner
     /// and the backend.
     ///

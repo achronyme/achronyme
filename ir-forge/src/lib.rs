@@ -1,20 +1,20 @@
 //! # `ir-forge` — Circuit IR front-half
 //!
-//! This crate holds the ProveIR layer and its lowering / interop
-//! infrastructure.
+//! This crate holds the ProveIR layer and its lowering infrastructure.
 //!
 //! ## Layout
 //!
 //! - `error` — `ProveIrError`
-//! - `lysis_bridge` — `InstructionKind<F>` and `Instruction<F>` conversions
-//! - `extended` — `ExtendedInstruction<F>`, `ExtendedIrProgram<F>`, `TemplateId`
-//! - `lysis_materialize` — `NodeInterner<F>` to `Vec<Instruction<F>>` flattener
 //! - `types` — ProveIR AST (`CircuitExpr`, `CircuitNode`, `ProveIR`, ...)
 //! - `capture`, `circom_interop` — capture defs and circom dispatch types
-//! - `instantiate` — eager instantiation (slated for deletion once
-//!   the Lysis pipeline is the only consumer)
-//! - `ast_lower` — `ProveIrCompiler` and outer scope (was `ir::prove_ir::compiler`)
-//! - `lysis_lift` — Walker, BTA, diff, extract, symbolic (was `ir::prove_ir::lysis_lower`)
+//! - `ast_lower` — `ProveIrCompiler` and outer scope (language → ProveIR)
+//! - `instantiate` — ProveIR → flat SSA: `ProveIR::instantiate`
+//!   (materialized `IrProgram`) and `ProveIR::instantiate_sink`
+//!   (streaming [`SinkBundle`]), both interning directly into
+//!   `ir_core::intern`
+//! - `extended` / `extended_program` — `ExtendedInstruction<F>`,
+//!   `ExtendedIrProgram<F>`: the rolled (pre-interner) shape of the
+//!   instantiate walk, observable through `test_utils`
 
 pub mod ast_lower;
 pub mod capture;
@@ -23,10 +23,6 @@ pub mod error;
 pub mod extended;
 pub mod extended_program;
 pub mod instantiate;
-pub mod lysis_bridge;
-pub mod lysis_lift;
-pub mod lysis_materialize;
-pub mod lysis_roundtrip;
 pub mod module_loader;
 pub mod resolver_adapter;
 pub mod suggest;
@@ -43,13 +39,7 @@ pub use circom_interop::{
 pub use error::{CircomDispatchErrorKind, ProveIrError};
 pub use extended::{ExtendedInstruction, TemplateId};
 pub use extended_program::ExtendedIrProgram;
-pub use instantiate::{LysisInstantiateError, LysisSinkBundle};
-pub use lysis_bridge::{instruction_from_kind, instruction_from_kind_owned, ssa_var_from_node_id};
-pub use lysis_materialize::{
-    lysis_instruction_stream, lysis_sink_chunked_instruction_stream, lysis_sink_instruction_stream,
-    materialize_interner, materialize_interning_sink,
-};
-pub use lysis_roundtrip::{lysis_roundtrip, RoundTripError};
+pub use instantiate::{DirectLowerError, InstantiateError, SinkBundle};
 pub use types::{
     ArraySize, CaptureArrayDef, CaptureDef, CaptureUsage, CircuitBinOp, CircuitBoolOp,
     CircuitCmpOp, CircuitExpr, CircuitNode, CircuitUnaryOp, FieldConst, ForRange, ProveIR,

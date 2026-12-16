@@ -2,7 +2,7 @@
 //!
 //! Pre-compiles a small ProveIR fixture once at first invocation, then
 //! feeds `ProveIR::instantiate` random capture maps derived from
-//! the libfuzzer byte stream. Oracle: any `Err(LysisInstantiateError)`
+//! the libfuzzer byte stream. Oracle: any `Err(InstantiateError)`
 //! is a valid graceful failure (missing capture, walker rejection,
 //! materialise error). A panic is a hard fuzz failure.
 //!
@@ -106,8 +106,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Both branches valid — only panics fail the fuzz.
-    // - Ok(IrProgram): full Walker → InterningSink → materialise succeeded.
-    // - Err(LysisInstantiateError): instantiate-side (missing capture,
-    //   etc.) or Lysis-side (walker rejection) graceful failure.
+    // - Ok(IrProgram): walk → InterningSink → materialise succeeded.
+    // - Err(InstantiateError): instantiate-side (missing capture,
+    //   etc.) or interning-side (`DirectLowerError`) graceful failure.
     let _ = prove_ir.instantiate(&captures, None);
 });

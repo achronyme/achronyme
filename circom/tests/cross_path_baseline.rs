@@ -95,7 +95,7 @@ fn run_template_lysis(
                     Some(&compile_result.output_names),
                     false,
                 )
-                .map(ir_forge::LysisSinkBundle::into_program)
+                .map(ir_forge::SinkBundle::into_program)
         } else {
             prove_ir.instantiate::<Bn254Fr>(&fe_captures, Some(&compile_result.output_names))
         }

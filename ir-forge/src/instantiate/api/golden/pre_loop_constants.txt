@@ -1,0 +1,50 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(1) }
+Add { result: SsaVar(2), lhs: SsaVar(1), rhs: SsaVar(1) }
+Input { result: SsaVar(3), name: "s0", visibility: Witness }
+Const { result: SsaVar(4), value: Field(0) }
+Add { result: SsaVar(5), lhs: SsaVar(4), rhs: SsaVar(2) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(6), SsaVar(7), SsaVar(8), SsaVar(9), SsaVar(10), SsaVar(11), SsaVar(12), SsaVar(13)], operand: SsaVar(0), num_bits: 8 }
+Const { result: SsaVar(14), value: Field(2) }
+Mul { result: SsaVar(15), lhs: SsaVar(9), rhs: SsaVar(14) }
+Add { result: SsaVar(16), lhs: SsaVar(8), rhs: SsaVar(15) }
+Const { result: SsaVar(17), value: Field(4) }
+Mul { result: SsaVar(18), lhs: SsaVar(10), rhs: SsaVar(17) }
+Add { result: SsaVar(19), lhs: SsaVar(16), rhs: SsaVar(18) }
+Const { result: SsaVar(20), value: Field(8) }
+Mul { result: SsaVar(21), lhs: SsaVar(11), rhs: SsaVar(20) }
+Add { result: SsaVar(22), lhs: SsaVar(19), rhs: SsaVar(21) }
+Const { result: SsaVar(23), value: Field(16) }
+Mul { result: SsaVar(24), lhs: SsaVar(12), rhs: SsaVar(23) }
+Add { result: SsaVar(25), lhs: SsaVar(22), rhs: SsaVar(24) }
+Const { result: SsaVar(26), value: Field(32) }
+Mul { result: SsaVar(27), lhs: SsaVar(13), rhs: SsaVar(26) }
+Add { result: SsaVar(28), lhs: SsaVar(25), rhs: SsaVar(27) }
+AssertEq { result: SsaVar(29), lhs: SsaVar(28), rhs: SsaVar(3), message: None }
+Add { result: SsaVar(30), lhs: SsaVar(28), rhs: SsaVar(0) }
+Add { result: SsaVar(31), lhs: SsaVar(1), rhs: SsaVar(2) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(32), SsaVar(33), SsaVar(34), SsaVar(35), SsaVar(36), SsaVar(37), SsaVar(38), SsaVar(39)], operand: SsaVar(0), num_bits: 8 }
+Mul { result: SsaVar(40), lhs: SsaVar(36), rhs: SsaVar(14) }
+Add { result: SsaVar(41), lhs: SsaVar(35), rhs: SsaVar(40) }
+Mul { result: SsaVar(42), lhs: SsaVar(37), rhs: SsaVar(17) }
+Add { result: SsaVar(43), lhs: SsaVar(41), rhs: SsaVar(42) }
+Mul { result: SsaVar(44), lhs: SsaVar(38), rhs: SsaVar(20) }
+Add { result: SsaVar(45), lhs: SsaVar(43), rhs: SsaVar(44) }
+Mul { result: SsaVar(46), lhs: SsaVar(39), rhs: SsaVar(23) }
+Add { result: SsaVar(47), lhs: SsaVar(45), rhs: SsaVar(46) }
+Input { result: SsaVar(48), name: "__lysis_sym_slot_21", visibility: Witness }
+AssertEq { result: SsaVar(49), lhs: SsaVar(47), rhs: SsaVar(48), message: None }
+Add { result: SsaVar(50), lhs: SsaVar(47), rhs: SsaVar(0) }
+Add { result: SsaVar(51), lhs: SsaVar(14), rhs: SsaVar(2) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(52), SsaVar(53), SsaVar(54), SsaVar(55), SsaVar(56), SsaVar(57), SsaVar(58), SsaVar(59)], operand: SsaVar(0), num_bits: 8 }
+Mul { result: SsaVar(60), lhs: SsaVar(57), rhs: SsaVar(14) }
+Add { result: SsaVar(61), lhs: SsaVar(56), rhs: SsaVar(60) }
+Mul { result: SsaVar(62), lhs: SsaVar(58), rhs: SsaVar(17) }
+Add { result: SsaVar(63), lhs: SsaVar(61), rhs: SsaVar(62) }
+Mul { result: SsaVar(64), lhs: SsaVar(59), rhs: SsaVar(20) }
+Add { result: SsaVar(65), lhs: SsaVar(63), rhs: SsaVar(64) }
+Input { result: SsaVar(66), name: "__lysis_sym_slot_22", visibility: Witness }
+AssertEq { result: SsaVar(67), lhs: SsaVar(65), rhs: SsaVar(66), message: None }
+Add { result: SsaVar(68), lhs: SsaVar(65), rhs: SsaVar(0) }
+Add { result: SsaVar(69), lhs: SsaVar(68), rhs: SsaVar(0) }

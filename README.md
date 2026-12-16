@@ -368,16 +368,14 @@ achronyme/
 │   ├── ach-macros/         Proc-macros: #[ach_native], #[ach_module]
 │   ├── achronyme-parser/   Hand-written lexer + Pratt + recursive descent parser, AST
 │   ├── resolve/            Symbol table, builtin registry, unified dispatch resolver
-│   ├── lysis-types/        Vocabulary leaf shared with the Lysis VM
 │   ├── constraints/        R1CS / Plonkish systems, Poseidon, binary export
-│   ├── ir-core/            SSA primitives (leaf — Instruction<F>, SsaVar)
-│   ├── ir-forge/           ProveIR templates, AST→ProveIR compiler, Lysis lift walker
+│   ├── ir-core/            SSA primitives (leaf — Instruction<F>, SsaVar) + hash-consing interner
+│   ├── ir-forge/           ProveIR templates, AST→ProveIR compiler, direct-interning instantiate
 │   ├── ir/                 IR passes (DCE/CSE/const-fold/taint), evaluator, module loader
 │   ├── zkc/                Constraint compiler: R1CS + Plonkish backends, witness ops
 │   ├── akronc/             Bytecode compiler for the Akron VM
 │   ├── akron/              Register-based general-purpose bytecode VM (43 opcodes, tri-color GC)
 │   ├── artik/              Witness-computation SSA VM (~25 opcodes, no heap, no GC)
-│   ├── lysis/              Third VM (in progress): structural template instantiator with hash-consing
 │   ├── circom/             Circom 2.x frontend: lexer, parser, analysis, lowering
 │   ├── proving/            Groth16 (arkworks), PlonK (halo2-KZG), Solidity verifier
 │   ├── std/                Standard library via NativeModule trait

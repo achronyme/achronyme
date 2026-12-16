@@ -1,0 +1,39 @@
+@@ next_var=41
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Input { result: SsaVar(1), name: "b", visibility: Public }
+Const { result: SsaVar(2), value: Field(7) }
+Const { result: SsaVar(3), value: Field(1) }
+RangeCheck { result: SsaVar(4), operand: SsaVar(0), bits: 1 }
+Sub { result: SsaVar(5), lhs: SsaVar(3), rhs: SsaVar(0) }
+RangeCheck { result: SsaVar(6), operand: SsaVar(0), bits: 1 }
+RangeCheck { result: SsaVar(7), operand: SsaVar(1), bits: 1 }
+Mul { result: SsaVar(8), lhs: SsaVar(0), rhs: SsaVar(1) }
+RangeCheck { result: SsaVar(9), operand: SsaVar(5), bits: 1 }
+RangeCheck { result: SsaVar(10), operand: SsaVar(8), bits: 1 }
+Add { result: SsaVar(11), lhs: SsaVar(5), rhs: SsaVar(8) }
+Mul { result: SsaVar(12), lhs: SsaVar(5), rhs: SsaVar(8) }
+Sub { result: SsaVar(13), lhs: SsaVar(11), rhs: SsaVar(12) }
+IsEq { result: SsaVar(14), lhs: SsaVar(13), rhs: SsaVar(2) }
+Sub { result: SsaVar(15), lhs: SsaVar(3), rhs: SsaVar(14) }
+IsLt { result: SsaVar(16), lhs: SsaVar(2), rhs: SsaVar(0) }
+Sub { result: SsaVar(17), lhs: SsaVar(3), rhs: SsaVar(16) }
+IsLtBounded { result: SsaVar(18), lhs: SsaVar(2), rhs: SsaVar(1), bitwidth: 8 }
+Sub { result: SsaVar(19), lhs: SsaVar(3), rhs: SsaVar(18) }
+RangeCheck { result: SsaVar(20), operand: SsaVar(8), bits: 8 }
+Mux { result: SsaVar(21), cond: SsaVar(15), if_true: SsaVar(8), if_false: SsaVar(17) }
+IsLtBounded { result: SsaVar(22), lhs: SsaVar(0), rhs: SsaVar(1), bitwidth: 16 }
+IntDiv { result: SsaVar(23), lhs: SsaVar(2), rhs: SsaVar(2), max_bits: 16 }
+IntMod { result: SsaVar(24), lhs: SsaVar(2), rhs: SsaVar(2), max_bits: 16 }
+Div { result: SsaVar(25), lhs: SsaVar(23), rhs: SsaVar(2) }
+Neg { result: SsaVar(26), operand: SsaVar(25) }
+IsEq { result: SsaVar(27), lhs: SsaVar(26), rhs: SsaVar(24) }
+IsLt { result: SsaVar(28), lhs: SsaVar(27), rhs: SsaVar(22) }
+PoseidonHash { result: SsaVar(29), left: SsaVar(0), right: SsaVar(1) }
+Sub { result: SsaVar(30), lhs: SsaVar(29), rhs: SsaVar(21) }
+Add { result: SsaVar(31), lhs: SsaVar(30), rhs: SsaVar(28) }
+Mul { result: SsaVar(32), lhs: SsaVar(31), rhs: SsaVar(5) }
+AssertEq { result: SsaVar(33), lhs: SsaVar(27), rhs: SsaVar(3), message: Some("must hold") }
+AssertEq { result: SsaVar(34), lhs: SsaVar(32), rhs: SsaVar(2), message: None }
+Decompose { result: SsaVar(8), bit_results: [SsaVar(35), SsaVar(36), SsaVar(37), SsaVar(38)], operand: SsaVar(8), num_bits: 4 }
+Add { result: SsaVar(39), lhs: SsaVar(35), rhs: SsaVar(38) }
+AssertEq { result: SsaVar(40), lhs: SsaVar(39), rhs: SsaVar(8), message: Some("bits") }

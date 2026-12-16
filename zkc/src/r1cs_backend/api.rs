@@ -471,11 +471,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// batch remain resolvable in a later batch.
     ///
     /// Intended for feeding a single program in multiple batches, one
-    /// batch per emission chunk from a chunk-draining lysis sink. The
-    /// chunk-drain bridge minted in [`lysis::ChunkDrainingSink`] hands a
-    /// `Vec<InstructionKind<F>>` to its consumer at every chunk seal;
-    /// the consumer routes each chunk here so per-chunk allocations
-    /// drop while operand lookup state survives the seal boundary.
+    /// batch per emission chunk of a chunked interner stream: the
+    /// consumer routes each chunk here so per-chunk allocations drop
+    /// while operand lookup state survives the chunk boundary.
     ///
     /// Caller manages cache lifecycle: invoke this on a freshly
     /// constructed [`R1CSCompiler::new`] for the first batch of a

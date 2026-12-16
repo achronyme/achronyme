@@ -4,7 +4,7 @@
 //! runs here: the scan poisons duplicate defs and the caller takes
 //! the reference path instead). Same MIRROR CONTRACT as `scan.rs`.
 
-use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey};
+use ir_core::intern::{EmissionEventRef, NodeInterner, NodeKey};
 use memory::FieldBackend;
 
 use super::scan::{for_each_key_operand, Scan, NO_EVENT};

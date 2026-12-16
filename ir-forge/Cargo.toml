@@ -1,6 +1,6 @@
 [package]
 name = "ir-forge"
-description = "Circuit IR front-half: ProveIR AST, ast_lower (language → ProveIR), instantiate pipeline, and the Lysis interop adapters (lysis_lift lifter + lysis_materialize output). Depends on `ir` for the flat-SSA target types (Instruction<F>, SsaVar, IrType) and on `lysis` for the bytecode runtime; consumers like circom and compiler depend on this crate for ProveIR semantics."
+description = "Circuit IR front-half: ProveIR AST, ast_lower (language → ProveIR), and the instantiate pipeline (ProveIR → interned flat SSA). Depends on `ir-core` for the flat-SSA target types (Instruction<F>, SsaVar, IrType) and the hash-consing interner; consumers like circom and compiler depend on this crate for ProveIR semantics."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,14 +14,10 @@ categories.workspace = true
 memory = { path = "../memory" }
 diagnostics = { path = "../diagnostics" }
 ir-core = { path = "../ir-core" }
-lysis-types = { path = "../lysis-types" }
-lysis = { path = "../lysis" }
 achronyme-parser = { path = "../achronyme-parser" }
 resolve = { path = "../resolve" }
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
-smallvec = "1"
-fixedbitset = "0.5"
 rustc-hash = "2"
 
 [features]
@@ -37,5 +33,3 @@ test-support = []
 # via `ir`/`zkc`'s dev-deps; this entry restores per-package test
 # coverage.
 ir-forge = { path = ".", features = ["test-support"] }
-# Phase 4 — heap-spill walker proptests. Same version as zkc + akronc.
-proptest = "1"

@@ -1,7 +1,6 @@
-//! `InstrSink` trait — abstraction over the emission target so
-//! [`super::Instantiator`] can produce a `Vec<ExtendedInstruction<F>>`
-//! body (Lysis lifter input) without inlining the emission logic
-//! into the Instantiator.
+//! `InstrSink` trait — abstraction over the emission target of
+//! [`super::Instantiator`], so the walk does not inline the emission
+//! logic.
 //!
 //! ## Sink contract
 //!
@@ -17,30 +16,35 @@
 //! (synchronisation with peephole const-fold requires atomic update
 //! with the push).
 //!
-//! ## Single impl
+//! ## Impls
 //!
-//! - [`ExtendedSink`] — wraps `&mut Vec<ExtendedInstruction<F>>`
-//!   plus a parallel `IrProgram<F>` skeleton for `set_name` /
-//!   `set_type` / span / input span side-channels. Wraps each
-//!   pushed `Instruction` as `ExtendedInstruction::Plain(_)`. Loop
-//!   emission diverges via `begin_symbolic_loop` /
-//!   `finish_symbolic_loop`, producing one
-//!   `ExtendedInstruction::LoopUnroll` node per for-loop.
+//! - `api::direct_sink::InterningDirectSink` — the production sink
+//!   behind `ProveIR::instantiate` / `ProveIR::instantiate_sink`:
+//!   interns every emission directly and replays symbolic loops per
+//!   iteration.
+//! - [`ExtendedSink`] (tests / `test-support` only) — wraps
+//!   `&mut Vec<ExtendedInstruction<F>>` plus a parallel `IrProgram<F>`
+//!   skeleton for the `set_name` / `set_type` / input-span
+//!   side-channels. Wraps each pushed `Instruction` as
+//!   `ExtendedInstruction::Plain(_)` and records one
+//!   `ExtendedInstruction::LoopUnroll` node per symbolic for-loop, so
+//!   tests can observe the rolled shape and the pre-interner
+//!   `var_types`.
 //!
 //! Object-safety is preserved: every method takes `&mut self` (or
 //! `&self`) plus owned/borrowed scalars, no associated types, no
 //! generic methods. The Instantiator holds
-//! `Box<dyn InstrSink<F> + 'a>` without monomorphisation, keeping
-//! compile time bounded even though there is currently only one
-//! impl. The trait abstraction is preserved as the seam for future
-//! sink variants (e.g. a hypothetical streaming sink for very large
-//! programs).
+//! `Box<dyn InstrSink<F> + 'a>` without monomorphisation.
 
 use diagnostics::SpanRange;
-use ir_core::{Instruction, IrProgram, IrType, SlotId, SsaVar, Visibility};
+#[cfg(any(test, feature = "test-support"))]
+use ir_core::IrProgram;
+use ir_core::{Instruction, IrType, SlotId, SsaVar, Visibility};
 use memory::FieldBackend;
 
-use crate::extended::{ExtendedInstruction, IndexedEffectKind, ShiftDirection};
+#[cfg(any(test, feature = "test-support"))]
+use crate::extended::ExtendedInstruction;
+use crate::extended::{IndexedEffectKind, ShiftDirection};
 
 /// The emission boundary between [`super::Instantiator`] and its
 /// output stream. See module docs.
@@ -73,13 +77,6 @@ pub(crate) trait InstrSink<F: FieldBackend> {
 
     /// Whether this sink retains source-name/span side channels.
     fn keeps_metadata(&self) -> bool;
-
-    /// Whether this sink has aborted (e.g. a direct-intern sink hit a
-    /// symbolic construct and needs fallback to the extended cable).
-    /// Callers short-circuit traversal as soon as this returns `true`.
-    fn is_poisoned(&self) -> bool {
-        false
-    }
 
     /// Bind an IR type to an SSA var. Read by downstream passes
     /// (`bool_prop`, R1CS) to reason about boolean vs field-typed
@@ -178,6 +175,7 @@ pub(crate) trait InstrSink<F: FieldBackend> {
 /// the active push target to a sub-buffer for the body builder, then
 /// emits a single `LoopUnroll { iter_var, start, end, body: sub_vec }`
 /// to the outer stream.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct ExtendedSink<'a, F: FieldBackend> {
     body: &'a mut Vec<ExtendedInstruction<F>>,
     /// Stack of nested-loop sub-buffers. Each [`begin_symbolic_loop`]
@@ -202,6 +200,7 @@ pub(crate) struct ExtendedSink<'a, F: FieldBackend> {
     lean_types: Vec<Option<IrType>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<'a, F: FieldBackend> ExtendedSink<'a, F> {
     pub(crate) fn new(
         body: &'a mut Vec<ExtendedInstruction<F>>,
@@ -245,6 +244,7 @@ impl<'a, F: FieldBackend> ExtendedSink<'a, F> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<'a, F: FieldBackend> InstrSink<F> for ExtendedSink<'a, F> {
     fn fresh_var(&mut self) -> SsaVar {
         self.metadata.fresh_var()

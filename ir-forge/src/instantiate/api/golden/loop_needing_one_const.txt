@@ -1,0 +1,23 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(7) }
+Const { result: SsaVar(2), value: Field(1) }
+Const { result: SsaVar(3), value: Field(0) }
+Mul { result: SsaVar(4), lhs: SsaVar(0), rhs: SsaVar(3) }
+IsEq { result: SsaVar(5), lhs: SsaVar(4), rhs: SsaVar(0) }
+Sub { result: SsaVar(6), lhs: SsaVar(2), rhs: SsaVar(5) }
+RangeCheck { result: SsaVar(7), operand: SsaVar(6), bits: 1 }
+Sub { result: SsaVar(8), lhs: SsaVar(2), rhs: SsaVar(6) }
+Mul { result: SsaVar(9), lhs: SsaVar(0), rhs: SsaVar(2) }
+IsEq { result: SsaVar(10), lhs: SsaVar(9), rhs: SsaVar(0) }
+Sub { result: SsaVar(11), lhs: SsaVar(2), rhs: SsaVar(10) }
+RangeCheck { result: SsaVar(12), operand: SsaVar(11), bits: 1 }
+Sub { result: SsaVar(13), lhs: SsaVar(2), rhs: SsaVar(11) }
+Const { result: SsaVar(14), value: Field(2) }
+Mul { result: SsaVar(15), lhs: SsaVar(0), rhs: SsaVar(14) }
+IsEq { result: SsaVar(16), lhs: SsaVar(15), rhs: SsaVar(0) }
+Sub { result: SsaVar(17), lhs: SsaVar(2), rhs: SsaVar(16) }
+RangeCheck { result: SsaVar(18), operand: SsaVar(17), bits: 1 }
+Sub { result: SsaVar(19), lhs: SsaVar(2), rhs: SsaVar(17) }
+RangeCheck { result: SsaVar(20), operand: SsaVar(0), bits: 1 }
+Sub { result: SsaVar(21), lhs: SsaVar(2), rhs: SsaVar(0) }

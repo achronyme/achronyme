@@ -1,6 +1,6 @@
 use super::*;
 
-/// The lysis chunk-drain pipeline issues `SsaVar.0` as a contiguous
+/// The interner's streaming pipeline issues `SsaVar.0` as a contiguous
 /// monotonic counter starting at 0 (the dedup-canonical emission
 /// order), so the address space has zero waste on the streaming path
 /// where the boss-fight-class workloads land. Segmented

@@ -16,7 +16,6 @@ zkc = { path = "../zkc", features = ["test-support"] }
 constraints = { path = "../constraints" }
 memory = { path = "../memory" }
 artik = { path = "../artik" }
-lysis = { path = "../lysis" }
 circom = { path = "../circom" }
 ir-forge = { path = "../ir-forge" }
 
@@ -46,16 +45,6 @@ doc = false
 [[bin]]
 name = "fuzz_artik_exec"
 path = "fuzz_targets/fuzz_artik_exec.rs"
-doc = false
-
-[[bin]]
-name = "fuzz_lysis_decode"
-path = "fuzz_targets/fuzz_lysis_decode.rs"
-doc = false
-
-[[bin]]
-name = "fuzz_lysis_validate"
-path = "fuzz_targets/fuzz_lysis_validate.rs"
 doc = false
 
 [[bin]]

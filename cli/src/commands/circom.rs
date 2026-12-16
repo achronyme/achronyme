@@ -318,7 +318,7 @@ fn circom_command_inner<
                 .as_ref()
                 .unwrap()
                 .instantiate_sink(&fe_captures, Some(&output_names), use_slotted_r1cs)
-                .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("ProveIR instantiation error: {e}"))?;
             if stage_prof {
                 eprintln!(
                     "[STAGE] instantiate_sink: {:.3}s",
@@ -345,7 +345,7 @@ fn circom_command_inner<
                 .as_ref()
                 .unwrap()
                 .instantiate(&fe_captures, Some(&output_names))
-                .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("ProveIR instantiation error: {e}"))?;
             (Some(program), None, None, None, None)
         };
 

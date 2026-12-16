@@ -1,47 +1,12 @@
 use std::collections::HashMap;
 
-use ir_core::{Instruction, SsaVar, Visibility};
+use ir_core::Instruction;
 use memory::Bn254Fr;
 
 use crate::extended::ExtendedInstruction;
-use crate::extended_program::ExtendedIrProgram;
 use crate::test_utils::compile_circuit;
 
-use super::direct_plain::drain_plain_extended_chunks_interned;
-use super::lowering::positive_usize_or_default;
-
 type F = Bn254Fr;
-
-/// Walker reference for the direct-plain pins: route `extended` through
-/// the Walker → bytecode → executor cable into a chunk-draining
-/// interner (same window / chunk capacity the direct-plain subject
-/// uses) and hand every chunk to `chunk_consumer`.
-fn walker_chunk_drain(
-    extended: ExtendedIrProgram<F>,
-    window: usize,
-    chunk_capacity: usize,
-    chunk_consumer: &mut dyn FnMut(Vec<lysis::InstructionKind<F>>),
-) {
-    use crate::lysis_lift::Walker;
-    let program = Walker::<F>::new(lysis::expected_family::<F>())
-        .lower(extended.body)
-        .expect("walker lowers the body");
-    lysis::bytecode::validate(&program, &lysis::LysisConfig::default())
-        .expect("walker bytecode validates");
-    let mut sink = lysis::ChunkDrainingSink::<F>::with_streaming_window_chunked_capacity(
-        window,
-        chunk_capacity,
-        chunk_consumer,
-    );
-    lysis::execute(
-        &program,
-        &[],
-        &lysis::LysisConfig::for_internal_replay(),
-        &mut sink,
-    )
-    .expect("executor replays the walker bytecode");
-    sink.finalize();
-}
 
 /// Assert two materialized programs carry the identical instruction
 /// stream and watermark.
@@ -55,158 +20,6 @@ fn assert_same_stream(subject: &ir_core::IrProgram<F>, reference: &ir_core::IrPr
         assert_eq!(format!("{s:?}"), format!("{r:?}"));
     }
     assert_eq!(subject.next_var, reference.next_var);
-}
-
-#[test]
-fn positive_usize_or_default_rejects_missing_zero_and_invalid_values() {
-    assert_eq!(positive_usize_or_default(None, 17), 17);
-    assert_eq!(positive_usize_or_default(Some("0"), 17), 17);
-    assert_eq!(positive_usize_or_default(Some("nope"), 17), 17);
-    assert_eq!(positive_usize_or_default(Some("42"), 17), 42);
-}
-
-#[test]
-fn direct_plain_drain_chunks_plain_body_without_walker() {
-    let body = vec![
-        ExtendedInstruction::Plain(Instruction::Const {
-            result: SsaVar(0),
-            value: memory::FieldElement::<F>::from_u64(1),
-        }),
-        ExtendedInstruction::Plain(Instruction::Add {
-            result: SsaVar(1),
-            lhs: SsaVar(0),
-            rhs: SsaVar(0),
-        }),
-        ExtendedInstruction::Plain(Instruction::Mul {
-            result: SsaVar(2),
-            lhs: SsaVar(1),
-            rhs: SsaVar(0),
-        }),
-    ];
-    let mut chunks = Vec::new();
-    let total = drain_plain_extended_chunks_interned(body, 8, 2, &mut |chunk| chunks.push(chunk))
-        .expect("all-plain body drains without error");
-
-    assert_eq!(total, 3);
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[0].len(), 2);
-    assert_eq!(chunks[1].len(), 1);
-    assert!(matches!(chunks[0][0], lysis::InstructionKind::Const { .. }));
-    assert!(matches!(chunks[0][1], lysis::InstructionKind::Add { .. }));
-    assert!(matches!(chunks[1][0], lysis::InstructionKind::Mul { .. }));
-}
-
-#[test]
-fn direct_plain_drain_matches_walker_on_desugared_forms() {
-    // Contract pin for the shared interning core: the direct chunk-
-    // drain path (driving `DirectInternState::feed_plain`) and the
-    // Walker → bytecode → executor cable must materialize the
-    // byte-identical instruction stream. This exercises the desugar
-    // arms (`Not`/`And`/`Or`/`IsNeq`/`IsLe`/`IsLeBounded`/`Assert`),
-    // the u8 bit-width guards, and the non-binding effect arms
-    // (`AssertEq`/`RangeCheck`/`Decompose`) — none of which the
-    // lean/streaming pins cover.
-    fn sugar_body() -> Vec<ExtendedInstruction<F>> {
-        vec![
-            ExtendedInstruction::Plain(Instruction::Input {
-                result: SsaVar(0),
-                name: "a".to_string(),
-                visibility: Visibility::Witness,
-            }),
-            ExtendedInstruction::Plain(Instruction::Input {
-                result: SsaVar(1),
-                name: "b".to_string(),
-                visibility: Visibility::Witness,
-            }),
-            ExtendedInstruction::Plain(Instruction::And {
-                result: SsaVar(2),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-            }),
-            ExtendedInstruction::Plain(Instruction::Or {
-                result: SsaVar(3),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-            }),
-            ExtendedInstruction::Plain(Instruction::Not {
-                result: SsaVar(4),
-                operand: SsaVar(0),
-            }),
-            ExtendedInstruction::Plain(Instruction::IsNeq {
-                result: SsaVar(5),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-            }),
-            ExtendedInstruction::Plain(Instruction::IsLe {
-                result: SsaVar(6),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-            }),
-            ExtendedInstruction::Plain(Instruction::IsLeBounded {
-                result: SsaVar(7),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-                bitwidth: 16,
-            }),
-            ExtendedInstruction::Plain(Instruction::RangeCheck {
-                result: SsaVar(8),
-                operand: SsaVar(0),
-                bits: 16,
-            }),
-            ExtendedInstruction::Plain(Instruction::Decompose {
-                result: SsaVar(9),
-                bit_results: vec![SsaVar(10), SsaVar(11), SsaVar(12), SsaVar(13)],
-                operand: SsaVar(0),
-                num_bits: 4,
-            }),
-            ExtendedInstruction::Plain(Instruction::Assert {
-                result: SsaVar(14),
-                operand: SsaVar(2),
-                message: None,
-            }),
-            ExtendedInstruction::Plain(Instruction::AssertEq {
-                result: SsaVar(15),
-                lhs: SsaVar(0),
-                rhs: SsaVar(1),
-                message: None,
-            }),
-        ]
-    }
-
-    // Same window/capacity on both sides, so chunk boundaries line
-    // up; we compare the flattened streams anyway.
-    let window = 131_072;
-    let chunk_capacity = 1_000_000;
-
-    // Subject: the direct interning drain path.
-    let mut direct_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
-    drain_plain_extended_chunks_interned(sugar_body(), window, chunk_capacity, &mut |chunk| {
-        direct_stream.extend(chunk)
-    })
-    .expect("direct drain succeeds");
-
-    // Reference: the same body routed through the Walker cable
-    // (`Walker → execute`) into the same chunk-draining interner.
-    let mut prog = ExtendedIrProgram::<F>::new();
-    prog.body = sugar_body();
-    prog.next_var = 16;
-    let mut walker_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
-    walker_chunk_drain(prog, window, chunk_capacity, &mut |chunk| {
-        walker_stream.extend(chunk)
-    });
-
-    assert_eq!(
-        direct_stream.len(),
-        walker_stream.len(),
-        "direct drain and walker emit the same number of instructions"
-    );
-    for (i, (d, w)) in direct_stream.iter().zip(walker_stream.iter()).enumerate() {
-        assert_eq!(
-            format!("{d:?}"),
-            format!("{w:?}"),
-            "instruction {i} diverges between direct drain and walker"
-        );
-    }
 }
 
 #[test]
@@ -331,15 +144,14 @@ fn streaming_sink_with_outputs_path_leaves_metadata_empty() {
 fn streaming_sink_path_leaves_metadata_empty() {
     // Contract pin: the streaming entry point (`instantiate_sink`)
     // never builds the metadata maps. The bundle's
-    // metadata fields are exposed for type-shape compatibility with the
-    // reassembly bundle and must be empty on this path — restoring them
-    // would coexist with the executor working set on multi-million-
-    // variable circuits and reintroduce the pre-execute peak.
+    // metadata fields are shared with the materialized path and must be
+    // empty on this one — building them would cost peak RSS on
+    // multi-million-variable circuits for data the streaming consumer
+    // never reads.
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
-    // Same fixture as the sibling test: confirm the maps would have been
-    // populated on the reassembly path before checking the streaming path
-    // empties them.
+    // Same fixture as the sibling test: confirm the walk does record
+    // names before checking the streaming path skips them.
     let extended = prove_ir
         .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
         .expect("instantiate_extended_inner");
@@ -380,6 +192,10 @@ fn sink_materialize_matches_full_instruction_stream() {
     assert!(
         !full.var_names.is_empty(),
         "materialized entry keeps var_names"
+    );
+    assert!(
+        full.var_types.is_empty(),
+        "var_types never crosses the interner"
     );
     let lean = prove_ir
         .instantiate_sink::<F>(&HashMap::new(), None, false)
@@ -435,7 +251,7 @@ fn slotted_sink_materializes_to_the_unslotted_stream() {
     // Exercise a real `InstructionKind::InputSlot` alongside a literal
     // `InstructionKind::Input { name: "__slot_0" }` and an out-of-range
     // literal `__slot_99` in the same bundle.
-    use lysis::{InstructionKind, InterningSink, IrSink, Visibility};
+    use ir_core::intern::{InstructionKind, InterningSink, IrSink, Visibility};
     let mut catalog = ir_core::SlotCatalog::new();
     let slot = catalog.alloc_local(ir_core::slot_catalog::ROOT_COMP, "sub.sig");
     let mut sink = InterningSink::<F>::without_span_tracking();
@@ -457,7 +273,7 @@ fn slotted_sink_materializes_to_the_unslotted_stream() {
         name: "__slot_99".into(),
         visibility: Visibility::Witness,
     });
-    let prog = crate::LysisSinkBundle {
+    let prog = crate::SinkBundle {
         sink,
         next_var: 0,
         var_names: HashMap::new(),
@@ -550,71 +366,58 @@ fn for_loop_with_if_eager_unrolls_without_emitting_both_branches() {
         component_bodies: HashMap::new(),
     };
 
-    let lysis = prove_ir
+    let program = prove_ir
         .instantiate::<F>(&HashMap::new(), None)
-        .expect("lysis instantiate");
+        .expect("instantiate");
 
-    let assert_eqs = lysis
+    let assert_eqs = program
         .instructions
         .iter()
         .filter(|i| matches!(i, Instruction::AssertEq { .. }))
         .count();
     assert_eq!(
         assert_eqs, 3,
-        "Lysis must eager-unroll For-with-If instead of emitting both branches (6)"
+        "instantiate must eager-unroll For-with-If instead of emitting both branches (6)"
     );
 }
 
 #[test]
-fn decompose_result_var_is_bound_and_readable_downstream_in_lysis() {
-    // Regression: Walker and DirectInternState must bind `Decompose.result`
-    // to the operand register/NodeId so downstream instructions reading
-    // `Decompose.result` succeed on both the walker and direct-intern paths.
-    let body = vec![
-        ExtendedInstruction::Plain(Instruction::Input {
-            result: SsaVar(0),
-            name: "x".into(),
-            visibility: Visibility::Witness,
-        }),
-        ExtendedInstruction::Plain(Instruction::Decompose {
-            result: SsaVar(1),
-            bit_results: vec![SsaVar(2), SsaVar(3)],
-            operand: SsaVar(0),
-            num_bits: 2,
-        }),
-        ExtendedInstruction::Plain(Instruction::Add {
-            result: SsaVar(4),
-            lhs: SsaVar(1),
-            rhs: SsaVar(2),
-        }),
-        ExtendedInstruction::Plain(Instruction::AssertEq {
-            result: SsaVar(5),
-            lhs: SsaVar(4),
-            rhs: SsaVar(0),
-            message: None,
-        }),
-    ];
+fn materialized_entry_records_the_walk_metadata() {
+    // `instantiate` attaches exactly the `var_names` / `input_spans`
+    // the walk records (the same maps the extended test-support sink
+    // collects), keyed by the walk's SSA numbering; `var_types` is
+    // dropped at the interner boundary on both entry points. The
+    // metadata flag must not change the instruction stream.
+    let source = "public out\nwitness x\nwitness arr[2]\nlet s = x + arr[0];\nassert(s == out)";
+    let prove_ir = compile_circuit(source).expect("compile_circuit");
+    let outputs: std::collections::HashSet<String> = std::iter::once("out".to_string()).collect();
+    for output_names in [None, Some(&outputs)] {
+        let extended = prove_ir
+            .instantiate_extended_inner::<F>(&HashMap::new(), output_names, false)
+            .expect("instantiate_extended_inner");
+        assert!(!extended.var_names.is_empty());
+        assert!(!extended.var_types.is_empty());
 
-    // 1. Walker → bytecode → execute path
-    let mut ext = ExtendedIrProgram::<F>::new();
-    ext.body = body.clone();
-    ext.next_var = 6;
-    let mut walker_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
-    walker_chunk_drain(ext, 131_072, 1_000_000, &mut |chunk| {
-        walker_stream.extend(chunk)
-    });
-    assert!(
-        walker_stream
-            .iter()
-            .any(|i| matches!(i, lysis::InstructionKind::Add { .. })),
-        "downstream Add reading Decompose.result must survive walker round-trip"
-    );
+        let full = prove_ir
+            .instantiate::<F>(&HashMap::new(), output_names)
+            .expect("instantiate");
+        assert_eq!(full.var_names, extended.var_names);
+        assert_eq!(full.input_spans, extended.input_spans);
+        assert!(full.var_types.is_empty());
+        for name in ["out", "x", "arr_0", "arr_1"] {
+            assert!(
+                full.var_names.values().any(|n| n == name),
+                "input `{name}` must be named"
+            );
+        }
 
-    // 2. Direct plain drain path
-    let mut direct_chunks = Vec::new();
-    drain_plain_extended_chunks_interned(body, 64, 64, &mut |chunk| {
-        direct_chunks.extend(chunk);
-    })
-    .expect("direct plain drain must bind Decompose.result");
-    assert_eq!(direct_chunks.len(), walker_stream.len());
+        let lean = prove_ir
+            .instantiate_sink::<F>(&HashMap::new(), output_names, false)
+            .expect("instantiate_sink")
+            .into_program();
+        assert_same_stream(&lean, &full);
+        assert!(lean.var_names.is_empty());
+        assert!(lean.input_spans.is_empty());
+        assert!(lean.var_types.is_empty());
+    }
 }

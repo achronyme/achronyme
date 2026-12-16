@@ -1,0 +1,34 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(0) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(2), SsaVar(3), SsaVar(4), SsaVar(5)], operand: SsaVar(0), num_bits: 4 }
+Const { result: SsaVar(6), value: Field(2) }
+Mul { result: SsaVar(7), lhs: SsaVar(3), rhs: SsaVar(6) }
+Add { result: SsaVar(8), lhs: SsaVar(2), rhs: SsaVar(7) }
+Const { result: SsaVar(9), value: Field(4) }
+Mul { result: SsaVar(10), lhs: SsaVar(4), rhs: SsaVar(9) }
+Add { result: SsaVar(11), lhs: SsaVar(8), rhs: SsaVar(10) }
+Const { result: SsaVar(12), value: Field(8) }
+Mul { result: SsaVar(13), lhs: SsaVar(5), rhs: SsaVar(12) }
+Add { result: SsaVar(14), lhs: SsaVar(11), rhs: SsaVar(13) }
+AssertEq { result: SsaVar(15), lhs: SsaVar(14), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(16), value: Field(1) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(17), SsaVar(18), SsaVar(19), SsaVar(20)], operand: SsaVar(0), num_bits: 4 }
+Mul { result: SsaVar(21), lhs: SsaVar(19), rhs: SsaVar(6) }
+Add { result: SsaVar(22), lhs: SsaVar(18), rhs: SsaVar(21) }
+Mul { result: SsaVar(23), lhs: SsaVar(20), rhs: SsaVar(9) }
+Add { result: SsaVar(24), lhs: SsaVar(22), rhs: SsaVar(23) }
+AssertEq { result: SsaVar(25), lhs: SsaVar(24), rhs: SsaVar(0), message: None }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(26), SsaVar(27), SsaVar(28), SsaVar(29)], operand: SsaVar(0), num_bits: 4 }
+Mul { result: SsaVar(30), lhs: SsaVar(29), rhs: SsaVar(6) }
+Add { result: SsaVar(31), lhs: SsaVar(28), rhs: SsaVar(30) }
+AssertEq { result: SsaVar(32), lhs: SsaVar(31), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(33), value: Field(3) }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(34), SsaVar(35), SsaVar(36), SsaVar(37)], operand: SsaVar(0), num_bits: 4 }
+AssertEq { result: SsaVar(38), lhs: SsaVar(37), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(39), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(40), value: Field(5) }
+AssertEq { result: SsaVar(41), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(42), value: Field(6) }
+AssertEq { result: SsaVar(43), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Add { result: SsaVar(44), lhs: SsaVar(1), rhs: SsaVar(0) }

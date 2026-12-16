@@ -896,7 +896,6 @@ dependencies = [
  "ir",
  "ir-core",
  "ir-forge",
- "lysis",
  "memory",
  "num-bigint",
  "num-traits",
@@ -1353,12 +1352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fixedbitset"
-version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1625,7 +1618,6 @@ dependencies = [
  "diagnostics",
  "ir-core",
  "ir-forge",
- "lysis",
  "memory",
  "proptest",
  "resolve",
@@ -1638,9 +1630,12 @@ name = "ir-core"
 version = "0.1.2"
 dependencies = [
  "diagnostics",
- "lysis-types",
+ "hashbrown 0.16.1",
  "memory",
+ "rustc-hash 2.1.2",
  "serde",
+ "siphasher",
+ "smallvec",
 ]
 
 [[package]]
@@ -1650,17 +1645,12 @@ dependencies = [
  "achronyme-parser",
  "bincode",
  "diagnostics",
- "fixedbitset",
  "ir-core",
  "ir-forge",
- "lysis",
- "lysis-types",
  "memory",
- "proptest",
  "resolve",
  "rustc-hash 2.1.2",
  "serde",
- "smallvec",
 ]
 
 [[package]]
@@ -1795,28 +1785,6 @@ name = "log"
 version = "0.4.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
-
-[[package]]
-name = "lysis"
-version = "0.1.2"
-dependencies = [
- "artik",
- "criterion",
- "hashbrown 0.16.1",
- "indexmap 2.13.0",
- "lysis-types",
- "memory",
- "rustc-hash 2.1.2",
- "siphasher",
- "smallvec",
-]
-
-[[package]]
-name = "lysis-types"
-version = "0.1.2"
-dependencies = [
- "memory",
-]
 
 [[package]]
 name = "memchr"
