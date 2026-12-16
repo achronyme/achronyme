@@ -146,6 +146,10 @@ mod basics;
 mod booleans_comparisons;
 #[path = "r1cs_ir_test/boundaries_bounded.rs"]
 mod boundaries_bounded;
+#[path = "r1cs_ir_test/captured_arrays.rs"]
+mod captured_arrays;
+#[path = "r1cs_ir_test/conditional_mut.rs"]
+mod conditional_mut;
 #[path = "r1cs_ir_test/control_builtins.rs"]
 mod control_builtins;
 #[path = "r1cs_ir_test/functions_crypto.rs"]

@@ -265,3 +265,175 @@ fn explicit_input_array_overrides_outer_scope_captures() {
         .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
 }
+
+// ── Constant index into a captured array ─────────────────────
+
+fn outer_with_array(name: &str, len: usize) -> OuterScope {
+    OuterScope {
+        values: [(name.to_string(), OuterScopeEntry::Array(len))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn first_assert_lhs(ir: &ProveIR) -> CircuitExpr {
+    ir.body
+        .iter()
+        .find_map(|n| match n {
+            CircuitNode::AssertEq { lhs, .. } => Some(lhs.clone()),
+            _ => None,
+        })
+        .expect("AssertEq node")
+}
+
+#[test]
+fn const_index_into_captured_array_reads_capture() {
+    // `arr` is not redeclared, so `arr[1]` is the capture `arr_1` and
+    // must be recorded as one — a plain `Var` would be unbound at
+    // instantiation.
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public out\nassert_eq(arr[1], out)",
+        &outer_with_array("arr", 3),
+    )
+    .unwrap();
+    assert_eq!(first_assert_lhs(&ir), CircuitExpr::Capture("arr_1".into()));
+    assert!(
+        ir.captures.iter().any(|c| c.name == "arr_1"),
+        "arr_1 must be a recorded capture: {:?}",
+        ir.captures
+    );
+
+    // Only the element that is read becomes a capture, and it alone is
+    // enough to instantiate.
+    assert_eq!(ir.captures.len(), 1, "{:?}", ir.captures);
+    assert!(ir.capture_arrays.is_empty(), "{:?}", ir.capture_arrays);
+    let captures: HashMap<String, FieldElement> =
+        [("arr_1".to_string(), FieldElement::from_u64(11))]
+            .into_iter()
+            .collect();
+    ir.instantiate::<Bn254Fr>(&captures, None)
+        .expect("captured element must resolve at instantiation");
+}
+
+#[test]
+fn const_index_into_overriding_input_array_reads_input() {
+    for decl in ["public arr[3]", "witness arr[3]"] {
+        let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+            &format!("public out\n{decl}\nassert_eq(arr[1], out)"),
+            &outer_with_array("arr", 3),
+        )
+        .unwrap();
+        assert_eq!(
+            first_assert_lhs(&ir),
+            CircuitExpr::Var("arr_1".into()),
+            "{decl}"
+        );
+        assert!(ir.captures.is_empty(), "{decl}: {:?}", ir.captures);
+        ir.instantiate::<Bn254Fr>(&HashMap::new(), None)
+            .unwrap_or_else(|e| panic!("{decl}: {e:?}"));
+    }
+}
+
+// ── Whole-array operations on a captured array ───────────────
+
+fn array_captures(name: &str, values: &[u64]) -> HashMap<String, FieldElement> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (format!("{name}_{i}"), FieldElement::from_u64(*v)))
+        .collect()
+}
+
+/// Compile `source` capturing `arr` (3 elements); it must list `arr` as
+/// a captured array, capture all of its elements and instantiate.
+fn assert_captures_whole_array(source: &str) {
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(source, &outer_with_array("arr", 3))
+        .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+    let mut names: Vec<&str> = ir.captures.iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["arr_0", "arr_1", "arr_2"], "{source}");
+    assert_eq!(ir.capture_arrays.len(), 1, "{source}");
+    assert_eq!(ir.capture_arrays[0].name, "arr", "{source}");
+    assert_eq!(ir.capture_arrays[0].size, 3, "{source}");
+    ir.instantiate::<Bn254Fr>(&array_captures("arr", &[10, 20, 30]), None)
+        .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+}
+
+#[test]
+fn const_and_loop_index_into_captured_array() {
+    // The constant read alone captures only `arr_1`; the loop read
+    // addresses the array by name and needs every element.
+    assert_captures_whole_array(
+        "public out\nassert_eq(arr[1], out)\n\
+         for i in 0..3 { assert_eq(arr[i], arr[i]) }",
+    );
+    // Same when the loop read comes first.
+    assert_captures_whole_array(
+        "public out\nfor i in 0..3 { assert_eq(arr[i], arr[i]) }\nassert_eq(arr[1], out)",
+    );
+}
+
+#[test]
+fn len_of_captured_array() {
+    assert_captures_whole_array("public out\nassert_eq(arr.len(), out)");
+    assert_captures_whole_array("public out\nassert_eq(arr[1] + arr.len(), out)");
+}
+
+#[test]
+fn rolled_for_over_captured_array() {
+    let source = "public out\nfor x in arr { assert_eq(x, x) }\nassert_eq(arr[1], out)";
+    assert_captures_whole_array(source);
+    // No mutable carry: the loop stays rolled and names the array.
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(source, &outer_with_array("arr", 3))
+        .unwrap();
+    assert!(ir.body.iter().any(|n| matches!(
+        n,
+        CircuitNode::For { range: ForRange::Array(name), .. } if name == "arr"
+    )));
+}
+
+#[test]
+fn whole_array_ops_on_local_shadow_capture_nothing() {
+    // A local array shadowing the captured one is not a capture.
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public out\nwitness a\nlet arr = [a, a, a]\n\
+         for i in 0..3 { assert_eq(arr[i], a) }\nassert_eq(arr.len(), out)",
+        &outer_with_array("arr", 3),
+    )
+    .unwrap();
+    assert!(ir.captures.is_empty(), "{:?}", ir.captures);
+    assert!(ir.capture_arrays.is_empty(), "{:?}", ir.capture_arrays);
+    ir.instantiate::<Bn254Fr>(&HashMap::new(), None).unwrap();
+}
+
+#[test]
+fn capture_arrays_order_is_deterministic() {
+    let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma"];
+    let source = format!(
+        "public out\nassert_eq({}, out)",
+        names
+            .iter()
+            .map(|n| format!("{n}.len()"))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    );
+    let mut sorted = names.to_vec();
+    sorted.sort();
+    let mut first_bytes = None;
+    // Each `OuterScope` hashes with its own random state.
+    for _ in 0..16 {
+        let outer = OuterScope {
+            values: names
+                .iter()
+                .map(|n| (n.to_string(), OuterScopeEntry::Array(2)))
+                .collect(),
+            ..Default::default()
+        };
+        let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(&source, &outer).unwrap();
+        let listed: Vec<&str> = ir.capture_arrays.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(listed, sorted);
+        let bytes = ir.to_bytes(memory::PrimeId::Bn254).unwrap();
+        assert_eq!(first_bytes.get_or_insert_with(|| bytes.clone()), &bytes);
+    }
+}
