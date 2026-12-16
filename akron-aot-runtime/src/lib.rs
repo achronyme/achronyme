@@ -159,6 +159,14 @@ fn execute_loaded(
     Ok((bailout_ip, stats))
 }
 
+/// Release builds always run the program once and never read the
+/// environment; `AKRON_AOT_REPEAT` is a debug-build-only knob.
+#[cfg(not(debug_assertions))]
+fn repetitions() -> Result<u32, String> {
+    Ok(1)
+}
+
+#[cfg(debug_assertions)]
 fn repetitions() -> Result<u32, String> {
     let Some(value) = std::env::var_os("AKRON_AOT_REPEAT") else {
         return Ok(1);

@@ -130,9 +130,6 @@ pub enum Commands {
         /// Force GC on every allocation (Stress Mode)
         #[arg(long)]
         stress_gc: bool,
-        /// [Deprecated] Ignored — native Groth16 backend does not use ptau files
-        #[arg(long, hide = true)]
-        ptau: Option<String>,
         /// Backend for prove {} blocks: "r1cs" (default) or "plonkish"
         #[arg(long)]
         prove_backend: Option<String>,

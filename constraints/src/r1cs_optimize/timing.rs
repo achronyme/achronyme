@@ -10,9 +10,14 @@ pub(super) struct O1Timings {
 
 impl O1Timings {
     pub(super) fn from_env() -> Self {
+        // `ACH_O1_PROFILE` is a debug-build-only hook; release builds
+        // never read the environment.
+        #[cfg(debug_assertions)]
         let enabled = std::env::var("ACH_O1_PROFILE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        #[cfg(not(debug_assertions))]
+        let enabled = false;
         Self {
             enabled,
             started: Instant::now(),

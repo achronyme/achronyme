@@ -141,8 +141,8 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     // (SHA-256 round body in particular) without changing any
     // constraint downstream — the substituted slice is structurally
     // identical to what the direct unroll would have emitted for
-    // that iter. Set `R1PP_ENABLED=0` to opt out and exercise the
-    // direct unroll path. Memoization assumes an ascending range;
+    // that iter. Set `R1PP_ENABLED=0` (debug builds only) to opt out
+    // and exercise the direct unroll path. Memoization assumes an ascending range;
     // descending loops fall through to the direct unroll below.
     if !is_descending && r1pp_enabled() {
         if let Some(plan) = is_memoizable(strategy, &body.stmts, &var_name, start, end) {

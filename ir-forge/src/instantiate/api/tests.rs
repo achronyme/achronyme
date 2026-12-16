@@ -134,17 +134,15 @@ fn direct_plain_drain_matches_walker_on_desugared_forms() {
     let window = 131_072;
     let chunk_capacity = 1_000_000;
 
-    // Subject: the direct interning drain path (always direct,
-    // independent of the `ACH_LYSIS_DIRECT_PLAIN_DRAIN` toggle).
+    // Subject: the direct interning drain path.
     let mut direct_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
     drain_plain_extended_chunks_interned(sugar_body(), window, chunk_capacity, &mut |chunk| {
         direct_stream.extend(chunk)
     })
     .expect("direct drain succeeds");
 
-    // Reference: the same body routed through the Walker cable. With
-    // the toggle unset (the default; no test sets it) the chunk-drain
-    // entry falls through to `Walker → execute`.
+    // Reference: the same body routed through the Walker cable
+    // (`Walker → execute`) via the chunk-drain entry.
     let mut prog = ExtendedIrProgram::<F>::new();
     prog.body = sugar_body();
     prog.next_var = 16;

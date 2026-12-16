@@ -19,7 +19,6 @@ ir = { path = "../ir" }
 ir-forge = { path = "../ir-forge" }
 circom = { path = "../circom" }
 resolve = { path = "../resolve" }
-artik = { path = "../artik" }
 
 [dev-dependencies]
 proptest = "1"

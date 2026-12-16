@@ -27,11 +27,13 @@
 
 mod bundles;
 mod direct_core;
+#[cfg(test)]
 mod direct_plain;
 mod direct_sink;
 mod drain;
 mod errors;
 mod lowering;
+#[cfg(debug_assertions)]
 mod profile;
 mod trace;
 mod walk;

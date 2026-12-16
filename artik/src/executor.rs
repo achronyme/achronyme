@@ -80,6 +80,7 @@ mod canonical;
 mod family;
 mod int_ops;
 mod native;
+#[cfg(debug_assertions)]
 mod profile;
 mod state;
 mod step;
@@ -111,6 +112,7 @@ pub fn execute_with_budget<F: FieldBackend>(
     check_family_compat::<F>(prog.header.family)?;
 
     let mut state = State::<F>::new(prog)?;
+    #[cfg(debug_assertions)]
     let mut profile = profile::ArtikExecProfile::from_env();
 
     let mut ran: u64 = 0;
@@ -135,6 +137,7 @@ pub fn execute_with_budget<F: FieldBackend>(
             return Err(ArtikError::InvalidJumpTarget { target: pc });
         }
         let instr = &body[pc as usize];
+        #[cfg(debug_assertions)]
         if let Some(profile) = profile.as_mut() {
             profile.record(instr);
         }
@@ -157,6 +160,7 @@ pub fn execute_with_budget<F: FieldBackend>(
             }
             Flow::Return { srcs } => {
                 if state.do_return(&srcs)? {
+                    #[cfg(debug_assertions)]
                     if let Some(profile) = profile.as_mut() {
                         profile.finish(ran);
                     }

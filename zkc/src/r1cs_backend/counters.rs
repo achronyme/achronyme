@@ -73,8 +73,18 @@ pub struct R1csKindProfileSnapshot {
 
 static R1CS_KIND_PROFILE: OnceLock<Mutex<[R1csKindProfileEntry; R1CS_KIND_PROFILE_LEN]>> =
     OnceLock::new();
+#[cfg(debug_assertions)]
 static R1CS_KIND_PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
 
+/// `ACH_R1CS_KIND_PROFILE` is a debug-build-only hook; release builds
+/// always return `false` without reading the environment.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn r1cs_kind_profile_enabled() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
 pub fn r1cs_kind_profile_enabled() -> bool {
     *R1CS_KIND_PROFILE_ENABLED.get_or_init(|| {
         std::env::var("ACH_R1CS_KIND_PROFILE")

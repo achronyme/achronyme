@@ -239,9 +239,14 @@ fn circom_command_inner<
         );
     }
 
+    // `ACH_STAGE_PROFILE` is a debug-build-only hook; release builds
+    // never read the environment.
+    #[cfg(debug_assertions)]
     let stage_prof = std::env::var("ACH_STAGE_PROFILE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    #[cfg(not(debug_assertions))]
+    let stage_prof = false;
     let t_stage = std::time::Instant::now();
     // 1. Compile .circom to ProveIR via Circom frontend (with include resolution).
     let lib_paths: Vec<std::path::PathBuf> =

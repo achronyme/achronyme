@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(debug_assertions)]
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -11,8 +12,18 @@ pub struct WitnessProfileSnapshot {
 static HINT_DIV: AtomicU64 = AtomicU64::new(0);
 static HINT_DIV_ZERO: AtomicU64 = AtomicU64::new(0);
 static HINT_DIV_INVERTIBLE: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
+/// `ACH_WITNESS_PROFILE` is a debug-build-only hook; release builds
+/// always return `false` without reading the environment.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn enabled() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
 pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("ACH_WITNESS_PROFILE").is_some())
 }

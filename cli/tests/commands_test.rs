@@ -91,7 +91,6 @@ fn run_valid_arithmetic_source() {
     let result = cli::commands::run::run_file(
         src.path().to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -109,7 +108,6 @@ fn run_source_with_runtime_error() {
     let result = cli::commands::run::run_file(
         src.path().to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -131,7 +129,6 @@ fn run_nonexistent_file_returns_error() {
     let result = cli::commands::run::run_file(
         "/tmp/nonexistent_achronyme_test.ach",
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -161,7 +158,6 @@ fn run_compiled_binary() {
     let result = cli::commands::run::run_file(
         &out_path,
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -216,7 +212,6 @@ fn run_preflights_file_authority_and_accepts_an_explicit_root_grant() {
     let denied = cli::commands::run::run_file_with_engine(
         src.path().to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -241,7 +236,6 @@ fn run_preflights_file_authority_and_accepts_an_explicit_root_grant() {
     cli::commands::run::run_file_with_engine(
         src.path().to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -273,7 +267,6 @@ fn compiled_binary_preserves_runtime_error_location() {
     let result = cli::commands::run::run_file(
         &out_path,
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,

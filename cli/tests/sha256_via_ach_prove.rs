@@ -26,7 +26,6 @@ fn run_ach(source: &str) -> anyhow::Result<()> {
     cli::commands::run::run_file_with_key_source(
         ach_path.to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,

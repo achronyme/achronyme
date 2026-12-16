@@ -26,7 +26,6 @@ fn import_basic_function_call() {
     let result = cli::commands::run::run_file(
         &fixture("main_vm.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -43,7 +42,6 @@ fn import_constants_access() {
     let result = cli::commands::run::run_file(
         &fixture("test_constants.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -61,7 +59,6 @@ fn import_internal_helper_function() {
     let result = cli::commands::run::run_file(
         &fixture("test_internal.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -79,7 +76,6 @@ fn import_transitive() {
     let result = cli::commands::run::run_file(
         &fixture("transitive/c.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -96,7 +92,6 @@ fn import_circular_detected() {
     let result = cli::commands::run::run_file(
         &fixture("circular_a.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -118,7 +113,6 @@ fn import_module_not_found() {
     let result = cli::commands::run::run_file(
         &fixture("test_not_found.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -141,7 +135,6 @@ fn import_no_exports_module() {
     let result = cli::commands::run::run_file(
         &fixture("test_no_exports.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -173,7 +166,6 @@ fn compile_binary_preserves_relative_module_resolution() {
     let run_result = cli::commands::run::run_file(
         binary.to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -204,7 +196,6 @@ fn selective_import_basic() {
     let result = cli::commands::run::run_file(
         &fixture("test_selective_import.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -221,7 +212,6 @@ fn export_list_via_namespace() {
     let result = cli::commands::run::run_file(
         &fixture("test_export_list.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -238,7 +228,6 @@ fn mixed_selective_and_namespace_import() {
     let result = cli::commands::run::run_file(
         &fixture("test_mixed_imports.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -255,7 +244,6 @@ fn selective_import_nonexistent_name() {
     let result = cli::commands::run::run_file(
         &fixture("test_selective_not_exported.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -277,7 +265,6 @@ fn duplicate_export_detected() {
     let result = cli::commands::run::run_file(
         &fixture("test_duplicate_export.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -299,7 +286,6 @@ fn export_list_undefined_name() {
     let result = cli::commands::run::run_file(
         &fixture("test_bad_export_list.ach"),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,

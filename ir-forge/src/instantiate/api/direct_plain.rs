@@ -7,12 +7,6 @@ use crate::lysis_roundtrip::RoundTripError;
 use super::direct_core::DirectInternState;
 use super::errors::LysisInstantiateError;
 
-pub(super) fn direct_plain_drain_enabled() -> bool {
-    std::env::var("ACH_LYSIS_DIRECT_PLAIN_DRAIN")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
 /// Chunk-draining variant of the direct interning path. Drives
 /// [`DirectInternState::feed_plain`] — the shared per-form mirror of
 /// the Walker → bytecode → executor cable — over a

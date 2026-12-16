@@ -50,7 +50,6 @@ prover-bench = ["groth16-bn254", "plonk-bn254"]
 # Achronyme crates
 memory = { path = "../memory" }
 constraints = { path = "../constraints" }
-akronc = { path = "../akronc" }
 zkc = { path = "../zkc" }
 akron = { path = "../akron" }
 ir = { path = "../ir" }

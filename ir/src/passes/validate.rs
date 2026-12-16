@@ -4,8 +4,10 @@
 //! resolves to an `SsaVar` defined by a prior instruction (the SSA
 //! topological invariant the R1CS compiler assumes).
 //!
-//! Disabled by default. Set `ACHRONYME_VALIDATE_IR_PASSES=1` to enable;
-//! the validator then panics with the offending pass name, instruction
+//! Disabled by default. In debug builds (`debug_assertions`), set
+//! `ACHRONYME_VALIDATE_IR_PASSES=1` to enable; release builds never
+//! read the env var and the validator stays off. When enabled, the
+//! validator then panics with the offending pass name, instruction
 //! index, the dangling `SsaVar`, and (when a `before` snapshot is
 //! provided) the original defining instruction. Used to bisect which
 //! pass inside `optimize()` produces malformed IR.
@@ -16,20 +18,31 @@ use memory::FieldBackend;
 
 use crate::types::{Instruction, IrProgram, SsaVar};
 
-/// Returns true iff the `ACHRONYME_VALIDATE_IR_PASSES` env var is set.
+/// Returns true iff the `ACHRONYME_VALIDATE_IR_PASSES` env var is set
+/// in a debug build (or inside `ir`'s own unit tests, including under
+/// `cargo test --release`). Non-test release builds always return `false`
+/// without reading the environment.
 ///
 /// Re-read per call (no caching) so tests can toggle the flag at
 /// runtime without the first read winning permanently. The cost
 /// is one syscall per optimize-pass boundary — negligible against
 /// the cost of running the validator itself when enabled, and
 /// invisible (early-return) when disabled.
+#[cfg(any(debug_assertions, test))]
 pub fn validation_enabled() -> bool {
     std::env::var_os("ACHRONYME_VALIDATE_IR_PASSES").is_some()
 }
 
+/// Release builds: validation is compiled out (see the debug variant).
+#[cfg(not(any(debug_assertions, test)))]
+pub fn validation_enabled() -> bool {
+    false
+}
+
 /// Assert that every operand reference in `program` is dominated by a
 /// defining instruction earlier in the program. No-op when the
-/// `ACHRONYME_VALIDATE_IR_PASSES` env var is unset.
+/// `ACHRONYME_VALIDATE_IR_PASSES` env var is unset (always, in release
+/// builds).
 pub fn assert_no_dangling_ssa_vars<F: FieldBackend>(
     program: &IrProgram<F>,
     pass_name: &'static str,
