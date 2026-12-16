@@ -118,9 +118,9 @@ fn run_inner(source: &str) -> Result<(), String> {
 
 /// Explicit support contract for the browser runtime.
 ///
-/// Pure structured tasks, bounded channels, and cooperative yield run inside
-/// the single-lane VM. Host I/O remains unavailable until an embedding API
-/// supplies both a target adapter and explicit authority.
+/// Programs run synchronously inside the single-lane VM with console output
+/// captured for the page. Host I/O remains unavailable until an embedding
+/// API supplies both a target adapter and explicit authority.
 #[wasm_bindgen]
 pub fn runtime_support() -> String {
     serde_json::json!({
@@ -128,22 +128,6 @@ pub fn runtime_support() -> String {
         "virtual_console_output": {
             "status": "supported",
             "adapter": "captured browser output"
-        },
-        "structured_tasks": {
-            "status": "supported",
-            "adapter": "single-lane cooperative VM scheduler"
-        },
-        "channels": {
-            "status": "supported",
-            "adapter": "bounded in-memory VM channels"
-        },
-        "yield_now": {
-            "status": "supported",
-            "adapter": "cooperative VM ready queue"
-        },
-        "timers": {
-            "status": "unsupported",
-            "reason": "no explicit WASM clock adapter"
         },
         "files": {
             "status": "unsupported",
@@ -210,17 +194,6 @@ pub fn language_metadata() -> String {
                 "availability": entry.availability.to_string(),
                 "effects": entry.effects.to_string(),
                 "capabilities": entry.capabilities.to_string(),
-                "behavior": match entry.behavior {
-                    resolve::NativeBehavior::Immediate => "immediate",
-                    resolve::NativeBehavior::Blocking => "blocking",
-                    resolve::NativeBehavior::Suspending => "suspending",
-                },
-                "cancellation": match entry.cancellation {
-                    resolve::CancellationPolicy::None => "none",
-                    resolve::CancellationPolicy::BeforeStart => "before-start",
-                    resolve::CancellationPolicy::Cooperative => "cooperative",
-                },
-                "resource": entry.resource.to_bytes(),
             })
         })
         .collect::<Vec<_>>();
@@ -300,16 +273,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn language_metadata_includes_concurrency_and_effect_catalogs() {
+    fn language_metadata_includes_keyword_and_effect_catalogs() {
         let metadata: serde_json::Value = serde_json::from_str(&language_metadata()).unwrap();
         assert!(metadata["keywords"]
             .as_array()
             .unwrap()
             .contains(&serde_json::json!("concurrent")));
-        assert!(metadata["effects"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("task")));
+        // The `concurrent` keyword stays reserved until the parser drops it.
+        let effects = metadata["effects"].as_array().unwrap();
+        assert!(effects.contains(&serde_json::json!("io.file")));
+        assert!(!effects.contains(&serde_json::json!("task")));
+        for builtin in metadata["builtins"].as_array().unwrap() {
+            for retired in ["behavior", "cancellation", "resource"] {
+                assert!(builtin.get(retired).is_none(), "{builtin}");
+            }
+        }
         assert!(metadata["capabilities"]
             .as_array()
             .unwrap()
@@ -325,38 +303,50 @@ mod tests {
     fn wasm_runtime_support_matrix_is_explicit() {
         let support: serde_json::Value = serde_json::from_str(&runtime_support()).unwrap();
         assert_eq!(support["ambient_authority"], false);
-        assert_eq!(support["structured_tasks"]["status"], "supported");
-        assert_eq!(support["channels"]["status"], "supported");
-        assert_eq!(support["timers"]["status"], "unsupported");
+        assert_eq!(support["virtual_console_output"]["status"], "supported");
         assert_eq!(support["files"]["status"], "unsupported");
-        assert!(support.get("network").is_none());
+        for retired in [
+            "structured_tasks",
+            "channels",
+            "yield_now",
+            "timers",
+            "network",
+        ] {
+            assert!(support.get(retired).is_none(), "{retired}");
+        }
     }
 
     #[test]
-    fn wasm_runner_supports_pure_tasks_channels_and_yield() {
-        let result = run(
-            r#"
-                fn producer(messages) {
-                    await yield_now()
-                    await channel_send(messages, "wasm")
+    fn wasm_runner_executes_sequential_programs_and_captures_print() {
+        let result = run(r#"
+                fn double(value) { value * 2 }
+                mut total = 0
+                for item in [1, 2, 3] {
+                    total = total + double(item)
                 }
-                let messages = channel(1)
-                let value = concurrent {
-                    spawn producer(messages)
-                    await channel_receive(messages)
-                }
-                print(value)
-            "#,
-        );
+                print("wasm")
+                print(total)
+            "#);
         assert!(result.success(), "{}", result.error());
-        assert_eq!(result.output(), "wasm");
+        assert_eq!(result.output(), "wasm\n12");
+    }
+
+    #[test]
+    fn wasm_runner_reports_removed_structured_concurrency_as_a_compile_error() {
+        let result = run("let value = concurrent { 1 }\nprint(value)");
+        assert!(!result.success());
+        assert!(
+            result.error().contains("structured concurrency"),
+            "{}",
+            result.error()
+        );
     }
 
     #[test]
     fn wasm_runner_rejects_unadapted_host_io_before_execution() {
         for (source, capability) in [
-            ("await sleep(1)", "clock"),
-            ("await open_file(\"data.txt\")", "file.read"),
+            ("read_file(\"data.txt\")", "file.read"),
+            ("write_file(\"data.txt\", \"x\")", "file.write"),
         ] {
             let result = run(source);
             assert!(!result.success(), "{source}");

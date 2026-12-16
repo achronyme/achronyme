@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::value::{I60_MAX, I60_MIN};
-    use crate::{Value, ValueResourceKind};
+    use crate::Value;
 
     #[test]
     fn test_tagged_int_basics() {
@@ -163,42 +163,20 @@ mod tests {
     }
 
     #[test]
-    fn task_values_are_opaque_non_heap_handles() {
-        let task = Value::task(42);
-        assert!(task.is_task());
-        assert!(!task.is_function());
-        assert!(!task.is_obj());
-        assert_eq!(task.as_handle(), None);
-        assert_eq!(task.as_task_handle(), Some(42));
-        assert_eq!(Value::from_abi_bits(task.to_abi_bits()), Some(task));
-        assert_eq!(format!("{task:?}"), "Task(42)");
-    }
-
-    #[test]
-    fn resource_handles_are_opaque_and_keep_their_kind_in_the_abi() {
-        for kind in [ValueResourceKind::File, ValueResourceKind::Channel] {
-            let value = Value::resource(kind, 42);
-            assert!(value.is_resource());
-            assert!(!value.is_obj());
-            assert!(!value.is_function());
-            assert_eq!(value.as_handle(), None);
-            assert_eq!(value.as_resource_handle(), Some((kind, 42)));
-            assert_eq!(Value::from_abi_bits(value.to_abi_bits()), Some(value));
+    fn retired_task_and_resource_marker_bits_are_rejected() {
+        let function = 7u64 << 60;
+        // Former task marker (bit 59).
+        assert_eq!(Value::from_abi_bits(function | (1u64 << 59) | 42), None);
+        // Former resource marker (bit 58) with every former kind (bits 57..56).
+        for kind in 0u64..4 {
+            assert_eq!(
+                Value::from_abi_bits(function | (1u64 << 58) | (kind << 56) | 42),
+                None
+            );
         }
-    }
-
-    #[test]
-    fn opaque_resource_marker_rejects_noncanonical_payload_bits() {
-        let value = Value::resource(ValueResourceKind::Channel, 7);
-        let noncanonical = value.to_abi_bits() | (1u64 << 55);
-        assert_eq!(Value::from_abi_bits(noncanonical), None);
-    }
-
-    #[test]
-    fn retired_network_resource_kinds_are_rejected() {
-        let file = Value::resource(ValueResourceKind::File, 7).to_abi_bits();
-        for retired in [1u64, 2] {
-            assert_eq!(Value::from_abi_bits(file | (retired << 56)), None);
-        }
+        assert_eq!(
+            Value::from_abi_bits(function | 42),
+            Some(Value::function(42))
+        );
     }
 }

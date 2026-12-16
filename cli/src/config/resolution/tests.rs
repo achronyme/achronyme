@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_scoped_host_grants_and_limits_from_vm_config() {
+    fn resolves_scoped_host_grants_from_vm_config() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         fs::create_dir(&data).unwrap();
@@ -320,15 +320,6 @@ version = "0.1.0"
 
 [vm]
 allow_read = ["data"]
-max_tasks = 32
-max_resources = 16
-max_task_scopes = 8
-max_pending_native_requests = 6
-max_retained_task_results = 7
-max_channels = 4
-max_channel_operations = 64
-blocking_workers = 2
-blocking_queue_capacity = 8
 "#,
         )
         .unwrap();
@@ -336,14 +327,5 @@ blocking_queue_capacity = 8
         let config = resolve_config(&CliOverrides::default(), Some(&toml), Some(tmp.path()));
 
         assert_eq!(config.allow_read, vec![data]);
-        assert_eq!(config.max_tasks, Some(32));
-        assert_eq!(config.max_resources, Some(16));
-        assert_eq!(config.max_task_scopes, Some(8));
-        assert_eq!(config.max_pending_native_requests, Some(6));
-        assert_eq!(config.max_retained_task_results, Some(7));
-        assert_eq!(config.max_channels, Some(4));
-        assert_eq!(config.max_channel_operations, Some(64));
-        assert_eq!(config.blocking_workers, Some(2));
-        assert_eq!(config.blocking_queue_capacity, Some(8));
     }
 }

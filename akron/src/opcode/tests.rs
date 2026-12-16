@@ -46,20 +46,12 @@ mod tests {
     }
 
     #[test]
-    fn structured_concurrency_opcodes_roundtrip() {
-        for (byte, opcode, name) in [
-            (70, OpCode::ScopeEnter, "SCOPE_ENTER"),
-            (71, OpCode::ScopeExit, "SCOPE_EXIT"),
-            (72, OpCode::Spawn, "SPAWN"),
-            (73, OpCode::Await, "AWAIT"),
-            (74, OpCode::CancelCheck, "CANCEL_CHECK"),
-            (75, OpCode::AwaitOutcome, "AWAIT_OUTCOME"),
-            (76, OpCode::TaskForget, "TASK_FORGET"),
-            (77, OpCode::AwaitRace, "AWAIT_RACE"),
-        ] {
-            assert_eq!(OpCode::from_u8(byte), Some(opcode));
-            assert_eq!(opcode.as_u8(), byte);
-            assert_eq!(opcode.name(), name);
+    fn retired_structured_concurrency_opcodes_do_not_decode() {
+        for byte in 70u8..=77 {
+            assert_eq!(OpCode::from_u8(byte), None, "opcode {byte}");
         }
+        // Neighbouring opcodes keep their numbers.
+        assert_eq!(OpCode::from_u8(66), Some(OpCode::ForIter));
+        assert_eq!(OpCode::from_u8(98), Some(OpCode::DefGlobalVar));
     }
 }

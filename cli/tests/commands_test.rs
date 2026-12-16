@@ -206,7 +206,7 @@ fn run_preflights_file_authority_and_accepts_an_explicit_root_grant() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.txt");
     std::fs::write(&input, "granted").unwrap();
-    let source = format!("return await read_file({:?})", input.to_string_lossy());
+    let source = format!("return read_file({:?})", input.to_string_lossy());
     let src = write_temp_source(&source);
 
     let denied = cli::commands::run::run_file_with_engine(
@@ -316,11 +316,11 @@ fn disassemble_invalid_source_returns_error() {
 }
 
 #[test]
-fn inspect_manifest_reports_effects_requests_grants_and_limits_as_json() {
+fn inspect_manifest_reports_effects_requests_and_grants_as_json() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input.txt");
     std::fs::write(&input, "hello").unwrap();
-    let source = format!("return await read_file({:?})", input.to_string_lossy());
+    let source = format!("return read_file({:?})", input.to_string_lossy());
     let src = write_temp_source(&source);
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ach"))
@@ -329,18 +329,6 @@ fn inspect_manifest_reports_effects_requests_grants_and_limits_as_json() {
         .arg("json")
         .arg("--allow-read")
         .arg(directory.path())
-        .arg("--max-tasks")
-        .arg("12")
-        .arg("--max-pending-native-requests")
-        .arg("5")
-        .arg("--max-retained-task-results")
-        .arg("6")
-        .arg("--max-channels")
-        .arg("3")
-        .arg("--blocking-workers")
-        .arg("2")
-        .arg("--blocking-queue-capacity")
-        .arg("7")
         .arg("inspect")
         .arg(src.path())
         .arg("--manifest")
@@ -352,18 +340,13 @@ fn inspect_manifest_reports_effects_requests_grants_and_limits_as_json() {
         String::from_utf8_lossy(&output.stderr)
     );
     let manifest: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(manifest["effects"], "task,io.file");
+    assert_eq!(manifest["effects"], "io.file");
     assert_eq!(manifest["requested_host_capabilities"], "file.read");
     assert!(manifest["granted_host_capabilities"]
         .as_str()
         .unwrap()
         .contains("file.read"));
-    assert_eq!(manifest["limits"]["tasks"], 12);
-    assert_eq!(manifest["limits"]["pending_native_requests"], 5);
-    assert_eq!(manifest["limits"]["retained_task_results"], 6);
-    assert_eq!(manifest["limits"]["channels"], 3);
-    assert_eq!(manifest["limits"]["blocking_workers"], 2);
-    assert_eq!(manifest["limits"]["blocking_queue_capacity"], 7);
+    assert!(manifest.get("limits").is_none(), "{manifest}");
     assert_eq!(manifest["proving"]["key_source"], "deny-insecure-setup");
 }
 
@@ -472,5 +455,59 @@ fn json_warning_format_produces_valid_json() {
         let parsed: serde_json::Value =
             serde_json::from_str(&rendered).expect("warning JSON should be valid");
         assert_eq!(parsed["level"], "warning");
+    }
+}
+
+#[test]
+fn retired_concurrency_and_network_flags_are_rejected_by_the_binary() {
+    let src = write_temp_source("return 1");
+    for flag in [
+        "--max-tasks",
+        "--max-resources",
+        "--max-task-scopes",
+        "--max-pending-native-requests",
+        "--max-retained-task-results",
+        "--max-channels",
+        "--max-channel-operations",
+        "--blocking-workers",
+        "--blocking-queue-capacity",
+        "--allow-connect",
+        "--allow-listen",
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ach"))
+            .arg("--no-config")
+            .arg(flag)
+            .arg("4")
+            .arg("run")
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "`{flag}` must be rejected");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
+    }
+}
+
+#[test]
+fn removed_structured_concurrency_syntax_is_a_compile_error() {
+    for source in [
+        "return concurrent { 1 }",
+        "fn answer() { 42 }\nreturn concurrent { let child = spawn answer(); await child }",
+        "fn answer() { 42 }\nreturn await answer()",
+    ] {
+        let src = write_temp_source(source);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ach"))
+            .arg("--no-config")
+            .arg("run")
+            .arg(src.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .contains("structured concurrency (`concurrent`/`spawn`/`await`) has been removed"),
+            "{source}: {stderr}"
+        );
     }
 }

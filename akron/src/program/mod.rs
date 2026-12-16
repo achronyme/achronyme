@@ -10,7 +10,6 @@ mod control_flow;
 mod decode;
 mod encode;
 mod load;
-mod task_handles;
 mod validation;
 
 pub use capabilities::{ProgramCapabilities, ProgramNativeMetadata};
@@ -118,9 +117,6 @@ impl CompiledProgram {
                     ProgramNativeMetadata {
                         effects: entry.effects,
                         capabilities: entry.capabilities,
-                        behavior: entry.behavior,
-                        cancellation: entry.cancellation,
-                        resource: entry.resource,
                     },
                 )
             })
@@ -174,16 +170,6 @@ impl CompiledProgram {
         for function in std::iter::once(&self.main).chain(self.functions.iter()) {
             for &instruction in &function.chunk {
                 match OpCode::from_u8(decode_opcode(instruction)) {
-                    Some(
-                        OpCode::ScopeEnter
-                        | OpCode::ScopeExit
-                        | OpCode::Spawn
-                        | OpCode::Await
-                        | OpCode::AwaitOutcome
-                        | OpCode::TaskForget
-                        | OpCode::AwaitRace
-                        | OpCode::CancelCheck,
-                    ) => effects |= EffectSet::TASK,
                     Some(OpCode::Prove) => effects |= EffectSet::PROVE,
                     Some(OpCode::CallCircomTemplate) => effects |= EffectSet::CIRCUIT,
                     Some(OpCode::GetGlobal) => {
@@ -226,16 +212,6 @@ impl CompiledProgram {
                 match OpCode::from_u8(decode_opcode(instruction)) {
                     Some(OpCode::Prove) => capabilities |= ProgramCapabilities::PROVE,
                     Some(OpCode::CallCircomTemplate) => capabilities |= ProgramCapabilities::CIRCOM,
-                    Some(
-                        OpCode::ScopeEnter
-                        | OpCode::ScopeExit
-                        | OpCode::Spawn
-                        | OpCode::Await
-                        | OpCode::AwaitOutcome
-                        | OpCode::TaskForget
-                        | OpCode::AwaitRace
-                        | OpCode::CancelCheck,
-                    ) => capabilities |= ProgramCapabilities::TASKS,
                     Some(OpCode::GetGlobal) => {
                         if let Some(metadata) = self.native_metadata.get(&decode_bx(instruction)) {
                             capabilities |= metadata.program_capabilities();

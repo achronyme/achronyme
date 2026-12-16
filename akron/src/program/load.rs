@@ -19,7 +19,6 @@ impl VM {
 
         self.last_result = Value::nil();
         self.last_error_location = None;
-        self.clear_task_failure();
 
         let required_globals = required_global_slots(&program, self.globals.len());
         self.globals

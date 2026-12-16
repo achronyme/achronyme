@@ -215,15 +215,10 @@ fn format_stats(stats: ExecutionStats) -> String {
 }
 
 fn format_runtime_error(vm: &VM, error: &akron::RuntimeError) -> String {
-    let mut message = match &vm.last_error_location {
+    match &vm.last_error_location {
         Some((function, line)) => format!("[line {line}] in {function}: {error}"),
         None => format!("Runtime error: {error}"),
-    };
-    if let Some(task) = vm.last_task_failure() {
-        message.push_str("\nTask failure: ");
-        message.push_str(&task.to_string());
     }
-    message
 }
 
 #[cfg(test)]

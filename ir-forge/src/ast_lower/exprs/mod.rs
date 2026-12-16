@@ -156,7 +156,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }),
             Expr::Concurrent { span, .. } | Expr::Spawn { span, .. } | Expr::Await { span, .. } => {
                 Err(ProveIrError::UnsupportedOperation {
-                    description: "task effects are not allowed inside circuits".into(),
+                    description:
+                        "structured concurrency (`concurrent`/`spawn`/`await`) has been removed"
+                            .into(),
                     span: to_span(span),
                 })
             }

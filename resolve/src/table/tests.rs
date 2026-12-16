@@ -3,7 +3,7 @@ mod tests {
     use super::*;
     use crate::builtins::{BuiltinAuditError, BuiltinEntry, ProveIrLowerHandle, VmFnHandle};
     use crate::symbol::{Arity, Availability, ConstKind};
-    use crate::{CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect};
+    use crate::{CapabilitySet, EffectSet};
 
     #[test]
     fn empty_table() {
@@ -173,9 +173,6 @@ mod tests {
             prove_ir_lower: Some(ProveIrLowerHandle::PLACEHOLDER),
             effects: EffectSet::empty(),
             capabilities: CapabilitySet::empty(),
-            behavior: NativeBehavior::Immediate,
-            cancellation: CancellationPolicy::None,
-            resource: ResourceEffect::None,
         });
         let result = SymbolTable::with_registry(reg);
         assert!(matches!(
@@ -197,9 +194,6 @@ mod tests {
             prove_ir_lower: Some(ProveIrLowerHandle::PLACEHOLDER),
             effects: EffectSet::empty(),
             capabilities: CapabilitySet::empty(),
-            behavior: NativeBehavior::Immediate,
-            cancellation: CancellationPolicy::None,
-            resource: ResourceEffect::None,
         });
         let t = SymbolTable::with_registry(reg).unwrap();
         assert!(t.audit().is_ok());

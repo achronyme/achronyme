@@ -87,7 +87,7 @@ impl RuntimeCapabilities {
     pub const FAST_POLL: Self = Self(1 << 11);
     pub const KNOWN_CALLS: Self = Self(1 << 12);
     pub const LIST_SPECIALIZATION: Self = Self(1 << 13);
-    pub const STRUCTURED_TASKS: Self = Self(1 << 14);
+    // Bit 14 is retired (former structured-task service) and never reassigned.
     pub const CORE: Self = Self(Self::REGISTER_IO.0 | Self::POLL.0 | Self::RAISE_ERROR.0);
     pub const LLVM_BASELINE: Self = Self(Self::CORE.0 | Self::INTERPRETER_BAILOUT.0);
     pub const LLVM_TIER1: Self = Self(
@@ -103,7 +103,6 @@ impl RuntimeCapabilities {
     pub const LLVM_TIER2: Self = Self(
         Self::LLVM_TIER1.0 | Self::FAST_POLL.0 | Self::KNOWN_CALLS.0 | Self::LIST_SPECIALIZATION.0,
     );
-    pub const LLVM_TASKS: Self = Self(Self::LLVM_TIER2.0 | Self::STRUCTURED_TASKS.0);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -318,7 +317,7 @@ static RUNTIME_API: RuntimeApi = RuntimeApi {
     magic: *b"AKRTABI\0",
     abi_version: RUNTIME_ABI_VERSION,
     struct_size: size_of::<RuntimeApi>() as u32,
-    capabilities: RuntimeCapabilities::LLVM_TASKS,
+    capabilities: RuntimeCapabilities::LLVM_TIER2,
     load_register,
     store_register,
     poll,

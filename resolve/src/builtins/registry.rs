@@ -1,5 +1,5 @@
 use crate::symbol::{Arity, Availability};
-use crate::{CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect};
+use crate::{CapabilitySet, EffectSet};
 
 use super::{BuiltinAuditError, BuiltinEntry, NativeMeta, ProveIrLowerHandle, VmFnHandle};
 
@@ -26,8 +26,7 @@ pub struct BuiltinRegistry {
 macro_rules! entry {
     (
         vm $name:literal, $arity:expr, vm = $vm_idx:literal,
-        effects = $effects:expr, capabilities = $capabilities:expr,
-        behavior = $behavior:expr, cancellation = $cancellation:expr
+        effects = $effects:expr, capabilities = $capabilities:expr
     ) => {
         BuiltinEntry {
             name: $name,
@@ -37,28 +36,13 @@ macro_rules! entry {
             prove_ir_lower: None,
             effects: $effects,
             capabilities: $capabilities,
-            behavior: $behavior,
-            cancellation: $cancellation,
-            resource: ResourceEffect::None,
         }
-    };
-    (
-        vm $name:literal, $arity:expr, vm = $vm_idx:literal,
-        effects = $effects:expr, capabilities = $capabilities:expr,
-        behavior = $behavior:expr
-    ) => {
-        entry!(
-            vm $name, $arity, vm = $vm_idx,
-            effects = $effects, capabilities = $capabilities,
-            behavior = $behavior, cancellation = CancellationPolicy::None
-        )
     };
     (vm $name:literal, $arity:expr, vm = $vm_idx:literal) => {
         entry!(
             vm $name, $arity, vm = $vm_idx,
             effects = EffectSet::empty(),
-            capabilities = CapabilitySet::empty(),
-            behavior = NativeBehavior::Immediate
+            capabilities = CapabilitySet::empty()
         )
     };
     (prove $name:literal, $arity:expr, prove = $prove_idx:literal) => {
@@ -70,9 +54,6 @@ macro_rules! entry {
             prove_ir_lower: Some(ProveIrLowerHandle($prove_idx)),
             effects: EffectSet::CIRCUIT,
             capabilities: CapabilitySet::empty(),
-            behavior: NativeBehavior::Immediate,
-            cancellation: CancellationPolicy::None,
-            resource: ResourceEffect::None,
         }
     };
     (both $name:literal, $arity:expr, vm = $vm_idx:literal, prove = $prove_idx:literal) => {
@@ -84,9 +65,6 @@ macro_rules! entry {
             prove_ir_lower: Some(ProveIrLowerHandle($prove_idx)),
             effects: EffectSet::empty(),
             capabilities: CapabilitySet::empty(),
-            behavior: NativeBehavior::Immediate,
-            cancellation: CancellationPolicy::None,
-            resource: ResourceEffect::None,
         }
     };
 }
@@ -108,30 +86,28 @@ impl Default for BuiltinRegistry {
     ///
     /// - **4 Both**: `poseidon`, `poseidon_many`, `assert`, `mux`
     ///   (`mux` is dispatched in both backends with a scalar VM fallback)
-    /// - **12 Vm-only**: `print`, `typeof`, `time`, `proof_json`,
+    /// - **11 Vm-only**: `print`, `typeof`, `time`, `proof_json`,
     ///   `proof_public`, `proof_vkey`, `verify_proof`, `gc_stats`,
-    ///   `bigint256`, `bigint512`, `from_bits`, `cancel_check`
+    ///   `bigint256`, `bigint512`, `from_bits`
     /// - **6 ProveIr-only**: `range_check`, `merkle_verify`, `len`,
     ///   `assert_eq`, `int_div`, `int_mod`
     ///
-    /// Total: **22 builtins**.
+    /// Total: **21 builtins**.
     fn default() -> Self {
         let entries = vec![
-            // VM-only (12)
+            // VM-only (11)
             // VmFnHandle = positional index in builtin_modules()
             entry!(
                 vm "print", Arity::Variadic, vm = 0,
                 effects = EffectSet::IO_CONSOLE,
-                capabilities = CapabilitySet::CONSOLE_WRITE,
-                behavior = NativeBehavior::Blocking
+                capabilities = CapabilitySet::CONSOLE_WRITE
             ),
             entry!(vm "typeof",        Arity::Fixed(1),   vm = 1),
             // Handle 2 is `assert` — registered as Both below.
             entry!(
                 vm "time", Arity::Fixed(0), vm = 3,
                 effects = EffectSet::IO_CLOCK,
-                capabilities = CapabilitySet::CLOCK,
-                behavior = NativeBehavior::Immediate
+                capabilities = CapabilitySet::CLOCK
             ),
             entry!(vm "proof_json",    Arity::Fixed(1),   vm = 4),
             entry!(vm "proof_public",  Arity::Fixed(1),   vm = 5),
@@ -140,21 +116,13 @@ impl Default for BuiltinRegistry {
             entry!(
                 vm "verify_proof", Arity::Fixed(1), vm = 9,
                 effects = EffectSet::VERIFY,
-                capabilities = CapabilitySet::empty(),
-                behavior = NativeBehavior::Immediate
+                capabilities = CapabilitySet::empty()
             ),
             entry!(vm "gc_stats",      Arity::Fixed(0),   vm = 10),
             // Handle 11 is `mux` — Both, below.
             entry!(vm "bigint256",     Arity::Fixed(1),   vm = 12),
             entry!(vm "bigint512",     Arity::Fixed(1),   vm = 13),
             entry!(vm "from_bits",     Arity::Fixed(2),   vm = 14),
-            entry!(
-                vm "cancel_check", Arity::Fixed(0), vm = 15,
-                effects = EffectSet::TASK,
-                capabilities = CapabilitySet::empty(),
-                behavior = NativeBehavior::Immediate,
-                cancellation = CancellationPolicy::Cooperative
-            ),
             // ── Both (4) ───────────────────────────────────────────
             entry!(both "poseidon",      Arity::Fixed(2), vm = 7,  prove = 0),
             entry!(both "poseidon_many", Arity::Variadic, vm = 8,  prove = 1),
@@ -223,9 +191,6 @@ impl BuiltinRegistry {
                 prove_ir_lower: None,
                 effects: metadata.effects,
                 capabilities: metadata.capabilities,
-                behavior: metadata.behavior,
-                cancellation: metadata.cancellation,
-                resource: metadata.resource,
             });
         }
     }

@@ -57,10 +57,7 @@ pub use const_eval::{evaluate_constants, ConstValues};
 pub use effect_inference::{
     effect_chain, infer_effects, validate_effects, EffectCause, EffectInferenceResult,
 };
-pub use effects::{
-    CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect, ResourceKind,
-    CAPABILITY_CATALOG, EFFECT_CATALOG,
-};
+pub use effects::{CapabilitySet, EffectSet, CAPABILITY_CATALOG, EFFECT_CATALOG};
 pub use error::{ResolveError, UnsupportedShape};
 pub use module_graph::{
     ImportEdge, ImportEdgeKind, LoadedModule, ModuleGraph, ModuleId, ModuleNode, ModuleSource,

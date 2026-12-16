@@ -7,9 +7,7 @@ use memory::{Function, Value};
 use crate::opcode::instruction::encode_abc;
 use crate::opcode::instruction::encode_abx;
 use crate::opcode::OpCode;
-use crate::specs::{
-    CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, NativeMeta, ResourceEffect,
-};
+use crate::specs::{CapabilitySet, EffectSet, NativeMeta};
 use crate::VM;
 
 use super::{CompiledProgram, ProgramCapabilities, ProgramNativeMetadata};
@@ -192,8 +190,8 @@ fn validation_allows_reachable_cycle_without_exit() {
     program.validate().unwrap();
 }
 
-#[path = "tests/concurrency.rs"]
-mod concurrency;
+#[path = "tests/native_metadata.rs"]
+mod native_metadata;
 #[test]
 fn vm_load_program_materializes_main() {
     let mut vm = VM::new();

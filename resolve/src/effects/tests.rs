@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn effect_display_is_stable_and_ordered() {
-    let effects = EffectSet::IO_FILE | EffectSet::TASK | EffectSet::VERIFY;
-    assert_eq!(effects.to_string(), "task,io.file,verify");
+    let effects = EffectSet::IO_FILE | EffectSet::IO_CLOCK | EffectSet::VERIFY;
+    assert_eq!(effects.to_string(), "io.file,io.clock,verify");
     assert_eq!(EffectSet::empty().to_string(), "pure");
 }
 
@@ -39,45 +39,13 @@ fn retired_network_bits_and_names_are_rejected() {
     assert!(CAPABILITY_CATALOG
         .iter()
         .all(|(name, _)| !name.starts_with("network.")));
-    assert_eq!(ResourceKind::from_byte(1), None);
-    assert_eq!(ResourceKind::from_byte(2), None);
 }
 
 #[test]
-fn metadata_enums_have_stable_roundtrip_encodings() {
-    for behavior in [
-        NativeBehavior::Immediate,
-        NativeBehavior::Blocking,
-        NativeBehavior::Suspending,
-    ] {
-        assert_eq!(
-            NativeBehavior::from_byte(behavior.to_byte()),
-            Some(behavior)
-        );
-    }
-    for cancellation in [
-        CancellationPolicy::None,
-        CancellationPolicy::BeforeStart,
-        CancellationPolicy::Cooperative,
-    ] {
-        assert_eq!(
-            CancellationPolicy::from_byte(cancellation.to_byte()),
-            Some(cancellation)
-        );
-    }
-    for resource in [
-        ResourceEffect::None,
-        ResourceEffect::Creates(ResourceKind::Channel),
-        ResourceEffect::Consumes(ResourceKind::Task),
-        ResourceEffect::Borrows(ResourceKind::File),
-        ResourceEffect::CreatesAndBorrows {
-            created: ResourceKind::Channel,
-            borrowed: ResourceKind::File,
-        },
-    ] {
-        let (operation, kind) = resource.to_bytes();
-        assert_eq!(ResourceEffect::from_bytes(operation, kind), Some(resource));
-    }
-    assert_eq!(NativeBehavior::from_byte(255), None);
-    assert_eq!(ResourceEffect::from_bytes(0, 1), None);
+fn retired_task_effect_bit_and_name_are_rejected() {
+    assert!(EffectSet::from_bits(1 << 0).is_none());
+    assert!(EFFECT_CATALOG.iter().all(|(name, _)| *name != "task"));
+    assert!(!EffectSet::FORBIDDEN_IN_CIRCUIT.contains(EffectSet::PROVE));
+    assert!(EffectSet::FORBIDDEN_IN_CIRCUIT.contains(EffectSet::HOST_IO));
+    assert!(EffectSet::FORBIDDEN_IN_CIRCUIT.contains(EffectSet::UNKNOWN_HOST));
 }

@@ -1,4 +1,4 @@
-use achronyme_parser::ast::{AwaitMode, Block, ElseBranch, Expr, ForIterable, Span, Stmt};
+use achronyme_parser::ast::{Block, ElseBranch, Expr, ForIterable, Span, Stmt};
 
 use super::graph::{call_targets, chain, effects_for_symbol};
 use super::EffectInferenceResult;
@@ -40,11 +40,11 @@ impl Validator<'_> {
     fn stmt(&mut self, stmt: &Stmt, restricted: Option<&'static str>) {
         match stmt {
             Stmt::LetDecl { value, .. } | Stmt::MutDecl { value, .. } => {
-                self.expr(value, restricted, false)
+                self.expr(value, restricted)
             }
             Stmt::Assignment { target, value, .. } => {
-                self.expr(target, restricted, false);
-                self.expr(value, restricted, false);
+                self.expr(target, restricted);
+                self.expr(value, restricted);
             }
             Stmt::FnDecl { body, .. } => self.block(body, restricted),
             Stmt::CircuitDecl { body, .. } => self.block(body, Some("circuit")),
@@ -55,12 +55,12 @@ impl Validator<'_> {
                     EffectSet::IO_CONSOLE,
                     vec!["print statement".to_string()],
                 );
-                self.expr(value, restricted, false);
+                self.expr(value, restricted);
             }
             Stmt::Return {
                 value: Some(value), ..
             }
-            | Stmt::Expr(value) => self.expr(value, restricted, false),
+            | Stmt::Expr(value) => self.expr(value, restricted),
             Stmt::Export { inner, .. } => self.stmt(inner, restricted),
             _ => {}
         }
@@ -72,7 +72,7 @@ impl Validator<'_> {
         }
     }
 
-    fn expr(&mut self, expr: &Expr, restricted: Option<&'static str>, task_call_allowed: bool) {
+    fn expr(&mut self, expr: &Expr, restricted: Option<&'static str>) {
         let intrinsic = self
             .effects
             .expressions
@@ -84,19 +84,6 @@ impl Validator<'_> {
             let path = self.path_for(expr, forbidden);
             self.reject_restricted(expr.span(), restricted, forbidden, path);
         }
-        if restricted.is_none()
-            && matches!(expr, Expr::Call { .. })
-            && intrinsic.contains(EffectSet::TASK)
-            && !task_call_allowed
-            && !self.is_explicit_cancel_check(expr)
-        {
-            self.diagnostics.push(ResolveError::MissingAwait {
-                span: expr.span().clone(),
-                effects: intrinsic,
-                effect_path: self.path_for(expr, EffectSet::TASK),
-            });
-        }
-
         match expr {
             Expr::Number { .. }
             | Expr::FieldLit { .. }
@@ -108,99 +95,68 @@ impl Validator<'_> {
             | Expr::StaticAccess { .. }
             | Expr::Error { .. } => {}
             Expr::BinOp { lhs, rhs, .. } => {
-                self.expr(lhs, restricted, false);
-                self.expr(rhs, restricted, false);
+                self.expr(lhs, restricted);
+                self.expr(rhs, restricted);
             }
-            Expr::UnaryOp { operand, .. } => self.expr(operand, restricted, false),
+            Expr::UnaryOp { operand, .. } => self.expr(operand, restricted),
             Expr::Call { callee, args, .. } => {
-                self.expr(callee, restricted, false);
+                self.expr(callee, restricted);
                 for arg in args {
-                    self.expr(&arg.value, restricted, false);
+                    self.expr(&arg.value, restricted);
                 }
             }
             Expr::Index { object, index, .. } => {
-                self.expr(object, restricted, false);
-                self.expr(index, restricted, false);
+                self.expr(object, restricted);
+                self.expr(index, restricted);
             }
-            Expr::DotAccess { object, .. } => self.expr(object, restricted, false),
+            Expr::DotAccess { object, .. } => self.expr(object, restricted),
             Expr::If {
                 condition,
                 then_block,
                 else_branch,
                 ..
             } => {
-                self.expr(condition, restricted, false);
+                self.expr(condition, restricted);
                 self.block(then_block, restricted);
                 match else_branch {
                     Some(ElseBranch::Block(block)) => self.block(block, restricted),
-                    Some(ElseBranch::If(expr)) => self.expr(expr, restricted, false),
+                    Some(ElseBranch::If(expr)) => self.expr(expr, restricted),
                     None => {}
                 }
             }
             Expr::For { iterable, body, .. } => {
                 match iterable {
                     ForIterable::Range { .. } => {}
-                    ForIterable::ExprRange { end, .. } => self.expr(end, restricted, false),
-                    ForIterable::Expr(expr) => self.expr(expr, restricted, false),
+                    ForIterable::ExprRange { end, .. } => self.expr(end, restricted),
+                    ForIterable::Expr(expr) => self.expr(expr, restricted),
                 }
                 self.block(body, restricted);
             }
             Expr::While {
                 condition, body, ..
             } => {
-                self.expr(condition, restricted, false);
+                self.expr(condition, restricted);
                 self.block(body, restricted);
             }
             Expr::Forever { body, .. }
             | Expr::Concurrent { body, .. }
             | Expr::Block { block: body, .. }
             | Expr::FnExpr { body, .. } => self.block(body, restricted),
-            Expr::Spawn { call, .. } => self.expr(call, restricted, true),
-            Expr::Await { task, mode, .. } => {
-                if *mode == AwaitMode::Race {
-                    if let Expr::Array { elements, .. } = task.as_ref() {
-                        for element in elements {
-                            self.expr(element, restricted, true);
-                        }
-                    } else {
-                        self.expr(task, restricted, true);
-                    }
-                } else {
-                    self.expr(task, restricted, true);
-                }
+            Expr::Spawn { call: inner, .. } | Expr::Await { task: inner, .. } => {
+                self.expr(inner, restricted)
             }
             Expr::Prove { body, .. } => self.block(body, Some("prove")),
             Expr::Array { elements, .. } => {
                 for element in elements {
-                    self.expr(element, restricted, false);
+                    self.expr(element, restricted);
                 }
             }
             Expr::Map { pairs, .. } => {
                 for (_, value) in pairs {
-                    self.expr(value, restricted, false);
+                    self.expr(value, restricted);
                 }
             }
         }
-    }
-
-    fn is_explicit_cancel_check(&self, expr: &Expr) -> bool {
-        let Expr::Call { id, callee, .. } = expr else {
-            return false;
-        };
-        let targets = call_targets(self.module, *id, callee, self.resolved);
-        let [symbol] = targets.symbols.as_slice() else {
-            return false;
-        };
-        let Ok(symbol) = self.table.resolve_alias(*symbol) else {
-            return false;
-        };
-        let crate::CallableKind::Builtin { entry_index } = self.table.get(symbol) else {
-            return false;
-        };
-        self.table
-            .builtin_registry()
-            .get(*entry_index)
-            .is_some_and(|entry| entry.name == "cancel_check")
     }
 
     fn reject_restricted(
@@ -223,13 +179,7 @@ impl Validator<'_> {
 
     fn path_for(&self, expr: &Expr, requested: EffectSet) -> Vec<String> {
         let Expr::Call { id, callee, .. } = expr else {
-            return vec![match expr {
-                Expr::Concurrent { .. } => "concurrent scope",
-                Expr::Spawn { .. } => "spawn expression",
-                Expr::Await { .. } => "await expression",
-                _ => "effectful expression",
-            }
-            .to_string()];
+            return vec!["effectful expression".to_string()];
         };
         let targets = call_targets(self.module, *id, callee, self.resolved);
         if targets.unknown {

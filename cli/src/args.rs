@@ -42,42 +42,6 @@ pub struct Cli {
     #[arg(long = "allow-write", value_name = "DIR", global = true)]
     pub allow_write: Vec<String>,
 
-    /// Maximum live child tasks, including explicit spawn and implicit await
-    #[arg(long, global = true)]
-    pub max_tasks: Option<usize>,
-
-    /// Maximum number of simultaneously open owned resources
-    #[arg(long, global = true)]
-    pub max_resources: Option<usize>,
-
-    /// Maximum simultaneously live explicit and implicit task scopes
-    #[arg(long, global = true)]
-    pub max_task_scopes: Option<usize>,
-
-    /// Maximum number of in-flight asynchronous native requests
-    #[arg(long, global = true)]
-    pub max_pending_native_requests: Option<usize>,
-
-    /// Maximum number of completed task results retained for awaiting handles
-    #[arg(long, global = true)]
-    pub max_retained_task_results: Option<usize>,
-
-    /// Maximum pending bounded-channel operations
-    #[arg(long, global = true)]
-    pub max_channel_operations: Option<usize>,
-
-    /// Maximum number of simultaneously open bounded channels
-    #[arg(long, global = true)]
-    pub max_channels: Option<usize>,
-
-    /// Number of workers in the bounded blocking I/O pool
-    #[arg(long, global = true)]
-    pub blocking_workers: Option<usize>,
-
-    /// Capacity of the bounded blocking I/O request queue
-    #[arg(long, global = true)]
-    pub blocking_queue_capacity: Option<usize>,
-
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -387,5 +351,29 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.allow_read, vec!["data"]);
         assert_eq!(parsed.allow_write, vec!["out"]);
+    }
+
+    #[test]
+    fn structured_concurrency_limit_flags_are_removed() {
+        for flag in [
+            "--max-tasks",
+            "--max-resources",
+            "--max-task-scopes",
+            "--max-pending-native-requests",
+            "--max-retained-task-results",
+            "--max-channels",
+            "--max-channel-operations",
+            "--blocking-workers",
+            "--blocking-queue-capacity",
+        ] {
+            let error = match Cli::try_parse_from(["ach", flag, "4", "run", "program.ach"]) {
+                Ok(_) => panic!("{flag} must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+
+        // Heap and instruction bounds are unrelated to the task runtime.
+        Cli::try_parse_from(["ach", "run", "program.ach", "--max-heap", "64M"]).unwrap();
     }
 }

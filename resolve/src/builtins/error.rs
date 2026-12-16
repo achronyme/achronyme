@@ -70,11 +70,6 @@ pub enum BuiltinAuditError {
         /// Minimum effects implied by its capabilities.
         required: EffectSet,
     },
-    /// A suspending builtin omitted the task effect.
-    SuspendingWithoutTask {
-        /// Name of the offending builtin.
-        name: &'static str,
-    },
     /// A builtin callable from ProveIR declares a forbidden host effect.
     ProveIrHasHostEffect {
         /// Name of the offending builtin.
@@ -132,10 +127,6 @@ impl fmt::Display for BuiltinAuditError {
                 f,
                 "builtin `{name}` declares effects `{declared}` but its host \
                  capabilities require at least `{required}`"
-            ),
-            Self::SuspendingWithoutTask { name } => write!(
-                f,
-                "builtin `{name}` is suspending but does not declare the `task` effect"
             ),
             Self::ProveIrHasHostEffect { name, effects } => write!(
                 f,

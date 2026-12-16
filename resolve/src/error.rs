@@ -190,17 +190,7 @@ pub enum ResolveError {
         reason: &'static str,
     },
 
-    /// A call with the task effect was not explicitly awaited or spawned.
-    MissingAwait {
-        /// Span of the call expression.
-        span: Span,
-        /// Effects inferred for the call target.
-        effects: EffectSet,
-        /// Human-readable path from the call target to the task effect.
-        effect_path: Vec<String>,
-    },
-
-    /// Host or task effects reached a proof/circuit-only context.
+    /// Host effects reached a proof/circuit-only context.
     RestrictedEffect {
         /// Span of the offending expression.
         span: Span,
@@ -264,12 +254,6 @@ impl fmt::Display for ResolveError {
             }
             Self::ProveBlockUnsupportedShape { shape, reason, .. } => {
                 write!(f, "{shape} not supported inside a prove block: {reason}")
-            }
-            Self::MissingAwait { effects, .. } => {
-                write!(
-                    f,
-                    "call with effects `{effects}` must be prefixed with `await`"
-                )
             }
             Self::RestrictedEffect {
                 context, effects, ..

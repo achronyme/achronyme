@@ -307,15 +307,10 @@ fn parse_size(s: &str) -> Option<usize> {
 
 /// Format a runtime error with source location if available.
 fn format_runtime_error(vm: &VM, err: &akron::RuntimeError) -> String {
-    let mut message = match &vm.last_error_location {
+    match &vm.last_error_location {
         Some((func_name, line)) => format!("[line {line}] in {func_name}: {err}"),
         None => format!("Runtime error: {err}"),
-    };
-    if let Some(task) = vm.last_task_failure() {
-        message.push_str("\nTask failure: ");
-        message.push_str(&task.to_string());
     }
-    message
 }
 
 #[cfg(test)]

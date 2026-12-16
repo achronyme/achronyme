@@ -159,20 +159,24 @@ mod tests {
     }
 
     #[test]
-    fn compile_program_validates_structured_task_bytecode_and_capabilities() {
-        let source = "fn answer() { 42 }\n\
-                      let result = concurrent { let task = spawn answer(); await task }";
-        let mut compiler = Compiler::new();
-        let program = compiler
-            .compile_program(source, &CompileOptions::default())
-            .unwrap();
-
-        program.validate().unwrap();
-        assert!(program
-            .capabilities
-            .contains(akron::ProgramCapabilities::TASKS));
-        assert_eq!(program.bytecode_version, akron::BYTECODE_VERSION);
-        assert_eq!(program.format_version, akron::EXECUTABLE_FORMAT_VERSION);
+    fn compile_program_rejects_removed_structured_concurrency_syntax() {
+        for source in [
+            "let result = concurrent { 1 }",
+            "fn answer() { 42 }\nlet value = concurrent { spawn answer() }",
+            "fn answer() { 42 }\nlet value = await answer()",
+            "fn answer() { 42 }\nfn run() { concurrent { let task = spawn answer(); await task } }",
+        ] {
+            let mut compiler = Compiler::new();
+            let error = compiler
+                .compile_program(source, &CompileOptions::default())
+                .expect_err(source);
+            assert!(
+                error.to_string().contains(
+                    "structured concurrency (`concurrent`/`spawn`/`await`) has been removed"
+                ),
+                "{source}: {error}"
+            );
+        }
     }
 
     #[test]

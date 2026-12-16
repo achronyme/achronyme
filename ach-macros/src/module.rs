@@ -44,10 +44,6 @@ struct NativeInfo {
     arity: i64,
     effects: String,
     capabilities: String,
-    behavior: String,
-    cancellation: String,
-    resource: String,
-    async_adapter: Option<String>,
 }
 
 /// Extract native metadata from a function's attributes.
@@ -58,10 +54,6 @@ fn extract_native_attr(attrs: &[syn::Attribute]) -> syn::Result<Option<NativeInf
             let mut arity = None;
             let mut effects = String::new();
             let mut capabilities = String::new();
-            let mut behavior = "immediate".to_string();
-            let mut cancellation = "none".to_string();
-            let mut resource = "none".to_string();
-            let mut async_adapter = None;
 
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("name") {
@@ -86,14 +78,6 @@ fn extract_native_attr(attrs: &[syn::Attribute]) -> syn::Result<Option<NativeInf
                     effects = parse_string_value(&meta)?;
                 } else if meta.path.is_ident("capabilities") {
                     capabilities = parse_string_value(&meta)?;
-                } else if meta.path.is_ident("behavior") {
-                    behavior = parse_string_value(&meta)?;
-                } else if meta.path.is_ident("cancellation") {
-                    cancellation = parse_string_value(&meta)?;
-                } else if meta.path.is_ident("resource") {
-                    resource = parse_string_value(&meta)?;
-                } else if meta.path.is_ident("async_adapter") {
-                    async_adapter = Some(parse_string_value(&meta)?);
                 } else {
                     return Err(meta.error("unsupported ach_native metadata key"));
                 }
@@ -107,10 +91,6 @@ fn extract_native_attr(attrs: &[syn::Attribute]) -> syn::Result<Option<NativeInf
                     arity: a,
                     effects,
                     capabilities,
-                    behavior,
-                    cancellation,
-                    resource,
-                    async_adapter,
                 }));
             }
             return Err(syn::Error::new_spanned(
@@ -137,7 +117,6 @@ fn effect_tokens(spec: &str) -> syn::Result<TokenStream> {
         "effect",
         quote! { ::akron::specs::EffectSet::empty() },
         |name| match name {
-            "task" => Some(quote! { ::akron::specs::EffectSet::TASK }),
             "io.console" => Some(quote! { ::akron::specs::EffectSet::IO_CONSOLE }),
             "io.file" => Some(quote! { ::akron::specs::EffectSet::IO_FILE }),
             "io.clock" => Some(quote! { ::akron::specs::EffectSet::IO_CLOCK }),
@@ -191,85 +170,6 @@ where
     Ok(output)
 }
 
-fn behavior_tokens(value: &str) -> syn::Result<TokenStream> {
-    match value {
-        "immediate" => Ok(quote! { ::akron::specs::NativeBehavior::Immediate }),
-        "blocking" => Ok(quote! { ::akron::specs::NativeBehavior::Blocking }),
-        "suspending" => Ok(quote! { ::akron::specs::NativeBehavior::Suspending }),
-        _ => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            format!("unknown native behavior `{value}`"),
-        )),
-    }
-}
-
-fn cancellation_tokens(value: &str) -> syn::Result<TokenStream> {
-    match value {
-        "none" => Ok(quote! { ::akron::specs::CancellationPolicy::None }),
-        "before-start" => Ok(quote! { ::akron::specs::CancellationPolicy::BeforeStart }),
-        "cooperative" => Ok(quote! { ::akron::specs::CancellationPolicy::Cooperative }),
-        _ => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            format!("unknown cancellation policy `{value}`"),
-        )),
-    }
-}
-
-fn resource_tokens(value: &str) -> syn::Result<TokenStream> {
-    if let Some((creates, borrows)) = value.split_once("+borrows:") {
-        let created = creates.strip_prefix("creates:").ok_or_else(|| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("unknown resource effect `{value}`"),
-            )
-        })?;
-        let created = resource_kind_tokens(created)?;
-        let borrowed = resource_kind_tokens(borrows)?;
-        return Ok(quote! {
-            ::akron::specs::ResourceEffect::CreatesAndBorrows {
-                created: #created,
-                borrowed: #borrowed,
-            }
-        });
-    }
-    let (mode, kind) = match value.split_once(':') {
-        Some(parts) => parts,
-        None if value == "none" => {
-            return Ok(quote! { ::akron::specs::ResourceEffect::None });
-        }
-        None => {
-            return Err(syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("unknown resource effect `{value}`"),
-            ));
-        }
-    };
-    let kind = resource_kind_tokens(kind)?;
-    match mode {
-        "creates" => Ok(quote! { ::akron::specs::ResourceEffect::Creates(#kind) }),
-        "consumes" => Ok(quote! { ::akron::specs::ResourceEffect::Consumes(#kind) }),
-        "borrows" => Ok(quote! { ::akron::specs::ResourceEffect::Borrows(#kind) }),
-        _ => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            format!("unknown resource mode `{mode}`"),
-        )),
-    }
-}
-
-fn resource_kind_tokens(kind: &str) -> syn::Result<TokenStream> {
-    Ok(match kind {
-        "file" => quote! { ::akron::specs::ResourceKind::File },
-        "channel" => quote! { ::akron::specs::ResourceKind::Channel },
-        "task" => quote! { ::akron::specs::ResourceKind::Task },
-        _ => {
-            return Err(syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("unknown resource kind `{kind}`"),
-            ));
-        }
-    })
-}
-
 pub fn ach_module_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let attrs = parse_attrs(attr)?;
     let module: ItemMod = parse2(item)?;
@@ -316,16 +216,6 @@ pub fn ach_module_impl(attr: TokenStream, item: TokenStream) -> syn::Result<Toke
             let arity = n.arity;
             let effects = effect_tokens(&n.effects)?;
             let capabilities = capability_tokens(&n.capabilities)?;
-            let behavior = behavior_tokens(&n.behavior)?;
-            let cancellation = cancellation_tokens(&n.cancellation)?;
-            let resource = resource_tokens(&n.resource)?;
-            let async_start = match &n.async_adapter {
-                Some(adapter) => {
-                    let adapter = format_ident!("{adapter}");
-                    quote! { Some(#mod_ident::#adapter) }
-                }
-                None => quote! { None },
-            };
             Ok(quote! {
                 ::akron::module::NativeDef {
                     name: #name_str,
@@ -333,10 +223,6 @@ pub fn ach_module_impl(attr: TokenStream, item: TokenStream) -> syn::Result<Toke
                     arity: #arity as isize,
                     effects: #effects,
                     capabilities: #capabilities,
-                    behavior: #behavior,
-                    cancellation: #cancellation,
-                    resource: #resource,
-                    async_start: #async_start,
                 }
             })
         })

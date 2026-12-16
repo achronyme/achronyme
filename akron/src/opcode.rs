@@ -104,23 +104,9 @@ pub enum OpCode {
     /// For Loop Iterator: R[A].. = Next(R[A]) or Jump Bx
     ForIter = 66,
 
-    // ===== Structured concurrency =====
-    /// Enter a lexical task scope. Operands must be zero.
-    ScopeEnter = 70,
-    /// Join every child owned by the current task scope. Operands must be zero.
-    ScopeExit = 71,
-    /// Spawn call: R[A] = Task(R[B], R[B+1]..R[B+C]).
-    Spawn = 72,
-    /// Await task completion: R[A] = Await(R[B]). C must be zero.
-    Await = 73,
-    /// Observe cooperative cancellation for the current task.
-    CancelCheck = 74,
-    /// Await a task and return an explicit Outcome map instead of propagating failure.
-    AwaitOutcome = 75,
-    /// Drop the ability to await a child while retaining structured scope ownership.
-    TaskForget = 76,
-    /// Await the first terminal task in R[B..B+C], cancel the rest, write Outcome to R[A].
-    AwaitRace = 77,
+    // 70..=77 retired (were the structured-concurrency opcodes ScopeEnter,
+    // ScopeExit, Spawn, Await, CancelCheck, AwaitOutcome, TaskForget,
+    // AwaitRace). The bytes are rejected on decode and never reassigned.
 
     // ===== ZK =====
     /// Prove: compile + verify ZK circuit. R[A] = capture map, K[Bx] = source string.
@@ -191,14 +177,7 @@ impl OpCode {
             61 => Some(OpCode::JumpIfFalse),
             65 => Some(OpCode::GetIter),
             66 => Some(OpCode::ForIter),
-            70 => Some(OpCode::ScopeEnter),
-            71 => Some(OpCode::ScopeExit),
-            72 => Some(OpCode::Spawn),
-            73 => Some(OpCode::Await),
-            74 => Some(OpCode::CancelCheck),
-            75 => Some(OpCode::AwaitOutcome),
-            76 => Some(OpCode::TaskForget),
-            77 => Some(OpCode::AwaitRace),
+            // 70..=77 were the structured-concurrency opcodes, removed
             98 => Some(OpCode::DefGlobalVar),
             99 => Some(OpCode::DefGlobalLet),
             100 => Some(OpCode::GetGlobal),
@@ -255,14 +234,6 @@ impl OpCode {
             OpCode::JumpIfFalse => "JUMP_IF_FALSE",
             OpCode::GetIter => "GET_ITER",
             OpCode::ForIter => "FOR_ITER",
-            OpCode::ScopeEnter => "SCOPE_ENTER",
-            OpCode::ScopeExit => "SCOPE_EXIT",
-            OpCode::Spawn => "SPAWN",
-            OpCode::Await => "AWAIT",
-            OpCode::CancelCheck => "CANCEL_CHECK",
-            OpCode::AwaitOutcome => "AWAIT_OUTCOME",
-            OpCode::TaskForget => "TASK_FORGET",
-            OpCode::AwaitRace => "AWAIT_RACE",
             OpCode::DefGlobalVar => "DEF_GLOBAL_VAR",
             OpCode::DefGlobalLet => "DEF_GLOBAL_LET",
             OpCode::GetGlobal => "GET_GLOBAL",

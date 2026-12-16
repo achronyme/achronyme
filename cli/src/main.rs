@@ -159,15 +159,6 @@ fn main() -> Result<()> {
             let runtime_security = cli::commands::runtime::RuntimeSecurity {
                 allow_read: cfg.allow_read.clone(),
                 allow_write: cfg.allow_write.clone(),
-                max_tasks: cfg.max_tasks,
-                max_resources: cfg.max_resources,
-                max_task_scopes: cfg.max_task_scopes,
-                max_pending_native_requests: cfg.max_pending_native_requests,
-                max_retained_task_results: cfg.max_retained_task_results,
-                max_channels: cfg.max_channels,
-                max_channel_operations: cfg.max_channel_operations,
-                blocking_workers: cfg.blocking_workers,
-                blocking_queue_capacity: cfg.blocking_queue_capacity,
             };
             cli::commands::run::run_file_with_engine_and_key_source(
                 path,
@@ -239,15 +230,6 @@ fn main() -> Result<()> {
             let runtime_security = cli::commands::runtime::RuntimeSecurity {
                 allow_read: cfg.allow_read.clone(),
                 allow_write: cfg.allow_write.clone(),
-                max_tasks: cfg.max_tasks,
-                max_resources: cfg.max_resources,
-                max_task_scopes: cfg.max_task_scopes,
-                max_pending_native_requests: cfg.max_pending_native_requests,
-                max_retained_task_results: cfg.max_retained_task_results,
-                max_channels: cfg.max_channels,
-                max_channel_operations: cfg.max_channel_operations,
-                blocking_workers: cfg.blocking_workers,
-                blocking_queue_capacity: cfg.blocking_queue_capacity,
             };
             cli::commands::inspect::inspect_manifest(
                 path,
