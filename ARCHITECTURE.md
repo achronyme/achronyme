@@ -41,11 +41,12 @@ Source (.ach)                    Source (.circom)
      │                          │ Lowering │  circom/src/lowering
      │                          └────┬─────┘
      ▼                               │
-┌──────────┐  IrLowering             │
-│ IR Lower │  ir/src/lower.rs        │  ProveIR
+┌──────────┐  ProveIrCompiler        │
+│ ProveIR  │  ir-forge/src/ast_lower │  ProveIR
 └────┬─────┘                         │
-     │  IrProgram (SSA)              ▼
+     │  instantiate_lysis()          ▼
      │◄──────────── instantiate_lysis_with_outputs()
+     │  IrProgram (SSA)
      ▼
 ┌──────────┐    optimize()
 │  Passes  │    ir/src/passes/mod.rs
@@ -78,7 +79,7 @@ crates `ir-core`, `ir-forge`, `zkc`, `resolve`, `lysis`, `lysis-types`).
 | `constraints` | `constraints/` | R1CS + Plonkish systems, Poseidon, binary export | `ConstraintSystem`, `Variable`, `LinearCombination`, `PlonkishSystem` |
 | `ir-core` | `ir-core/` | SSA primitives (leaf, breaks `ir`/`ir-forge` cycle) | `Instruction<F>`, `SsaVar`, `IrType` |
 | `ir-forge` | `ir-forge/` | ProveIR templates, AST→ProveIR compiler, Lysis lift walker | `ProveIR`, `CircuitExpr`, `CircuitNode`, `ProveIrCompiler`, `ExtendedInstruction` |
-| `ir` | `ir/` | IR passes (DCE/CSE/const-fold/taint), evaluator, module loader, ProveIR orchestration | `IrProgram`, `IrLowering`, `CircomLibraryHandle`, `CircomCallable` |
+| `ir` | `ir/` | IR passes (DCE/CSE/const-fold/taint), evaluator, module loader, ProveIR orchestration | `IrProgram`, `CircomLibraryHandle`, `CircomCallable` |
 | `zkc` | `zkc/` | Constraint compiler: R1CS backend, Plonkish backend, witness ops, oracle scaffold | `R1CSCompiler`, `PlonkishCompiler`, `WitnessOp`, `lysis_oracle` |
 | `akronc` | `akronc/` | Bytecode compiler for the Akron VM | `Compiler`, `CircomHandleInterner`, `CircomLibraryRegistry` |
 | `akron` | `akron/` | Register-based general-purpose bytecode VM (tagged values, tri-color GC) | `Vm`, `CircomWitnessHandler`, `CircomCallResult` |
@@ -164,21 +165,25 @@ so a single call can report multiple errors. Handles `public`/`witness` declarat
 ### 2. Lower to IR
 
 ```rust
-// ir/src/lower.rs
-impl<F: FieldBackend> IrLowering<F> {
-    // External inputs specified by caller:
-    pub fn lower_circuit(source: &str, public: &[&str], witness: &[&str])
-        -> Result<IrProgram<F>, IrError>
+// ir-forge/src/ast_lower/api.rs
+impl<F: FieldBackend> ProveIrCompiler<F> {
+    // `circuit name(x: Public, y: Witness) { ... }` source file:
+    pub fn compile_circuit(source: &str, source_path: Option<&Path>)
+        -> Result<ProveIR, ProveIrError>
+}
 
-    // In-source public/witness declarations:
-    pub fn lower_self_contained(source: &str)
-        -> Result<(Vec<String>, Vec<String>, IrProgram<F>), IrError>
+// ir-forge/src/instantiate/api.rs
+impl ProveIR {
+    pub fn instantiate_lysis<F: FieldBackend>(&self, captures: &HashMap<String, FieldElement<F>>)
+        -> Result<IrProgram<F>, LysisInstantiateError>
 }
 ```
 
-Walks the AST and emits SSA instructions. Each `let` binding is an alias (no
-instruction). `if/else` becomes `Mux`, `for` is statically unrolled, and `fn`
-calls are inlined at each call site with a recursion guard.
+`ProveIrCompiler` walks the AST into a `ProveIR` template (`fn` calls are
+inlined at each call site with a recursion guard); `instantiate_lysis` then
+lowers the template through Lysis into flat SSA instructions. `if/else`
+becomes `Mux`, `for` loops are unrolled, and `!` / `&&` / `||` / `!=` / `<=` /
+`assert` are desugared to arithmetic, `IsEq` / `IsLt`, and `AssertEq`.
 
 ### 3. Optimize
 
@@ -255,7 +260,6 @@ Produces binary files directly consumable by `snarkjs r1cs info` and
 | `SsaVar(u32)` | `ir-core` | SSA variable — defined exactly once |
 | `Instruction<F>` | `ir-core` | 21 variants: `Const`, `Input`, `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Mux`, `PoseidonHash`, `Not`, `And`, `Or`, `Decompose`, `IsEq`, `IsNeq`, `IsLt`, `IsLe`, `IsLtBounded`, `IsLeBounded`, `IntDiv`, `IntMod`, `AssertEq`, `Assert`, `RangeCheck`, `WitnessCall` |
 | `IrProgram<F>` | `ir-core` | Flat list of instructions + variable name map. `Const` embeds `FieldElement<F>` |
-| `IrLowering<F>` | `ir` | AST→IR converter with environment, function table, call stack |
 | `ProveIR` | `ir-forge` | Pre-compiled circuit template: `public_inputs`, `witness_inputs`, `captures`, `body: Vec<CircuitNode>`. Format version v5 |
 | `CircuitExpr` / `CircuitNode` | `ir-forge` | ProveIR expression and statement nodes |
 | `ProveIrCompiler` | `ir-forge` | AST→ProveIR compiler. Entry: `compile_prove_block(block, outer_scope, resolver_state)` |
@@ -632,7 +636,7 @@ nodes in the AST.
 
 1. Add variant to `Instruction` enum in `ir/src/types.rs`
 2. Implement `result_var()`, `has_side_effects()`, `operands()` for the new variant
-3. Handle in `ir/src/lower.rs` (AST→IR emission)
+3. Handle in `ir-forge/src/ast_lower/` (AST→ProveIR lowering) and `ir-forge/src/instantiate/` (ProveIR→IR)
 4. Handle in `ir/src/eval.rs` (concrete evaluation)
 5. Handle in `ir/src/passes/const_fold.rs` if foldable
 6. Handle in `ir/src/passes/dce.rs` (is it side-effecting?)
@@ -642,7 +646,7 @@ nodes in the AST.
 
 ### Adding a builtin function
 
-1. Add the function name to the match in `ir/src/lower.rs` (`lower_call`)
+1. Add the function name in `ir-forge/src/ast_lower/calls/` and `ir-forge/src/instantiate/`
 2. Emit the appropriate IR instruction(s)
 3. Add evaluation logic in `ir/src/eval.rs`
 4. Add R1CS constraint logic in `zkc/src/r1cs_backend.rs`

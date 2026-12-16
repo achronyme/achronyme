@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use ir::passes::bool_prop::compute_proven_boolean;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_self_contained;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
 
@@ -26,7 +26,7 @@ fn fe_str(s: &str) -> FieldElement {
 /// Compile a circuit source, inject inputs, generate witness, and verify.
 /// Returns the number of constraints generated.
 fn compile_and_verify(source: &str, inputs: &[(&str, FieldElement)]) -> usize {
-    let (_, _, mut program) = IrLowering::lower_self_contained(source).expect("IR lowering failed");
+    let (_, _, mut program) = lower_self_contained(source).expect("IR lowering failed");
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 
@@ -50,7 +50,7 @@ fn compile_and_verify(source: &str, inputs: &[(&str, FieldElement)]) -> usize {
 
 /// Compile and verify, expecting failure at verification.
 fn compile_expect_fail(source: &str, inputs: &[(&str, FieldElement)]) {
-    let (_, _, mut program) = IrLowering::lower_self_contained(source).expect("IR lowering failed");
+    let (_, _, mut program) = lower_self_contained(source).expect("IR lowering failed");
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 

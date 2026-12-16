@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use constraints::poseidon::{poseidon_hash, PoseidonParams};
 use constraints::{write_r1cs, write_wtns};
-use ir::IrLowering;
+use ir_forge::test_utils::{lower_circuit, lower_self_contained};
 use memory::field::PrimeId;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
@@ -130,7 +130,7 @@ fn merkle_depth3_via_lower_circuit() {
     let inputs = make_inputs(root, leaves[index], &siblings, &directions);
 
     // Lower via IR
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         MERKLE_SOURCE,
         &["root"],
         &["leaf", "s0", "s1", "s2", "d0", "d1", "d2"],
@@ -164,7 +164,7 @@ fn merkle_depth3_via_lower_self_contained() {
 
     // Lower via self-contained (in-source declarations)
     let (pub_names, wit_names, program) =
-        IrLowering::lower_self_contained(MERKLE_SOURCE_SELF_CONTAINED).unwrap();
+        lower_self_contained(MERKLE_SOURCE_SELF_CONTAINED).unwrap();
 
     assert_eq!(pub_names, vec!["root"]);
     assert_eq!(wit_names, vec!["leaf", "s0", "s1", "s2", "d0", "d1", "d2"]);
@@ -187,7 +187,7 @@ fn merkle_depth3_export_roundtrip() {
     let (siblings, directions) = merkle_proof(&params, &leaves, index);
     let inputs = make_inputs(root, leaves[index], &siblings, &directions);
 
-    let (_, _, program) = IrLowering::lower_self_contained(MERKLE_SOURCE_SELF_CONTAINED).unwrap();
+    let (_, _, program) = lower_self_contained(MERKLE_SOURCE_SELF_CONTAINED).unwrap();
 
     let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();
@@ -219,7 +219,7 @@ fn merkle_depth3_all_leaf_positions() {
         let (siblings, directions) = merkle_proof(&params, &leaves, index);
         let inputs = make_inputs(root, leaves[index], &siblings, &directions);
 
-        let program = IrLowering::lower_circuit(
+        let program = lower_circuit(
             MERKLE_SOURCE,
             &["root"],
             &["leaf", "s0", "s1", "s2", "d0", "d1", "d2"],
@@ -250,7 +250,7 @@ fn merkle_depth3_wrong_leaf_fails() {
     let wrong_leaf = FieldElement::from_u64(9999);
     let inputs = make_inputs(root, wrong_leaf, &siblings, &directions);
 
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         MERKLE_SOURCE,
         &["root"],
         &["leaf", "s0", "s1", "s2", "d0", "d1", "d2"],

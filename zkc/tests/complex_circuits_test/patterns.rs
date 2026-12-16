@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use constraints::poseidon::{poseidon_hash, PoseidonParams};
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 use zkc::r1cs_backend::R1CSCompiler;
@@ -64,8 +64,7 @@ fn commitment_wrong_blinding_fails() {
         ("blinding", wrong_blinding),
     ]);
 
-    let mut program =
-        IrLowering::lower_circuit(source, &["commitment"], &["value", "blinding"]).unwrap();
+    let mut program = lower_circuit(source, &["commitment"], &["value", "blinding"]).unwrap();
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::new();
     rc.compile_ir(&program).unwrap();
@@ -77,8 +76,7 @@ fn commitment_wrong_blinding_fails() {
     );
 
     // Also verify Plonkish rejects wrong blinding
-    let program_p =
-        IrLowering::lower_circuit(source, &["commitment"], &["value", "blinding"]).unwrap();
+    let program_p = lower_circuit(source, &["commitment"], &["value", "blinding"]).unwrap();
     let mut pc = PlonkishCompiler::new();
     pc.compile_ir(&program_p).expect("compilation failed");
     let wg_p = PlonkishWitnessGenerator::from_compiler(&pc);
@@ -234,14 +232,14 @@ fn selective_disclosure_underage_fails() {
     let source = "let old_enough = age >= 18\nassert(old_enough)";
     let inp = inputs(&[("age", fe(15))]);
 
-    let mut program = IrLowering::lower_circuit(source, &[], &["age"]).unwrap();
+    let mut program = lower_circuit(source, &[], &["age"]).unwrap();
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::new();
     let err = rc.compile_ir_with_witness(&program, &inp);
     assert!(err.is_err(), "underage should fail assertion");
 
     // Also verify Plonkish rejects underage
-    let program_p = IrLowering::lower_circuit(source, &[], &["age"]).unwrap();
+    let program_p = lower_circuit(source, &[], &["age"]).unwrap();
     let mut pc = PlonkishCompiler::new();
     let err = pc.compile_ir_with_witness(&program_p, &inp);
     assert!(err.is_err(), "underage should fail Plonkish assertion");

@@ -312,9 +312,16 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     ///
     /// ```
     /// use zkc::r1cs_backend::R1CSCompiler;
-    /// use ir::IrLowering;
+    /// use ir_forge::ProveIrCompiler;
+    /// use memory::Bn254Fr;
     ///
-    /// let prog: ir::types::IrProgram = IrLowering::lower_circuit("assert_eq(x * y, z)", &["z"], &["x", "y"]).unwrap();
+    /// let prog: ir::types::IrProgram = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+    ///     "circuit c(z: Public, x: Witness, y: Witness) { assert_eq(x * y, z) }",
+    ///     None,
+    /// )
+    /// .unwrap()
+    /// .instantiate_lysis(&Default::default())
+    /// .unwrap();
     /// let mut rc = R1CSCompiler::new();
     /// rc.compile_ir(&prog).unwrap();
     /// assert!(rc.cs.num_constraints() > 0);

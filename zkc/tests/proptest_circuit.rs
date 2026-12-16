@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use proptest::prelude::*;
 use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
@@ -22,7 +22,7 @@ use zkc::witness::WitnessGenerator;
 fn r1cs_verify(public: &[(&str, FieldElement)], witness: &[(&str, FieldElement)], source: &str) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let mut program = IrLowering::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit(source, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = R1CSCompiler::new();
@@ -45,7 +45,7 @@ fn plonkish_verify(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let mut program = IrLowering::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit(source, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = PlonkishCompiler::new();
@@ -92,7 +92,7 @@ fn r1cs_verify_unoptimized(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let program = IrLowering::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit(source, &pub_names, &wit_names).unwrap();
     // NO optimization
 
     let mut compiler = R1CSCompiler::new();

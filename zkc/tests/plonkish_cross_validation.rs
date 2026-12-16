@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use constraints::poseidon::{poseidon_hash, PoseidonParams};
 use ir::passes::bool_prop::compute_proven_boolean;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 use zkc::r1cs_backend::R1CSCompiler;
@@ -36,7 +36,7 @@ fn compile_r1cs(
     witness: &[&str],
     inputs: &HashMap<String, FieldElement>,
 ) -> Vec<FieldElement> {
-    let mut program = IrLowering::lower_circuit(source, public, witness).unwrap();
+    let mut program = lower_circuit(source, public, witness).unwrap();
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
     let mut compiler = R1CSCompiler::new();
@@ -58,7 +58,7 @@ fn compile_plonkish(
     witness: &[&str],
     inputs: &HashMap<String, FieldElement>,
 ) -> PlonkishCompiler {
-    let mut program = IrLowering::lower_circuit(source, public, witness).unwrap();
+    let mut program = lower_circuit(source, public, witness).unwrap();
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
     let mut compiler = PlonkishCompiler::new();

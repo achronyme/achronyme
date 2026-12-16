@@ -38,7 +38,7 @@ use std::collections::HashMap;
 
 use constraints::poseidon::native::poseidon_hash;
 use constraints::PoseidonParamsProvider;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::{Bn254Fr, FieldElement};
 use zkc::r1cs_backend::R1CSCompiler;
 use zkc::test_support::{apply_substitution_map, collapse_and_finalize, incremental_collapse};
@@ -52,8 +52,7 @@ fn fe(v: u64) -> FieldElement<F> {
 
 fn lower(source: &str, inputs: &[(&str, FieldElement<F>)]) -> ir::types::IrProgram<F> {
     let witness_names: Vec<&str> = inputs.iter().map(|(n, _)| *n).collect();
-    let mut program =
-        IrLowering::<F>::lower_circuit(source, &[], &witness_names).expect("circuit must lower");
+    let mut program = lower_circuit::<F>(source, &[], &witness_names).expect("circuit must lower");
     ir::passes::optimize(&mut program);
     program
 }

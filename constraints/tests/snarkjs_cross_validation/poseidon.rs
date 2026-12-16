@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use constraints::poseidon::{poseidon_hash, PoseidonParams};
 use constraints::{write_r1cs, write_wtns};
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::field::PrimeId;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
@@ -114,7 +114,7 @@ fn golden_poseidon_groth16_full_cycle() {
     inputs.insert("b".into(), fe(2));
 
     // Compile and generate witness
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         "let h = poseidon(a, b)\nassert_eq(h, expected)",
         &["expected"],
         &["a", "b"],

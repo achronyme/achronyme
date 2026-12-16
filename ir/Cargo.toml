@@ -14,11 +14,8 @@ categories.workspace = true
 memory = { path = "../memory" }
 constraints = { path = "../constraints" }
 diagnostics = { path = "../diagnostics" }
-achronyme-parser = { path = "../achronyme-parser" }
-resolve = { path = "../resolve" }
 artik = { path = "../artik" }
 lysis = { path = "../lysis" }
-lysis-types = { path = "../lysis-types" }
 ir-core = { path = "../ir-core" }
 ir-forge = { path = "../ir-forge" }
 smallvec = "1"
@@ -26,4 +23,6 @@ rustc-hash = "2"
 
 [dev-dependencies]
 ir-forge = { path = "../ir-forge", features = ["test-support"] }
+achronyme-parser = { path = "../achronyme-parser" }
+resolve = { path = "../resolve" }
 proptest = "1"

@@ -10,7 +10,8 @@ fn test_plonkish_wrong_mul_rejected() {
     let wit_names = &["a", "b"];
     let source = "assert_eq(a * b, out)";
 
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, pub_names, wit_names).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -34,7 +35,8 @@ fn test_plonkish_wrong_assert_eq_rejected() {
     let wit_names = &["x", "y"];
     let source = "assert_eq(x, y)";
 
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, pub_names, wit_names).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -60,7 +62,8 @@ fn test_plonkish_wrong_mux_output_rejected() {
         assert_eq(r, out)
     "#;
 
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, pub_names, wit_names).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -88,7 +91,8 @@ fn test_plonkish_wrong_comparison_rejected() {
         assert_eq(r, out)
     "#;
 
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, pub_names, wit_names).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -109,7 +113,8 @@ fn test_plonkish_wrong_comparison_rejected() {
 #[test]
 fn test_plonkish_missing_input_error() {
     let program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit("assert_eq(x, y)", &[], &["x", "y"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>("assert_eq(x, y)", &[], &["x", "y"])
+            .unwrap();
 
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -178,7 +183,7 @@ fn test_plonkish_is_eq_wrong_result_rejected() {
     // x == y where x=5, y=10 but we claim result=1 (forged equality)
     let source = "let eq = x == y\nassert_eq(eq, expected)";
     let program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["x", "y"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["x", "y"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -199,7 +204,8 @@ fn test_plonkish_is_eq_wrong_result_rejected() {
 #[test]
 fn test_plonkish_wrong_poseidon_rejected() {
     let source = "assert_eq(poseidon(l, r), out)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["l", "r"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["l", "r"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 

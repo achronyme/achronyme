@@ -11,9 +11,12 @@ fn test_plonkish_ir_const_fold() {
     inputs.insert("out".to_string(), FieldElement::from_u64(15));
     inputs.insert("x".to_string(), FieldElement::from_u64(10));
 
-    let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit("assert_eq(x + 2 + 3, out)", &["out"], &["x"])
-            .unwrap();
+    let mut program = ir_forge::test_utils::lower_circuit::<Bn254Fr>(
+        "assert_eq(x + 2 + 3, out)",
+        &["out"],
+        &["x"],
+    )
+    .unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
@@ -27,7 +30,8 @@ fn test_plonkish_ir_const_fold() {
 #[test]
 fn test_plonkish_ir_assert_false_fails() {
     let source = "assert(flag)";
-    let mut program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["flag"]).unwrap();
+    let mut program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &[], &["flag"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -51,7 +55,7 @@ fn test_plonkish_ir_is_eq_soundness() {
     // x=5, y=10 but claim eq=1 → should be rejected
     let source = "let eq = x == y\nassert_eq(eq, expected)";
     let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["x", "y"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["x", "y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -77,7 +81,7 @@ fn test_plonkish_ir_is_neq_soundness() {
     // x=7, y=7 but claim neq=1 → should be rejected
     let source = "let neq = x != y\nassert_eq(neq, expected)";
     let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["x", "y"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["x", "y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -103,7 +107,7 @@ fn test_plonkish_ir_is_lt_soundness() {
     // a=10, b=3 but claim lt=1 → should be rejected
     let source = "let lt = a < b\nassert_eq(lt, expected)";
     let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -128,7 +132,7 @@ fn test_plonkish_ir_is_lt_soundness() {
 fn test_plonkish_ir_and_non_boolean_fails() {
     let source = "let r = a && b\nassert_eq(r, expected)";
     let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -153,7 +157,7 @@ fn test_plonkish_ir_and_non_boolean_fails() {
 fn test_plonkish_ir_or_non_boolean_fails() {
     let source = "let r = a || b\nassert_eq(r, expected)";
     let mut program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut inputs = HashMap::new();
@@ -184,7 +188,8 @@ fn test_plonkish_ir_division_malicious_witness() {
     inputs.insert("b".to_string(), FieldElement::from_u64(7));
     inputs.insert("out".to_string(), FieldElement::from_u64(99)); // WRONG
 
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["a", "b"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     let result = compiler.compile_ir_with_witness(&program, &inputs);
     assert!(

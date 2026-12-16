@@ -48,8 +48,8 @@ pub use api::{LysisInstantiateError, LysisSinkBundle};
 pub(super) use sink::{ExtendedSink, InstrSink};
 
 /// Maximum iterations allowed during instantiation (loop unrolling).
-/// This mirrors `MAX_UNROLL_ITERATIONS` in IrLowering but applies to capture-bound
-/// loops that are only resolved at instantiation time.
+/// The instantiate-time counterpart of the compile-time unroll cap: it
+/// applies to capture-bound loops that are only resolved at instantiation time.
 pub(super) const MAX_INSTANTIATE_ITERATIONS: u64 = 1_000_000;
 
 /// Bitwise binary operation type (used internally by emit_bitwise_binop).

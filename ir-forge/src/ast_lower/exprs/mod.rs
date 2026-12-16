@@ -14,7 +14,7 @@
 //! - [`for_loop`] — `compile_for_expr` plus its eager-unroll variants
 //!   and the carry-set detection helpers.
 //! - [`inline`] — user-fn inlining (`compile_user_fn_call`,
-//!   `bind_array_fn_param`).
+//!   `prepare_fn_args`).
 //! - [`ops`] — binary, unary, and constant-extraction helpers
 //!   (`compile_binop`, `compile_arith_binop`, `compile_comparison`,
 //!   `compile_bool_binop`, `compile_pow`, `compile_unary`,
@@ -112,7 +112,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 ..
             } => self.compile_index(object, index, span),
 
-            // --- Rejections (same as IrLowering, with better messages) ---
+            // --- Rejections ---
             Expr::While { span, .. } | Expr::Forever { span, .. } => {
                 Err(ProveIrError::UnboundedLoop {
                     span: to_span(span),

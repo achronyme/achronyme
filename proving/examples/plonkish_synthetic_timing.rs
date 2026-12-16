@@ -61,7 +61,7 @@ fn main() {
 
 fn build_compiler(chain_len: usize) -> PlonkishCompiler {
     let source = synthetic_source(chain_len);
-    let mut program = ir::IrLowering::<Bn254Fr>::lower_self_contained(&source)
+    let mut program = ir_forge::test_utils::lower_self_contained::<Bn254Fr>(&source)
         .expect("synthetic source must lower")
         .2;
     ir::passes::optimize(&mut program);

@@ -79,6 +79,7 @@ rand = { version = "0.8", optional = true }
 
 [dev-dependencies]
 base64 = "0.22"
+ir-forge = { path = "../ir-forge", features = ["test-support"] }
 tempfile = "3"
 
 [[example]]

@@ -21,4 +21,5 @@ rayon = "1.10"
 akronc = { path = "../akronc" }
 zkc = { path = "../zkc" }
 ir = { path = "../ir" }
+ir-forge = { path = "../ir-forge", features = ["test-support"] }
 tempfile = "3"

@@ -13,12 +13,17 @@ use super::EvalError;
 
 /// ```
 /// use std::collections::HashMap;
-/// use ir::IrLowering;
 /// use ir::eval::evaluate;
-/// use memory::FieldElement;
+/// use ir_forge::ProveIrCompiler;
+/// use memory::{Bn254Fr, FieldElement};
 ///
-/// let prog: ir::types::IrProgram =
-///     IrLowering::lower_circuit("assert_eq(x, y)", &["x"], &["y"]).unwrap();
+/// let prog: ir::types::IrProgram = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+///     "circuit c(x: Public, y: Witness) { assert_eq(x, y) }",
+///     None,
+/// )
+/// .unwrap()
+/// .instantiate_lysis(&HashMap::new())
+/// .unwrap();
 /// let mut inputs = HashMap::new();
 /// inputs.insert("x".to_string(), FieldElement::from_u64(42));
 /// inputs.insert("y".to_string(), FieldElement::from_u64(42));

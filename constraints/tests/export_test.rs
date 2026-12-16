@@ -77,14 +77,13 @@ fn test_r1cs_and_wtns_consistent_wire_count() {
 /// Integration test: compile through the full pipeline and verify export.
 #[test]
 fn test_e2e_pipeline_export() {
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
     use std::collections::HashMap;
     use zkc::r1cs_backend::R1CSCompiler;
     use zkc::witness::WitnessGenerator;
 
     let source = "assert_eq(a * b, out)";
-    let program: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program: ir::types::IrProgram = lower_circuit(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();
@@ -160,14 +159,13 @@ fn test_snarkjs_groth16_full() {
         return;
     }
 
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
     use std::collections::HashMap;
     use zkc::r1cs_backend::R1CSCompiler;
     use zkc::witness::WitnessGenerator;
 
     let source = "assert_eq(a * b, out)";
-    let program: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program: ir::types::IrProgram = lower_circuit(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();
@@ -265,13 +263,12 @@ fn test_snarkjs_groth16_full() {
 /// Integration test: compile a circuit through the Plonkish pipeline and export to JSON.
 #[test]
 fn test_plonkish_json_export_roundtrip() {
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
     use std::collections::HashMap;
     use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 
     let source = "assert_eq(a * b, out)";
-    let program: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program: ir::types::IrProgram = lower_circuit(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = PlonkishCompiler::new();
     compiler.compile_ir(&program).unwrap();
@@ -305,14 +302,13 @@ fn test_snarkjs_r1cs_info() {
         return;
     }
 
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
     use std::collections::HashMap;
     use zkc::r1cs_backend::R1CSCompiler;
     use zkc::witness::WitnessGenerator;
 
     let source = "assert_eq(a * b, out)";
-    let program: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program: ir::types::IrProgram = lower_circuit(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();

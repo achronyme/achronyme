@@ -1,6 +1,6 @@
 use constraints::{write_r1cs, write_wtns};
 use ir::passes::bool_prop::compute_proven_boolean;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_self_contained;
 use memory::field::PrimeId;
 use zkc::r1cs_backend::R1CSCompiler;
 
@@ -15,8 +15,7 @@ fn merkle_depth2_export_roundtrip() {
     let inputs = merkle_inputs(root, leaves[0], &sibs, &dirs);
 
     let source = merkle_source(2);
-    let (_, _, mut program) =
-        IrLowering::lower_self_contained(&source).expect("IR lowering failed");
+    let (_, _, mut program) = lower_self_contained(&source).expect("IR lowering failed");
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 
@@ -52,8 +51,7 @@ fn merkle_depth4_export_roundtrip() {
     let inputs = merkle_inputs(root, leaves[7], &sibs, &dirs);
 
     let source = merkle_source(4);
-    let (_, _, mut program) =
-        IrLowering::lower_self_contained(&source).expect("IR lowering failed");
+    let (_, _, mut program) = lower_self_contained(&source).expect("IR lowering failed");
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 

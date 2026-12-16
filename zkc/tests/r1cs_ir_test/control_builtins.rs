@@ -29,7 +29,7 @@ fn ir_for_loop() {
     ir_pipeline_verify(
         &[("out", 15)],
         &[("x", 5)],
-        "let acc = x\nfor i in 0..2 {\nlet acc = acc + x\n}\nassert_eq(acc, out)",
+        "mut acc = x\nfor i in 0..2 {\nacc = acc + x\n}\nassert_eq(acc, out)",
     );
 }
 
@@ -110,7 +110,7 @@ fn ir_optimized_poseidon() {
     let wit_names: Vec<&str> = vec!["l", "r"];
     let source = "assert_eq(poseidon(l, r), out)";
 
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();

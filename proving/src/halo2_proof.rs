@@ -511,7 +511,7 @@ mod tests {
     use halo2_proofs::transcript::{
         Blake2bRead, Blake2bWrite, Challenge255, TranscriptReadBuffer, TranscriptWriterBuffer,
     };
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
     use memory::Bn254Fr;
     use std::collections::HashMap;
     use zkc::plonkish_backend::PlonkishWitnessGenerator;
@@ -522,7 +522,7 @@ mod tests {
         wits: &[&str],
         inputs: &[(&str, u64)],
     ) -> PlonkishCompiler<Bn254Fr> {
-        let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, pubs, wits).unwrap();
+        let mut program = lower_circuit::<Bn254Fr>(source, pubs, wits).unwrap();
         ir::passes::optimize(&mut program);
         let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
         compiler.compile_ir(&program).unwrap();

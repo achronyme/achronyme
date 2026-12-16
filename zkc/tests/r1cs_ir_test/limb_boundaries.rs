@@ -115,7 +115,7 @@ fn ir_is_le_limb_boundary_equal_2_192() {
 
 /// Helper: compile with optimization, verify the folded result.
 fn const_fold_verify(source: &str) {
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &[]).unwrap();
+    let mut program = lower_circuit::<Bn254Fr>(source, &[], &[]).unwrap();
     ir::passes::optimize(&mut program);
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -171,7 +171,7 @@ fn ir_is_lt_const_fold_above_max_range_not_unsoundly_folded() {
         "assert(21888242871839275222246405745257275088548364400416034343698204186575808495615 < 21888242871839275222246405745257275088548364400416034343698204186575808495616)",
         "assert(21888242871839275222246405745257275088548364400416034343698204186575808495616 <= 21888242871839275222246405745257275088548364400416034343698204186575808495616)",
     ] {
-        let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &[]).unwrap();
+        let mut program = lower_circuit::<Bn254Fr>(source, &[], &[]).unwrap();
         ir::passes::optimize(&mut program);
         let mut compiler = R1CSCompiler::<Bn254Fr>::new();
         compiler.compile_ir(&program).unwrap();
@@ -188,7 +188,7 @@ fn ir_is_lt_const_fold_above_max_range_not_unsoundly_folded() {
 fn ir_is_lt_const_fold_limb_2_64_false() {
     // 2^64 ≮ 2^64 - 1 → const_fold produces false → assert(false) → verification fails
     let source = "assert(18446744073709551616 < 18446744073709551615)";
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &[]).unwrap();
+    let mut program = lower_circuit::<Bn254Fr>(source, &[], &[]).unwrap();
     ir::passes::optimize(&mut program);
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();

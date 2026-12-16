@@ -1,6 +1,6 @@
 pub use std::collections::HashMap;
 
-pub use ir::IrLowering;
+pub use ir_forge::test_utils::{lower_circuit, lower_self_contained};
 pub use memory::{Bn254Fr, FieldElement};
 pub use zkc::r1cs_backend::R1CSCompiler;
 pub use zkc::witness::WitnessGenerator;
@@ -27,7 +27,7 @@ pub(crate) fn ir_pipeline_verify_fe(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut ir_compiler = R1CSCompiler::<Bn254Fr>::new();
     ir_compiler.compile_ir(&program).unwrap();
@@ -58,7 +58,7 @@ pub(crate) fn ir_only_verify_fe(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -87,7 +87,7 @@ pub(crate) fn ir_pipeline_optimized_verify(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     ir::passes::optimize(&mut program);
 
@@ -112,7 +112,7 @@ pub(crate) fn ir_pipeline_optimized_verify(
 
 /// Self-contained pipeline helper.
 pub(crate) fn ir_self_contained_verify(inputs: &[(&str, FieldElement)], source: &str) {
-    let (_, _, program) = IrLowering::lower_self_contained(source).unwrap();
+    let (_, _, program) = lower_self_contained(source).unwrap();
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 

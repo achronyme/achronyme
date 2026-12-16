@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use constraints::poseidon::{poseidon_hash, PoseidonParams};
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::{Bn254Fr, FieldElement};
 use zkc::r1cs_backend::R1CSCompiler;
 use zkc::witness::{WitnessError, WitnessGenerator};
@@ -10,7 +10,7 @@ use zkc::witness::{WitnessError, WitnessGenerator};
 fn compile_and_verify(public: &[(&str, u64)], witness: &[(&str, u64)], source: &str) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
@@ -36,7 +36,7 @@ fn compile_and_verify_fe(
 ) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness.iter().map(|(n, _)| *n).collect();
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
@@ -76,12 +76,8 @@ fn test_simple_multiply_witness() {
 #[test]
 fn test_addition_no_ops() {
     // Circuit: 3*a + 2*b = out → all linear, 0 witness ops
-    let program = IrLowering::<Bn254Fr>::lower_circuit(
-        "assert_eq(3 * a + 2 * b, out)",
-        &["out"],
-        &["a", "b"],
-    )
-    .unwrap();
+    let program =
+        lower_circuit::<Bn254Fr>("assert_eq(3 * a + 2 * b, out)", &["out"], &["a", "b"]).unwrap();
 
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
@@ -282,9 +278,7 @@ fn test_for_loop_unrolled_witness() {
 
 #[test]
 fn test_missing_input_error() {
-    let program =
-        IrLowering::<Bn254Fr>::lower_circuit("assert_eq(a * b, out)", &["out"], &["a", "b"])
-            .unwrap();
+    let program = lower_circuit::<Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"]).unwrap();
 
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
@@ -311,13 +305,13 @@ fn test_missing_input_error() {
 #[test]
 fn test_witness_ops_count() {
     // a * b → 1 Multiply op
-    let program = IrLowering::<Bn254Fr>::lower_circuit("a * b", &[], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("a * b", &[], &["a", "b"]).unwrap();
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
     assert_eq!(rc.witness_ops.len(), 1);
 
     // a / b → 1 Inverse + 1 Multiply = 2 ops
-    let program = IrLowering::<Bn254Fr>::lower_circuit("a / b", &[], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("a / b", &[], &["a", "b"]).unwrap();
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).unwrap();
     assert_eq!(rc.witness_ops.len(), 2);
@@ -332,8 +326,7 @@ fn test_witness_ops_count() {
 fn skip_eval_validation_produces_identical_witness() {
     // Exercises a Multiply witness op plus an Inverse via the division.
     let program =
-        IrLowering::<Bn254Fr>::lower_circuit("assert_eq(a * b, c / d)", &["c", "d"], &["a", "b"])
-            .unwrap();
+        lower_circuit::<Bn254Fr>("assert_eq(a * b, c / d)", &["c", "d"], &["a", "b"]).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert("a".to_string(), FieldElement::from_u64(6));
@@ -362,9 +355,7 @@ fn skip_eval_validation_produces_identical_witness() {
 
 #[test]
 fn skip_eval_validation_missing_input_errors_without_panic() {
-    let program =
-        IrLowering::<Bn254Fr>::lower_circuit("assert_eq(a * b, out)", &["out"], &["a", "b"])
-            .unwrap();
+    let program = lower_circuit::<Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"]).unwrap();
 
     // `b` is absent — with early validation skipped, the witness fill must
     // return an error rather than panic on the missing key.
@@ -383,8 +374,7 @@ fn skip_eval_validation_violating_input_caught_by_verify() {
     // With early validation skipped, a constraint-violating witness is no
     // longer rejected up front. The downstream `cs.verify` is the safety net
     // that callers rely on when they set the skip flag (e.g. `prove_r1cs`).
-    let program =
-        IrLowering::<Bn254Fr>::lower_circuit("assert_eq(a * b, c)", &["c"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("assert_eq(a * b, c)", &["c"], &["a", "b"]).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert("a".to_string(), FieldElement::from_u64(6));
@@ -407,7 +397,7 @@ fn split_fill_matches_fused_compile_and_witness() {
     // it can drop the IR program in between. The split path must produce a
     // witness bit-identical to the fused entry point.
     let source = "assert_eq(a * b + a, c)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["c"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["c"], &["a", "b"]).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert("a".to_string(), FieldElement::from_u64(6));
@@ -434,7 +424,7 @@ fn split_flow_survives_optimize_and_substitution_fixup() {
     // Production prove order: emit, shed emission state, fill, optimize,
     // re-derive substituted wires, verify.
     let source = "assert_eq(a * b + a, c)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["c"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["c"], &["a", "b"]).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert("a".to_string(), FieldElement::from_u64(3));

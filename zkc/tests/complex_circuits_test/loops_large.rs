@@ -8,10 +8,10 @@ fn nested_for_accumulation() {
     // = (1*1 + 1*2 + 1*3) + (2*1 + 2*2 + 2*3) + (3*1 + 3*2 + 3*3)
     // = 6 + 12 + 18 = 36
     let source = r#"
-let acc = 0
+mut acc = 0
 for i in 0..3 {
     for j in 0..3 {
-        let acc = acc + (i + 1) * (j + 1)
+        acc = acc + (i + 1) * (j + 1)
     }
 }
 assert_eq(acc, out)
@@ -25,11 +25,11 @@ fn triple_nested_for() {
     // 2×3×4 = count iterations
     // sum = sum of 1 for each iteration = 24
     let source = r#"
-let acc = 0
+mut acc = 0
 for i in 0..2 {
     for j in 0..3 {
         for k in 0..4 {
-            let acc = acc + 1
+            acc = acc + 1
         }
     }
 }

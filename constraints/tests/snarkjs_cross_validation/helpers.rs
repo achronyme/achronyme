@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use constraints::{write_r1cs, write_wtns};
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::field::PrimeId;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
@@ -78,8 +78,7 @@ pub(super) fn cross_validate(
     inputs: &HashMap<String, FieldElement>,
 ) -> CrossValidationResult {
     // 1. Compile with Achronyme
-    let program =
-        IrLowering::lower_circuit(source, public_names, witness_names).expect("IR lowering failed");
+    let program = lower_circuit(source, public_names, witness_names).expect("IR lowering failed");
     let mut compiler = R1CSCompiler::new();
     compiler
         .compile_ir(&program)

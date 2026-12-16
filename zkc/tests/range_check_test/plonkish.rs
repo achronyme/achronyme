@@ -9,7 +9,7 @@ fn test_plonkish_range_check_valid_lookup() {
     let source = r#"
         range_check(x, 4)
     "#;
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
 
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -28,7 +28,7 @@ fn test_plonkish_range_check_invalid_lookup() {
     let source = r#"
         range_check(x, 4)
     "#;
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
 
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -48,7 +48,7 @@ fn test_plonkish_range_check_cost_one_row() {
     let source = r#"
         range_check(x, 8)
     "#;
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
 
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -67,7 +67,7 @@ fn test_plonkish_range_check_cost_one_row() {
 #[test]
 fn test_plonkish_range_check_1bit_zero() {
     // bits=1: value=0 should pass
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 1)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 1)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -82,7 +82,7 @@ fn test_plonkish_range_check_1bit_zero() {
 #[test]
 fn test_plonkish_range_check_1bit_one() {
     // bits=1: value=1 should pass
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 1)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 1)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -97,7 +97,7 @@ fn test_plonkish_range_check_1bit_one() {
 #[test]
 fn test_plonkish_range_check_1bit_invalid() {
     // bits=1: value=2 should fail
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 1)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 1)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -115,7 +115,7 @@ fn test_plonkish_range_check_1bit_invalid() {
 #[test]
 fn test_plonkish_range_check_boundary_exact_max() {
     // bits=8: value=255 (2^8 - 1) should pass
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 8)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 8)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -130,7 +130,7 @@ fn test_plonkish_range_check_boundary_exact_max() {
 #[test]
 fn test_plonkish_range_check_0bit_zero() {
     // bits=0: only value=0 should pass
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 0)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 0)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -145,7 +145,7 @@ fn test_plonkish_range_check_0bit_zero() {
 #[test]
 fn test_plonkish_range_check_0bit_invalid() {
     // bits=0: value=1 should fail
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 0)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 0)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -164,7 +164,7 @@ fn test_plonkish_range_check_0bit_invalid() {
 fn test_plonkish_range_check_253bit_rejected() {
     // Plonkish uses lookup tables: bits=253 exceeds the max table size (2^16).
     // The compiler must reject this with an error, not panic.
-    let program = IrLowering::<Bn254Fr>::lower_circuit("range_check(x, 253)", &[], &["x"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 253)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     let result = compiler.compile_ir(&program);
     assert!(
@@ -182,8 +182,8 @@ fn test_plonkish_vs_r1cs_8bit() {
     let source = r#"
         range_check(x, 8)
     "#;
-    let program_r1cs = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
-    let program_plonk = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program_r1cs = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
+    let program_plonk = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
 
     let mut r1cs = R1CSCompiler::<Bn254Fr>::new();
     r1cs.compile_ir(&program_r1cs).unwrap();
@@ -209,8 +209,8 @@ fn test_plonkish_vs_r1cs_16bit() {
     let source = r#"
         range_check(x, 16)
     "#;
-    let program_r1cs = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
-    let program_plonk = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program_r1cs = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
+    let program_plonk = lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
 
     let mut r1cs = R1CSCompiler::<Bn254Fr>::new();
     r1cs.compile_ir(&program_r1cs).unwrap();

@@ -31,7 +31,7 @@ sha2 = { version = "0.10", optional = true }
 # the frozen-baseline pins in `zkc/tests/frozen_baseline.rs` +
 # `circom/tests/cross_path_baseline.rs` (Phase 2.B/2.C). Mirrors the
 # `ir-forge::test-support` pattern.
-test-support = ["dep:sha2"]
+test-support = ["dep:sha2", "ir-forge/test-support"]
 
 [dev-dependencies]
 proptest = "1"

@@ -1,11 +1,11 @@
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
 
 #[test]
 fn test_r1cs_integration_simple_multiply() {
     // Circuit: prove a * b == c
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         "let product = a * b; assert_eq(product, c)",
         &["c"],
         &["a", "b"],
@@ -42,7 +42,7 @@ fn test_r1cs_integration_simple_multiply() {
 #[test]
 fn test_r1cs_integration_quadratic() {
     // Circuit: prove x^2 + x + 5 == out
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         "let result = x ^ 2 + x + 5; assert_eq(result, out)",
         &["out"],
         &["x"],
@@ -77,8 +77,7 @@ fn test_r1cs_integration_quadratic() {
 #[test]
 fn test_r1cs_integration_scalar_operations() {
     // Circuit: prove 3*a + 2*b == out (0 mul constraints, 1 assert_eq)
-    let program =
-        IrLowering::lower_circuit("assert_eq(3 * a + 2 * b, out)", &["out"], &["a", "b"]).unwrap();
+    let program = lower_circuit("assert_eq(3 * a + 2 * b, out)", &["out"], &["a", "b"]).unwrap();
 
     let mut rc = R1CSCompiler::new();
     rc.compile_ir(&program).unwrap();
@@ -99,7 +98,7 @@ fn test_r1cs_integration_scalar_operations() {
 #[test]
 fn test_r1cs_integration_let_chain() {
     // Circuit: let x2 = x * x; let x3 = x2 * x; assert_eq(x3, out)
-    let program = IrLowering::lower_circuit(
+    let program = lower_circuit(
         "let x2 = x * x; let x3 = x2 * x; assert_eq(x3, out)",
         &["out"],
         &["x"],

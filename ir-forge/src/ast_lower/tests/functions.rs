@@ -115,3 +115,26 @@ fn fn_hash_pair_circuit() {
         .iter()
         .any(|n| matches!(n, CircuitNode::AssertEq { .. })));
 }
+
+#[test]
+fn fn_call_as_own_argument_is_not_recursion() {
+    // `f(f(x))` inlines `f` twice in sequence. The inner call is compiled
+    // in the caller's context, before the outer call's body is entered,
+    // so the recursion guard must not fire.
+    let ir = compile_circuit(
+        "public out\nwitness a\nwitness b\nwitness c\n\
+         fn hash_pair(x, y) { poseidon(x, y) }\n\
+         fn hash_triple(x, y, z) { hash_pair(hash_pair(x, y), z) }\n\
+         assert_eq(hash_triple(a, b, c), out)",
+    )
+    .unwrap();
+    assert!(ir
+        .body
+        .iter()
+        .any(|n| matches!(n, CircuitNode::AssertEq { .. })));
+
+    // Genuine (mutual) recursion is still rejected.
+    let err = compile_circuit("witness a\nfn f(x) { g(x) }\nfn g(x) { f(x) }\nassert_eq(f(a), a)")
+        .unwrap_err();
+    assert!(matches!(err, ProveIrError::RecursiveFunction { .. }));
+}

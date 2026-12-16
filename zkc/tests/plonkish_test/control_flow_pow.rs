@@ -6,12 +6,14 @@ use super::*;
 
 #[test]
 fn test_plonkish_for_empty_range() {
-    // for i in 0..0 { ... } → 0 iterations, no circuit rows from body
+    // for i in 0..0 { ... } → 0 iterations, no circuit rows from body.
+    // ProveIrCompiler resolves names in the body even when the range is
+    // empty, so the body only references a declared input.
     let mut inputs = HashMap::new();
     inputs.insert("out".to_string(), FieldElement::ZERO);
 
     let source = r#"
-        for i in 0..0 { let step = a * a }
+        for i in 0..0 { let step = out * out }
         assert_eq(0, out)
     "#;
     compile_source(source, &["out"], &[], &inputs);
@@ -24,9 +26,9 @@ fn test_plonkish_for_accumulation() {
     inputs.insert("out".to_string(), FieldElement::from_u64(6));
 
     let source = r#"
-        let acc = 0
+        mut acc = 0
         for i in 1..4 {
-            let acc = acc + i
+            acc = acc + i
         }
         assert_eq(acc, out)
     "#;

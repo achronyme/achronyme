@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn test_plonkish_compile_number() {
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit("42", &[], &[]).unwrap();
+    let program = ir_forge::test_utils::lower_circuit::<Bn254Fr>("42", &[], &[]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
     assert_eq!(compiler.num_circuit_rows(), 0);
@@ -14,11 +14,11 @@ fn test_plonkish_compile_number() {
 
 #[test]
 fn test_plonkish_bool_literals() {
-    let prog_t = ir::IrLowering::<Bn254Fr>::lower_circuit("true", &[], &[]).unwrap();
+    let prog_t = ir_forge::test_utils::lower_circuit::<Bn254Fr>("true", &[], &[]).unwrap();
     let mut comp_t = PlonkishCompiler::new();
     comp_t.compile_ir(&prog_t).unwrap();
 
-    let prog_f = ir::IrLowering::<Bn254Fr>::lower_circuit("false", &[], &[]).unwrap();
+    let prog_f = ir_forge::test_utils::lower_circuit::<Bn254Fr>("false", &[], &[]).unwrap();
     let mut comp_f = PlonkishCompiler::new();
     comp_f.compile_ir(&prog_f).unwrap();
 }

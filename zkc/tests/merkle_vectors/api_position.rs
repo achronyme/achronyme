@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use zkc::r1cs_backend::R1CSCompiler;
 use zkc::witness::WitnessGenerator;
 
@@ -22,8 +22,7 @@ let r1 = mux(d1, h0, s1)\n\
 let h1 = poseidon(l1, r1)\n\
 assert_eq(h1, root)";
 
-    let program =
-        IrLowering::lower_circuit(source, &["root"], &["leaf", "s0", "s1", "d0", "d1"]).unwrap();
+    let program = lower_circuit(source, &["root"], &["leaf", "s0", "s1", "d0", "d1"]).unwrap();
 
     let mut inputs = HashMap::new();
     inputs.insert("root".into(), root);

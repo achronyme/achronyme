@@ -1,5 +1,5 @@
-use ir::IrError;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
+use ir_forge::ProveIrError;
 use zkc::error::R1CSError;
 use zkc::r1cs_backend::R1CSCompiler;
 
@@ -7,7 +7,7 @@ use zkc::r1cs_backend::R1CSCompiler;
 /// Returns the R1CSCompiler so tests can inspect constraint counts etc.
 fn ir_compile(source: &str, public: &[&str], witness: &[&str]) -> Result<R1CSCompiler, String> {
     let mut prog: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, public, witness).map_err(|e| format!("IR: {e}"))?;
+        lower_circuit(source, public, witness).map_err(|e| format!("IR: {e}"))?;
     ir::passes::optimize(&mut prog);
     let mut rc = R1CSCompiler::new();
     rc.compile_ir(&prog).map_err(|e| format!("R1CS: {e}"))?;
@@ -34,8 +34,11 @@ fn test_r1cs_compile_identifier() {
 
 #[test]
 fn test_r1cs_reject_string() {
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("\"hello\"", &[], &[]).unwrap_err();
-    assert!(matches!(err, IrError::TypeNotConstrainable(..)));
+    let err = lower_circuit::<memory::Bn254Fr>("\"hello\"", &[], &[]).unwrap_err();
+    assert!(matches!(
+        err.prove_ir_error(),
+        Some(ProveIrError::TypeNotConstrainable { .. })
+    ));
 }
 
 #[test]
@@ -47,14 +50,17 @@ fn test_r1cs_bool_literals() {
 
 #[test]
 fn test_r1cs_reject_nil() {
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("nil", &[], &[]).unwrap_err();
-    assert!(matches!(err, IrError::TypeNotConstrainable(..)));
+    let err = lower_circuit::<memory::Bn254Fr>("nil", &[], &[]).unwrap_err();
+    assert!(matches!(
+        err.prove_ir_error(),
+        Some(ProveIrError::TypeNotConstrainable { .. })
+    ));
 }
 
 #[test]
 fn test_r1cs_reject_decimal() {
     // Decimals are now rejected at the grammar level (parse error)
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("3.14", &[], &[]);
+    let err = lower_circuit::<memory::Bn254Fr>("3.14", &[], &[]);
     assert!(err.is_err(), "Decimal literals should be rejected");
 }
 
@@ -129,8 +135,11 @@ fn test_r1cs_pow_literal() {
 
 #[test]
 fn test_r1cs_pow_variable_rejected() {
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("x ^ n", &[], &["x", "n"]).unwrap_err();
-    assert!(matches!(err, IrError::UnsupportedOperation(..)));
+    let err = lower_circuit::<memory::Bn254Fr>("x ^ n", &[], &["x", "n"]).unwrap_err();
+    assert!(matches!(
+        err.prove_ir_error(),
+        Some(ProveIrError::UnsupportedOperation { .. })
+    ));
 }
 
 #[test]
@@ -178,15 +187,28 @@ fn test_r1cs_assert_eq_one_constraint() {
 }
 
 #[test]
-fn test_r1cs_reject_mut() {
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("mut x = 5", &[], &[]).unwrap_err();
-    assert!(matches!(err, IrError::UnsupportedOperation(..)));
+fn test_r1cs_mut_is_ssa_rebinding() {
+    // The removed legacy lowering rejected `mut`. ProveIrCompiler supports it by
+    // desugaring reassignment to SSA rebinding, so the declaration compiles
+    // and a reassigned value is what later reads observe.
+    lower_circuit::<memory::Bn254Fr>("mut x = 5", &[], &[]).unwrap();
+    let rc = ir_compile("mut x = a\nx = x + 1\nassert_eq(x, out)", &["out"], &["a"]).unwrap();
+    assert_eq!(rc.cs.num_constraints(), 1);
+    // Assignment to a non-`mut` binding is still rejected.
+    let err = lower_circuit::<memory::Bn254Fr>("let x = 5\nx = 6", &[], &[]).unwrap_err();
+    assert!(matches!(
+        err.prove_ir_error(),
+        Some(ProveIrError::UnsupportedOperation { .. })
+    ));
 }
 
 #[test]
 fn test_r1cs_reject_print() {
-    let err = IrLowering::<memory::Bn254Fr>::lower_circuit("print(42)", &[], &[]).unwrap_err();
-    assert!(matches!(err, IrError::UnsupportedOperation(..)));
+    let err = lower_circuit::<memory::Bn254Fr>("print(42)", &[], &[]).unwrap_err();
+    assert!(matches!(
+        err.prove_ir_error(),
+        Some(ProveIrError::UnsupportedOperation { .. })
+    ));
 }
 
 // ============================================================================
@@ -195,23 +217,23 @@ fn test_r1cs_reject_print() {
 
 #[test]
 fn test_r1cs_and_expr() {
-    // a && b: 2 boolean + 1 mul + 1 assert_eq = 4
+    // a && b: 2 × RangeCheck(_, 1) (2 constraints each) + 1 mul + 1 assert_eq = 6
     let rc = ir_compile("assert_eq(a && b, out)", &["out"], &["a", "b"]).unwrap();
-    assert_eq!(rc.cs.num_constraints(), 4);
+    assert_eq!(rc.cs.num_constraints(), 6);
 }
 
 #[test]
 fn test_r1cs_or_expr() {
-    // a || b: 2 boolean + 1 mul + 1 assert_eq = 4
+    // a || b: 2 × RangeCheck(_, 1) (2 constraints each) + 1 mul + 1 assert_eq = 6
     let rc = ir_compile("assert_eq(a || b, out)", &["out"], &["a", "b"]).unwrap();
-    assert_eq!(rc.cs.num_constraints(), 4);
+    assert_eq!(rc.cs.num_constraints(), 6);
 }
 
 #[test]
 fn test_r1cs_not_expr() {
-    // !x: 1 boolean + 1 assert_eq = 2
+    // !x: RangeCheck(x, 1) (2 constraints) + 1 assert_eq = 3
     let rc = ir_compile("assert_eq(!x, out)", &["out"], &["x"]).unwrap();
-    assert_eq!(rc.cs.num_constraints(), 2);
+    assert_eq!(rc.cs.num_constraints(), 3);
 }
 
 #[test]

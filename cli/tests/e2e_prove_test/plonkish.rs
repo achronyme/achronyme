@@ -76,7 +76,8 @@ witness b
 public c
 assert_eq(a * b, c)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("lower failed");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("lower failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 
@@ -107,7 +108,8 @@ assert_eq(poseidon(a, b), h)
     input_map.insert("b".to_string(), fe(2));
     input_map.insert("h".to_string(), hash);
 
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("lower failed");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("lower failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 
