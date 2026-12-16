@@ -118,8 +118,8 @@ fn requested_effects_and_host_capabilities_ignore_unused_natives() {
     program.native_metadata.insert(
         5,
         ProgramNativeMetadata {
-            effects: EffectSet::IO_NETWORK,
-            capabilities: CapabilitySet::NETWORK_CONNECT,
+            effects: EffectSet::IO_RANDOM,
+            capabilities: CapabilitySet::RANDOM,
             behavior: NativeBehavior::Immediate,
             cancellation: CancellationPolicy::None,
             resource: ResourceEffect::None,

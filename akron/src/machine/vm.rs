@@ -14,7 +14,6 @@ use super::frame::CallFrame;
 use super::interpreter::InterpreterOps;
 use super::limits::RuntimeLimits;
 use super::native::NativeRegistry;
-use super::network_reactor::NetworkReactor;
 use super::prototype::PrototypeRegistry;
 use super::prove::{ProveHandler, VerifyHandler};
 use super::task::TaskScheduler;
@@ -100,10 +99,6 @@ pub struct VM {
     /// VM-owned opaque host resources. Handles are monotonic and never reused.
     pub(crate) resources: ResourceTable,
 
-    /// One readiness reactor per VM; network tasks never require one OS thread
-    /// apiece.
-    pub(crate) network_reactor: NetworkReactor,
-
     /// One bounded timer service per VM, shared by every sleep and deadline.
     pub(crate) timer_reactor: TimerReactor,
 
@@ -152,7 +147,6 @@ impl VM {
             blocking_pool: BlockingPool::new(),
             channel_hub: ChannelHub::default(),
             resources: ResourceTable::default(),
-            network_reactor: NetworkReactor::new(),
             timer_reactor: TimerReactor::new(),
             native_call_depth: 0,
         };

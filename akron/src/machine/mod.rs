@@ -22,7 +22,6 @@ mod limits;
 mod method_call;
 pub mod methods;
 mod native;
-mod network_reactor;
 mod promotion;
 pub mod prototype;
 pub mod prove;

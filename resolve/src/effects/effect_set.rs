@@ -11,7 +11,6 @@ pub const EFFECT_CATALOG: &[(&str, EffectSet)] = &[
     ("task", EffectSet::TASK),
     ("io.console", EffectSet::IO_CONSOLE),
     ("io.file", EffectSet::IO_FILE),
-    ("io.network", EffectSet::IO_NETWORK),
     ("io.clock", EffectSet::IO_CLOCK),
     ("io.random", EffectSet::IO_RANDOM),
     ("prove", EffectSet::PROVE),
@@ -27,8 +26,7 @@ impl EffectSet {
     pub const IO_CONSOLE: Self = Self(1 << 1);
     /// Filesystem input or output.
     pub const IO_FILE: Self = Self(1 << 2);
-    /// Network input or output.
-    pub const IO_NETWORK: Self = Self(1 << 3);
+    // Bit 3 is retired (former network effect) and never reassigned.
     /// Wall or monotonic clock access.
     pub const IO_CLOCK: Self = Self(1 << 4);
     /// Host randomness access.
@@ -43,13 +41,8 @@ impl EffectSet {
     pub const UNKNOWN_HOST: Self = Self(1 << 9);
 
     /// Every concrete host I/O effect.
-    pub const HOST_IO: Self = Self(
-        Self::IO_CONSOLE.0
-            | Self::IO_FILE.0
-            | Self::IO_NETWORK.0
-            | Self::IO_CLOCK.0
-            | Self::IO_RANDOM.0,
-    );
+    pub const HOST_IO: Self =
+        Self(Self::IO_CONSOLE.0 | Self::IO_FILE.0 | Self::IO_CLOCK.0 | Self::IO_RANDOM.0);
 
     /// Effects that are forbidden in proof and circuit bodies.
     pub const FORBIDDEN_IN_CIRCUIT: Self =

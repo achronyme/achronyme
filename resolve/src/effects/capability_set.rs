@@ -14,8 +14,6 @@ pub const CAPABILITY_CATALOG: &[(&str, CapabilitySet)] = &[
     ("console.write", CapabilitySet::CONSOLE_WRITE),
     ("file.read", CapabilitySet::FILE_READ),
     ("file.write", CapabilitySet::FILE_WRITE),
-    ("network.connect", CapabilitySet::NETWORK_CONNECT),
-    ("network.listen", CapabilitySet::NETWORK_LISTEN),
     ("clock", CapabilitySet::CLOCK),
     ("random", CapabilitySet::RANDOM),
     ("host.unknown", CapabilitySet::UNKNOWN_HOST),
@@ -30,10 +28,8 @@ impl CapabilitySet {
     pub const FILE_READ: Self = Self(1 << 2);
     /// Write files through granted paths.
     pub const FILE_WRITE: Self = Self(1 << 3);
-    /// Establish outbound network connections.
-    pub const NETWORK_CONNECT: Self = Self(1 << 4);
-    /// Listen for inbound network connections.
-    pub const NETWORK_LISTEN: Self = Self(1 << 5);
+    // Bits 4 and 5 are retired (former network capabilities) and never
+    // reassigned.
     /// Read host clocks.
     pub const CLOCK: Self = Self(1 << 6);
     /// Read host randomness.
@@ -45,8 +41,6 @@ impl CapabilitySet {
         | Self::CONSOLE_WRITE.0
         | Self::FILE_READ.0
         | Self::FILE_WRITE.0
-        | Self::NETWORK_CONNECT.0
-        | Self::NETWORK_LISTEN.0
         | Self::CLOCK.0
         | Self::RANDOM.0
         | Self::UNKNOWN_HOST.0;
@@ -101,9 +95,6 @@ impl CapabilitySet {
         }
         if self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0) != 0 {
             bits |= EffectSet::IO_FILE.0;
-        }
-        if self.0 & (Self::NETWORK_CONNECT.0 | Self::NETWORK_LISTEN.0) != 0 {
-            bits |= EffectSet::IO_NETWORK.0;
         }
         if self.0 & Self::CLOCK.0 != 0 {
             bits |= EffectSet::IO_CLOCK.0;

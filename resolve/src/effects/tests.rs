@@ -10,18 +10,17 @@ fn effect_display_is_stable_and_ordered() {
 #[test]
 fn capability_effect_mapping_is_complete() {
     let capabilities =
-        CapabilitySet::FILE_READ | CapabilitySet::NETWORK_LISTEN | CapabilitySet::CLOCK;
+        CapabilitySet::FILE_READ | CapabilitySet::CONSOLE_WRITE | CapabilitySet::CLOCK;
     assert_eq!(
         capabilities.required_effects(),
-        EffectSet::IO_FILE | EffectSet::IO_NETWORK | EffectSet::IO_CLOCK
+        EffectSet::IO_FILE | EffectSet::IO_CONSOLE | EffectSet::IO_CLOCK
     );
 }
 
 #[test]
 fn capability_display_is_stable_and_ordered() {
-    let capabilities =
-        CapabilitySet::NETWORK_LISTEN | CapabilitySet::FILE_READ | CapabilitySet::CLOCK;
-    assert_eq!(capabilities.to_string(), "file.read,network.listen,clock");
+    let capabilities = CapabilitySet::RANDOM | CapabilitySet::FILE_READ | CapabilitySet::CLOCK;
+    assert_eq!(capabilities.to_string(), "file.read,clock,random");
     assert_eq!(CapabilitySet::empty().to_string(), "none");
 }
 
@@ -29,6 +28,19 @@ fn capability_display_is_stable_and_ordered() {
 fn unknown_bits_are_rejected() {
     assert!(EffectSet::from_bits(1 << 31).is_none());
     assert!(CapabilitySet::from_bits(1 << 31).is_none());
+}
+
+#[test]
+fn retired_network_bits_and_names_are_rejected() {
+    assert!(EffectSet::from_bits(1 << 3).is_none());
+    assert!(CapabilitySet::from_bits(1 << 4).is_none());
+    assert!(CapabilitySet::from_bits(1 << 5).is_none());
+    assert!(EFFECT_CATALOG.iter().all(|(name, _)| *name != "io.network"));
+    assert!(CAPABILITY_CATALOG
+        .iter()
+        .all(|(name, _)| !name.starts_with("network.")));
+    assert_eq!(ResourceKind::from_byte(1), None);
+    assert_eq!(ResourceKind::from_byte(2), None);
 }
 
 #[test]
@@ -55,12 +67,12 @@ fn metadata_enums_have_stable_roundtrip_encodings() {
     }
     for resource in [
         ResourceEffect::None,
-        ResourceEffect::Creates(ResourceKind::Connection),
+        ResourceEffect::Creates(ResourceKind::Channel),
         ResourceEffect::Consumes(ResourceKind::Task),
         ResourceEffect::Borrows(ResourceKind::File),
         ResourceEffect::CreatesAndBorrows {
-            created: ResourceKind::Connection,
-            borrowed: ResourceKind::Listener,
+            created: ResourceKind::Channel,
+            borrowed: ResourceKind::File,
         },
     ] {
         let (operation, kind) = resource.to_bytes();

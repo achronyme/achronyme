@@ -42,14 +42,6 @@ pub struct Cli {
     #[arg(long = "allow-write", value_name = "DIR", global = true)]
     pub allow_write: Vec<String>,
 
-    /// Grant outbound TCP access to one numeric IP:port (repeatable)
-    #[arg(long = "allow-connect", value_name = "IP:PORT", global = true)]
-    pub allow_connect: Vec<String>,
-
-    /// Grant TCP listen access to one numeric IP:port (repeatable)
-    #[arg(long = "allow-listen", value_name = "IP:PORT", global = true)]
-    pub allow_listen: Vec<String>,
-
     /// Maximum live child tasks, including explicit spawn and implicit await
     #[arg(long, global = true)]
     pub max_tasks: Option<usize>,
@@ -370,5 +362,30 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn network_grant_flags_are_removed_and_file_grants_remain() {
+        for flag in ["--allow-connect", "--allow-listen"] {
+            let error =
+                match Cli::try_parse_from(["ach", flag, "127.0.0.1:9000", "run", "program.ach"]) {
+                    Ok(_) => panic!("{flag} must be rejected"),
+                    Err(error) => error,
+                };
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+
+        let parsed = Cli::try_parse_from([
+            "ach",
+            "--allow-read",
+            "data",
+            "--allow-write",
+            "out",
+            "run",
+            "program.ach",
+        ])
+        .unwrap();
+        assert_eq!(parsed.allow_read, vec!["data"]);
+        assert_eq!(parsed.allow_write, vec!["out"]);
     }
 }

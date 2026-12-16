@@ -77,12 +77,7 @@ impl VM {
 
     pub(crate) fn close_resource_handle(&mut self, handle: u32) {
         if let Some(kind) = self.resources.close(handle) {
-            if matches!(
-                kind,
-                ValueResourceKind::Listener | ValueResourceKind::Connection
-            ) {
-                self.network_reactor.close_silently(handle);
-            } else if kind == ValueResourceKind::Channel {
+            if kind == ValueResourceKind::Channel {
                 self.channel_hub.close(handle);
             }
         }
@@ -91,12 +86,7 @@ impl VM {
     pub(crate) fn close_resources_owned_by(&mut self, owner: Option<u32>) {
         let closed = self.resources.close_owned_by(owner);
         for (handle, kind) in closed {
-            if matches!(
-                kind,
-                ValueResourceKind::Listener | ValueResourceKind::Connection
-            ) {
-                self.network_reactor.close_silently(handle);
-            } else if kind == ValueResourceKind::Channel {
+            if kind == ValueResourceKind::Channel {
                 self.channel_hub.close(handle);
             }
         }
@@ -105,12 +95,7 @@ impl VM {
     pub(crate) fn close_all_resources(&mut self) {
         let closed = self.resources.close_all();
         for (handle, kind) in closed {
-            if matches!(
-                kind,
-                ValueResourceKind::Listener | ValueResourceKind::Connection
-            ) {
-                self.network_reactor.close_silently(handle);
-            } else if kind == ValueResourceKind::Channel {
+            if kind == ValueResourceKind::Channel {
                 self.channel_hub.close(handle);
             }
         }

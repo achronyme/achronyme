@@ -16,7 +16,7 @@ impl ProgramCapabilities {
     pub const FILE_IO: Self = Self(1 << 3);
     pub const VERIFY: Self = Self(1 << 4);
     pub const TASKS: Self = Self(1 << 5);
-    pub const NETWORK_IO: Self = Self(1 << 6);
+    // Bit 6 is retired (former network I/O service) and never reassigned.
     pub const CONSOLE_IO: Self = Self(1 << 7);
     pub const CLOCK: Self = Self(1 << 8);
     pub const RANDOMNESS: Self = Self(1 << 9);
@@ -28,7 +28,6 @@ impl ProgramCapabilities {
         | Self::FILE_IO.0
         | Self::VERIFY.0
         | Self::TASKS.0
-        | Self::NETWORK_IO.0
         | Self::CONSOLE_IO.0
         | Self::CLOCK.0
         | Self::RANDOMNESS.0
@@ -57,9 +56,6 @@ impl ProgramCapabilities {
         }
         if effects.contains(EffectSet::IO_FILE) {
             capabilities |= Self::FILE_IO;
-        }
-        if effects.contains(EffectSet::IO_NETWORK) {
-            capabilities |= Self::NETWORK_IO;
         }
         if effects.contains(EffectSet::IO_CONSOLE) {
             capabilities |= Self::CONSOLE_IO;
@@ -92,9 +88,6 @@ impl ProgramCapabilities {
         }
         if self.contains(Self::FILE_IO) {
             effects |= EffectSet::IO_FILE;
-        }
-        if self.contains(Self::NETWORK_IO) {
-            effects |= EffectSet::IO_NETWORK;
         }
         if self.contains(Self::CONSOLE_IO) {
             effects |= EffectSet::IO_CONSOLE;
@@ -144,7 +137,6 @@ impl std::fmt::Display for ProgramCapabilities {
             (Self::FILE_IO, "file"),
             (Self::VERIFY, "verify"),
             (Self::TASKS, "task"),
-            (Self::NETWORK_IO, "network"),
             (Self::CONSOLE_IO, "console"),
             (Self::CLOCK, "clock"),
             (Self::RANDOMNESS, "random"),
@@ -204,13 +196,6 @@ impl ProgramNativeMetadata {
                 .intersects(CapabilitySet::FILE_READ | CapabilitySet::FILE_WRITE)
         {
             capabilities |= ProgramCapabilities::FILE_IO;
-        }
-        if self.effects.contains(EffectSet::IO_NETWORK)
-            || self
-                .capabilities
-                .intersects(CapabilitySet::NETWORK_CONNECT | CapabilitySet::NETWORK_LISTEN)
-        {
-            capabilities |= ProgramCapabilities::NETWORK_IO;
         }
         if self.effects.contains(EffectSet::IO_CONSOLE)
             || self

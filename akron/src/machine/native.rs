@@ -227,9 +227,6 @@ impl super::vm::VM {
             NativeAsyncOutput::FileResource { handle, file } => {
                 self.resources.activate_file(handle, file)
             }
-            NativeAsyncOutput::Resource { kind, handle } => {
-                self.resources.activate_network(handle, kind)
-            }
         }
     }
 }

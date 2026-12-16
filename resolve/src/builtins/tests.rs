@@ -169,17 +169,15 @@ fn capability_without_matching_effect_is_rejected() {
 
 #[test]
 fn suspending_native_without_task_effect_is_rejected() {
-    let mut native = entry("socket_read", Availability::Vm, true, false);
-    native.effects = EffectSet::IO_NETWORK;
+    let mut native = entry("file_read", Availability::Vm, true, false);
+    native.effects = EffectSet::IO_FILE;
     native.behavior = NativeBehavior::Suspending;
     let mut reg = BuiltinRegistry::new();
     reg.push(native);
 
     assert_eq!(
         reg.audit(),
-        Err(BuiltinAuditError::SuspendingWithoutTask {
-            name: "socket_read"
-        })
+        Err(BuiltinAuditError::SuspendingWithoutTask { name: "file_read" })
     );
 }
 

@@ -90,8 +90,6 @@ pub mod core_impl {
         } else if let Some((kind, _)) = val.as_resource_handle() {
             match kind {
                 memory::ValueResourceKind::File => "File",
-                memory::ValueResourceKind::Listener => "Listener",
-                memory::ValueResourceKind::Connection => "Connection",
                 memory::ValueResourceKind::Channel => "Channel",
             }
         } else if val.is_function() || val.is_closure() {

@@ -67,8 +67,6 @@ fn cancellation_name(cancellation: CancellationPolicy) -> &'static str {
 fn resource_kind_name(kind: ResourceKind) -> &'static str {
     match kind {
         ResourceKind::File => "file",
-        ResourceKind::Listener => "listener",
-        ResourceKind::Connection => "connection",
         ResourceKind::Channel => "channel",
         ResourceKind::Task => "task",
     }

@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -11,7 +10,6 @@ const EXAMPLES: &[&str] = &[
     "bounded_channel.ach",
     "timer_race.ach",
     "owned_file.ach",
-    "tcp_echo.ach",
     "task_outcome.ach",
     "channel_pipeline.ach",
 ];
@@ -111,21 +109,15 @@ fn owned_file_example_executes_inside_an_exact_granted_root() {
 }
 
 #[test]
-fn tcp_example_executes_with_exact_loopback_grants() {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address: SocketAddr = probe.local_addr().unwrap();
-    drop(probe);
-    let value = address.to_string();
-    let output = run_example(
-        "tcp_echo.ach",
-        &format!("{value}\n"),
-        &[
-            "--allow-connect".into(),
-            value.clone(),
-            "--allow-listen".into(),
-            value,
-        ],
-    );
-
-    assert_success(&output, "tcp-echo-ok");
+fn removed_network_grant_flags_are_rejected() {
+    for flag in ["--allow-connect", "--allow-listen"] {
+        let output = run_example(
+            "structured_tasks.ach",
+            "",
+            &[flag.into(), "127.0.0.1:9000".into()],
+        );
+        assert!(!output.status.success(), "`{flag}` must be rejected");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(flag), "{stderr}");
+    }
 }

@@ -1,9 +1,8 @@
 use crate::error::RuntimeError;
 use crate::machine::VM;
 use crate::specs::{CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect};
-use memory::{Value, ValueResourceKind};
+use memory::Value;
 use std::fs::File;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 // The unified signature for ALL extensions (Internal or External)
@@ -26,25 +25,10 @@ pub enum NativeAsyncOutput {
         handle: u32,
         file: File,
     },
-    Resource {
-        kind: ValueResourceKind,
-        handle: u32,
-    },
 }
 
 /// Owned host work safe to execute on the bounded blocking pool.
 pub type NativeJob = Box<dyn FnOnce() -> Result<NativeAsyncOutput, String> + Send + 'static>;
-
-/// A readiness-driven network operation owned by the VM's single reactor.
-#[derive(Debug)]
-pub enum NativeNetworkRequest {
-    Connect { handle: u32, address: SocketAddr },
-    Listen { handle: u32, address: SocketAddr },
-    Accept { listener: u32, connection: u32 },
-    Read { handle: u32, max_bytes: usize },
-    Write { handle: u32, bytes: Vec<u8> },
-    Close { handle: u32 },
-}
 
 /// Bounded in-VM channel operation.
 #[derive(Debug)]
@@ -57,7 +41,6 @@ pub enum NativeChannelRequest {
 /// to worker or reactor threads.
 pub enum NativeAsyncWork {
     Blocking(NativeJob),
-    Network(NativeNetworkRequest),
     Channel(NativeChannelRequest),
     /// Complete only after taking a FIFO turn on the VM ready queue.
     Yield,
@@ -75,13 +58,6 @@ impl NativeAsyncRequest {
     pub fn blocking(job: NativeJob) -> Self {
         Self {
             work: NativeAsyncWork::Blocking(job),
-            created_resources: Vec::new(),
-        }
-    }
-
-    pub fn network(request: NativeNetworkRequest) -> Self {
-        Self {
-            work: NativeAsyncWork::Network(request),
             created_resources: Vec::new(),
         }
     }
