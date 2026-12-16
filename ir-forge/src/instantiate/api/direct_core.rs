@@ -156,6 +156,12 @@ impl DirectInternState {
 
     /// Feed one Plain instruction. The sink-call sequence per form is
     /// pinned (see the module docs).
+    ///
+    /// Force-inlined: the top-level walk funnels every emission through
+    /// `InterningDirectSink::push_inst`, and with the replay as a
+    /// second caller the optimizer otherwise outlines this body,
+    /// costing a call plus an `Instruction<F>` move per emission.
+    #[inline(always)]
     pub(super) fn feed_plain<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &mut S,

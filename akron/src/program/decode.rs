@@ -66,6 +66,7 @@ impl CompiledProgram {
         let main_line_info = read_u32_values(reader, MAX_BYTECODE, "main line table")?;
         let debug_symbols = read_debug_symbols(reader)?;
         let native_metadata = read_native_metadata(reader)?;
+        expect_end_of_image(reader)?;
 
         let program = Self {
             format_version: EXECUTABLE_FORMAT_VERSION,
@@ -92,6 +93,26 @@ impl CompiledProgram {
         };
         program.validate()?;
         Ok(program)
+    }
+}
+
+/// The native metadata table is the final section of an image: any
+/// byte after it means the input is not exactly one ACHB executable
+/// (a corrupted, concatenated or trailer-carrying file), so it is
+/// rejected instead of silently ignored.
+fn expect_end_of_image<R: Read>(reader: &mut R) -> Result<(), LoaderError> {
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                return Err(LoaderError::Format(
+                    "unexpected trailing bytes in ACHB executable".to_string(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 

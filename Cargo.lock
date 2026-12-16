@@ -114,9 +114,7 @@ dependencies = [
  "ir",
  "ir-forge",
  "memory",
- "proptest",
  "resolve",
- "serde_json",
  "tempfile",
  "zkc",
 ]
@@ -1621,7 +1619,6 @@ dependencies = [
  "proptest",
  "resolve",
  "rustc-hash 2.1.2",
- "smallvec",
 ]
 
 [[package]]

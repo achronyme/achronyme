@@ -216,6 +216,14 @@ fn collect_defined<F: FieldBackend>(body: &[DirectOp<F>], out: &mut Vec<SsaVar>)
     }
 }
 
+/// Slot a const-folded symbolic index selects, or `None` when it is
+/// negative or past the end. The index is converted with `try_from`,
+/// never `as`: on a 32-bit target a cast would truncate `1 << 32` to
+/// slot 0 and slip past the bounds check.
+fn slot_at(array_slots: &[SsaVar], idx: i64) -> Option<&SsaVar> {
+    array_slots.get(usize::try_from(idx).ok()?)
+}
+
 impl DirectInternState {
     fn lookup(&self, var: SsaVar) -> Option<NodeId> {
         self.map.get(var.0 as usize).copied().flatten()
@@ -535,14 +543,14 @@ impl DirectInternState {
             self.error = Some(DirectLowerError::SymbolicArrayReadNotEmittable);
             return;
         };
-        if idx < 0 || (idx as usize) >= array_slots.len() {
+        let Some(&slot_var) = slot_at(array_slots, idx) else {
             self.error = Some(DirectLowerError::SymbolicArrayReadIndexOutOfRange {
                 idx,
                 len: array_slots.len(),
             });
             return;
-        }
-        let slot_id = self.resolve_or_synth_slot(sink, array_slots[idx as usize]);
+        };
+        let slot_id = self.resolve_or_synth_slot(sink, slot_var);
         self.bind(result_var, slot_id);
         self.forget_const(result_var);
     }
@@ -562,14 +570,14 @@ impl DirectInternState {
             self.error = Some(DirectLowerError::SymbolicIndexedEffectNotEmittable);
             return;
         };
-        if idx < 0 || (idx as usize) >= array_slots.len() {
+        let Some(&slot_var) = slot_at(array_slots, idx) else {
             self.error = Some(DirectLowerError::SymbolicIndexedEffectIndexOutOfRange {
                 idx,
                 len: array_slots.len(),
             });
             return;
-        }
-        let target_id = self.resolve_or_synth_slot(sink, array_slots[idx as usize]);
+        };
+        let target_id = self.resolve_or_synth_slot(sink, slot_var);
         match kind {
             IndexedEffectKind::Let => {
                 let Some(value) = value_var else {

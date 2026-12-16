@@ -772,6 +772,275 @@ fn malformed_symbolic_ops_are_rejected() {
     assert_error(&body, DirectLowerError::UndefinedSsaVar(v(99)));
 }
 
+/// Indices that only fit an `i64` must be rejected by value. On a
+/// 32-bit target `idx as usize` would truncate `1 << 32` to slot 0 and
+/// pass the bounds check, so the index is converted with `try_from`.
+#[test]
+fn huge_and_negative_symbolic_indices_are_out_of_range() {
+    const LEN: usize = 3;
+    for idx in [1i64 << 32, (1i64 << 32) + 1, i64::MAX] {
+        // Outside a loop the index resolves structurally from its
+        // `Const` node.
+        let body = vec![
+            input(0, "a"),
+            konst(1, idx as u64),
+            read(2, slots(20..23), 1),
+        ];
+        assert_error(
+            &body,
+            DirectLowerError::SymbolicArrayReadIndexOutOfRange { idx, len: LEN },
+        );
+        for kind in [IndexedEffectKind::Let, IndexedEffectKind::WitnessHint] {
+            let body = vec![
+                input(0, "a"),
+                konst(1, idx as u64),
+                effect(kind, slots(20..23), 1, Some(0)),
+            ];
+            assert_error(
+                &body,
+                DirectLowerError::SymbolicIndexedEffectIndexOutOfRange { idx, len: LEN },
+            );
+        }
+        // Inside a loop it resolves through the replay const table.
+        let body = vec![
+            input(0, "a"),
+            loop_unroll(
+                1,
+                0,
+                1,
+                vec![konst(2, idx as u64), read(3, slots(20..23), 2)],
+            ),
+        ];
+        assert_error(
+            &body,
+            DirectLowerError::SymbolicArrayReadIndexOutOfRange { idx, len: LEN },
+        );
+    }
+
+    // `-1` (0 - 1 over the iteration var) on both ops.
+    let minus_one = |op: Ext| {
+        vec![
+            input(0, "a"),
+            loop_unroll(1, 0, 1, vec![konst(2, 1), sub(3, 1, 2), op]),
+        ]
+    };
+    assert_error(
+        &minus_one(read(4, slots(20..23), 3)),
+        DirectLowerError::SymbolicArrayReadIndexOutOfRange { idx: -1, len: LEN },
+    );
+    assert_error(
+        &minus_one(effect(IndexedEffectKind::Let, slots(20..23), 3, Some(0))),
+        DirectLowerError::SymbolicIndexedEffectIndexOutOfRange { idx: -1, len: LEN },
+    );
+}
+
+/// A shift amount past `u32::MAX` shifts everything out (result is
+/// `Const(0)`); it must not wrap to a small in-range shift, which
+/// would emit a `Decompose`.
+#[test]
+fn huge_shift_amounts_shift_everything_out() {
+    for amount in [1i64 << 32, (1i64 << 32) + 3, i64::MAX] {
+        for direction in [ShiftDirection::Left, ShiftDirection::Right] {
+            let body = vec![
+                input(0, "a"),
+                konst(1, amount as u64),
+                shift(2, 0, 1, 8, direction),
+                konst(3, 0),
+                assert_eq_inst(4, 2, 3),
+            ];
+            let program = direct(&body).expect("an oversized shift lowers to zero");
+            assert!(
+                !program
+                    .iter()
+                    .any(|inst| matches!(inst, Instruction::Decompose { .. })),
+                "shift by {amount} must not decompose the operand"
+            );
+            // The result is the very `Const(0)` node `konst(3, 0)`
+            // interns to, so the assertion compares a var with itself.
+            let zero = program
+                .iter()
+                .find_map(|inst| match inst {
+                    Instruction::Const { result, value } if value.is_zero() => Some(*result),
+                    _ => None,
+                })
+                .expect("Const(0) is emitted");
+            assert!(program.iter().any(|inst| matches!(
+                inst,
+                Instruction::AssertEq { lhs, rhs, .. } if *lhs == zero && *rhs == zero
+            )));
+        }
+    }
+}
+
+// ------------------------------------------------------- aborted loops
+
+/// An aborted loop body is dropped without being replayed, and the
+/// sink is back at the top level afterwards.
+#[test]
+fn aborted_loop_body_is_never_interned() {
+    let mut interner = InterningSink::<F>::without_span_tracking();
+    let mut state = DirectInternState::new();
+    let mut next_var = NEXT_VAR;
+    {
+        let mut sink = InterningDirectSink::new(&mut state, &mut interner, &mut next_var, None);
+        drive(&mut sink, &[input(0, "a")]);
+        // Outer loop aborted with a nested loop already folded in.
+        sink.begin_symbolic_loop();
+        drive(
+            &mut sink,
+            &[mul(2, 0, 1), loop_unroll(3, 0, 2, vec![mul(4, 0, 3)])],
+        );
+        // References an undefined var: replaying it would poison the walk.
+        drive(&mut sink, &[add(5, 0, 99)]);
+        sink.abort_symbolic_loop();
+        // Balanced again: this interns immediately instead of being
+        // buffered into a frame nobody closes.
+        drive(&mut sink, &[assert_eq_inst(6, 0, 0)]);
+    }
+    assert_eq!(state.take_error(), None);
+    let program = SinkBundle {
+        sink: interner,
+        next_var,
+        var_names: HashMap::new(),
+        var_types: HashMap::new(),
+        input_spans: HashMap::new(),
+        slot_catalog: None,
+    }
+    .into_program();
+    assert_eq!(program.len(), 2, "Input + AssertEq only: {program:?}");
+    assert!(matches!(
+        program.instructions()[0],
+        Instruction::Input { .. }
+    ));
+    assert!(matches!(
+        program.instructions()[1],
+        Instruction::AssertEq { .. }
+    ));
+}
+
+/// A walk whose symbolic loop body fails mid-emission surfaces the
+/// original `ProveIrError`; the truncated body is neither folded into
+/// a `LoopUnroll` nor replayed into the interner.
+#[test]
+fn mid_body_error_in_a_symbolic_loop_surfaces_the_walk_error() {
+    use crate::error::ProveIrError;
+    use crate::types::{CircuitNode, ForRange};
+
+    use super::super::ExtendedSink;
+    use super::walk::run_walk;
+
+    const TOO_MANY: u64 = 2_000_000;
+
+    let mut prove_ir = compile_circuit(
+        "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], out) }\nassert(out == out)",
+    )
+    .expect("compile_circuit");
+    assert!(
+        !prove_ir
+            .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+            .expect("instantiate_extended_inner")
+            .is_fully_plain(),
+        "fixture precondition: the walk must emit a symbolic loop"
+    );
+    // Fail the loop body after its first node has been emitted: an
+    // inner loop over the instantiate-time iteration cap.
+    let loop_body = prove_ir
+        .body
+        .iter_mut()
+        .find_map(|node| match node {
+            CircuitNode::For { body, .. } => Some(body),
+            _ => None,
+        })
+        .expect("fixture has a for loop");
+    assert!(!loop_body.is_empty());
+    loop_body.push(CircuitNode::For {
+        var: "j".into(),
+        range: ForRange::Literal {
+            start: 0,
+            end: TOO_MANY,
+        },
+        body: Vec::new(),
+        span: None,
+    });
+    let is_original_error = |err: &ProveIrError| {
+        matches!(
+            err,
+            ProveIrError::RangeTooLarge {
+                iterations: TOO_MANY,
+                ..
+            }
+        )
+    };
+
+    // Rolled sink: no `LoopUnroll` carrying the truncated body.
+    let mut body: Vec<Ext> = Vec::new();
+    let mut metadata = IrProgram::<F>::new();
+    let err = run_walk::<F>(
+        &prove_ir,
+        &HashMap::new(),
+        Box::new(ExtendedSink::new(&mut body, &mut metadata)),
+        None,
+        false,
+    )
+    .expect_err("the walk fails");
+    assert!(is_original_error(&err), "unexpected error: {err}");
+    assert!(
+        body.iter().all(ExtendedInstruction::is_plain),
+        "the failed loop must not be folded: {body:?}"
+    );
+
+    // Direct sink: nothing of the loop is replayed and no lowering
+    // error shadows the walk's.
+    let mut interner = InterningSink::<F>::without_span_tracking();
+    let mut state = DirectInternState::new();
+    let mut next_var = 0u64;
+    let err = run_walk::<F>(
+        &prove_ir,
+        &HashMap::new(),
+        Box::new(InterningDirectSink::new(
+            &mut state,
+            &mut interner,
+            &mut next_var,
+            None,
+        )),
+        None,
+        false,
+    )
+    .expect_err("the walk fails");
+    assert!(is_original_error(&err), "unexpected error: {err}");
+    assert_eq!(state.take_error(), None);
+    let program = SinkBundle {
+        sink: interner,
+        next_var,
+        var_names: HashMap::new(),
+        var_types: HashMap::new(),
+        input_spans: HashMap::new(),
+        slot_catalog: None,
+    }
+    .into_program();
+    assert!(
+        program
+            .iter()
+            .all(|inst| matches!(inst, Instruction::Input { .. })),
+        "only the input declarations precede the failed loop: {program:?}"
+    );
+
+    // Both public entry points report the same error.
+    for result in [
+        prove_ir.instantiate::<F>(&HashMap::new(), None).map(|_| ()),
+        prove_ir
+            .instantiate_sink::<F>(&HashMap::new(), None, true)
+            .map(|_| ()),
+    ] {
+        match result {
+            Err(super::errors::InstantiateError::Instantiate(err)) => {
+                assert!(is_original_error(&err), "unexpected error: {err}")
+            }
+            other => panic!("expected the walk error, got {other:?}"),
+        }
+    }
+}
+
 // ------------------------------------------------------ source fixtures
 
 #[test]

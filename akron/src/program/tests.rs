@@ -59,6 +59,35 @@ fn executable_roundtrip_preserves_program() {
 }
 
 #[test]
+fn trailing_bytes_after_the_image_are_rejected() {
+    let mut image = Vec::new();
+    minimal_program().write_executable(&mut image).unwrap();
+    assert_eq!(image[3], 0x0E);
+    assert!(CompiledProgram::read_executable(&mut image.as_slice()).is_ok());
+
+    // A single stray byte, a longer trailer, and a second concatenated
+    // image are all "not exactly one executable".
+    for trailer in [vec![0x00], vec![0xFF; 16], image.clone()] {
+        let mut bytes = image.clone();
+        bytes.extend_from_slice(&trailer);
+        let error = CompiledProgram::read_executable(&mut bytes.as_slice()).unwrap_err();
+        assert!(
+            matches!(error, crate::loader::LoaderError::Format(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("trailing bytes"), "{error}");
+
+        let mut vm = VM::new();
+        let error = vm.load_executable(&mut bytes.as_slice()).unwrap_err();
+        assert!(
+            matches!(error, crate::loader::LoaderError::Format(_)),
+            "{error}"
+        );
+        assert!(vm.frames.is_empty(), "rejected image must not touch the VM");
+    }
+}
+
+#[test]
 fn older_and_newer_container_versions_are_rejected_with_a_recompile_hint() {
     let mut current = Vec::new();
     minimal_program().write_executable(&mut current).unwrap();

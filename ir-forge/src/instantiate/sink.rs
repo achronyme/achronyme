@@ -107,6 +107,14 @@ pub(crate) trait InstrSink<F: FieldBackend> {
     /// if nested).
     fn finish_symbolic_loop(&mut self, iter_var: SsaVar, start: i64, end: i64);
 
+    /// Discard a symbolic loop body — pop the sub-buffer started by
+    /// [`Self::begin_symbolic_loop`] and drop it, emitting nothing
+    /// into the surrounding scope. Called instead of
+    /// [`Self::finish_symbolic_loop`] when the body failed mid-emission:
+    /// a truncated body must never be folded or replayed, and popping
+    /// keeps the begin/close pairing balanced on the error path.
+    fn abort_symbolic_loop(&mut self);
+
     /// Push a [`ExtendedInstruction::SymbolicIndexedEffect`] into the
     /// active scope (the topmost loop sub-buffer if any, else the
     /// outer body). `array_slots` is the pre-resolved list of element
@@ -311,6 +319,12 @@ impl<'a, F: FieldBackend> InstrSink<F> for ExtendedSink<'a, F> {
             end,
             body,
         });
+    }
+
+    fn abort_symbolic_loop(&mut self) {
+        self.loop_stack
+            .pop()
+            .expect("abort_symbolic_loop without matching begin_symbolic_loop");
     }
 
     fn push_symbolic_indexed_effect(
