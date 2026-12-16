@@ -275,11 +275,11 @@ mod tests {
     #[test]
     fn language_metadata_includes_keyword_and_effect_catalogs() {
         let metadata: serde_json::Value = serde_json::from_str(&language_metadata()).unwrap();
-        assert!(metadata["keywords"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("concurrent")));
-        // The `concurrent` keyword stays reserved until the parser drops it.
+        let keywords = metadata["keywords"].as_array().unwrap();
+        assert!(keywords.contains(&serde_json::json!("forever")));
+        for retired in ["concurrent", "spawn", "await"] {
+            assert!(!keywords.contains(&serde_json::json!(retired)), "{retired}");
+        }
         let effects = metadata["effects"].as_array().unwrap();
         assert!(effects.contains(&serde_json::json!("io.file")));
         assert!(!effects.contains(&serde_json::json!("task")));
@@ -332,11 +332,24 @@ mod tests {
     }
 
     #[test]
-    fn wasm_runner_reports_removed_structured_concurrency_as_a_compile_error() {
+    fn wasm_runner_treats_retired_concurrency_keywords_as_identifiers() {
+        let result = run(
+            "let concurrent = 1; let spawn = 2; fn await(x) { x } print(await(concurrent + spawn))",
+        );
+        assert!(result.success(), "{}", result.error());
+        assert_eq!(result.output(), "3");
+    }
+
+    #[test]
+    fn wasm_runner_rejects_retired_concurrent_block_before_execution() {
+        // `concurrent { 1 }` is now an unbound identifier followed by a
+        // block, so it fails in name resolution without running anything.
         let result = run("let value = concurrent { 1 }\nprint(value)");
         assert!(!result.success());
+        assert!(result.output().is_empty(), "{}", result.output());
+        assert!(result.error().contains("concurrent"), "{}", result.error());
         assert!(
-            result.error().contains("structured concurrency"),
+            !result.error().contains("structured concurrency"),
             "{}",
             result.error()
         );

@@ -9,7 +9,7 @@ pub use diagnostics::Span;
 mod expr;
 mod types;
 
-pub use expr::{AwaitMode, Expr};
+pub use expr::Expr;
 pub use types::{BaseType, TypeAnnotation, TypedParam, Visibility};
 
 /// Dense, unique identifier assigned to every `Expr` at parse time.

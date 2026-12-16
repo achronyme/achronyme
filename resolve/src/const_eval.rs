@@ -202,9 +202,6 @@ fn eval_expr_recursive(ctx: &mut EvalCtx, expr: &Expr) {
             eval_block_scoped(ctx, body);
         }
         Expr::Forever { body, .. } => eval_block_scoped(ctx, body),
-        Expr::Concurrent { body, .. } => eval_block_scoped(ctx, body),
-        Expr::Spawn { call, .. } => eval_expr_recursive(ctx, call),
-        Expr::Await { task, .. } => eval_expr_recursive(ctx, task),
         Expr::Block { block, .. } => eval_block_scoped(ctx, block),
         Expr::FnExpr { body, .. } => {
             ctx.push_scope();

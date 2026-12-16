@@ -57,16 +57,19 @@ fn keywords() {
 }
 
 #[test]
-fn concurrency_keywords_are_reserved() {
+fn retired_concurrency_keywords_lex_as_identifiers() {
     assert_eq!(
         kinds("concurrent spawn await"),
         vec![
-            TokenKind::Concurrent,
-            TokenKind::Spawn,
-            TokenKind::Await,
+            TokenKind::Ident,
+            TokenKind::Ident,
+            TokenKind::Ident,
             TokenKind::Eof,
         ]
     );
+    for retired in ["concurrent", "spawn", "await"] {
+        assert_eq!(crate::token::keyword_kind(retired), None, "{retired}");
+    }
 }
 
 #[test]

@@ -13,9 +13,9 @@ use crate::specs::{
 
 use super::{
     CompiledProgram, ProgramCapabilities, ProgramNativeMetadata, EXECUTABLE_FORMAT_VERSION,
-    LEGACY_CANONICAL_FORMAT_VERSION, MAX_BIGINTS, MAX_BLOBS, MAX_BLOB_LEN, MAX_BYTECODE,
-    MAX_CIRCOM_ARGS, MAX_CIRCOM_HANDLES, MAX_CONSTANTS, MAX_FIELDS, MAX_FUNCTIONS,
-    MAX_NATIVE_METADATA, MAX_STRINGS, MAX_STRING_LEN, MAX_UPVALUES,
+    MAX_BIGINTS, MAX_BLOBS, MAX_BLOB_LEN, MAX_BYTECODE, MAX_CIRCOM_ARGS, MAX_CIRCOM_HANDLES,
+    MAX_CONSTANTS, MAX_FIELDS, MAX_FUNCTIONS, MAX_NATIVE_METADATA, MAX_STRINGS, MAX_STRING_LEN,
+    MAX_UPVALUES,
 };
 
 impl CompiledProgram {
@@ -26,29 +26,18 @@ impl CompiledProgram {
         if &magic[..3] != b"ACH" {
             return Err(LoaderError::Format("invalid ACHB magic".to_string()));
         }
-        match magic[3] {
-            EXECUTABLE_FORMAT_VERSION => Self::read_v13_body(reader),
-            LEGACY_CANONICAL_FORMAT_VERSION => Self::read_v12_body(reader),
-            version => Err(LoaderError::Format(format!(
-                "CompiledProgram reader supports formats 0x{LEGACY_CANONICAL_FORMAT_VERSION:02x} \
-                 and 0x{EXECUTABLE_FORMAT_VERSION:02x}, got 0x{version:02x}"
-            ))),
+        let version = magic[3];
+        if version != EXECUTABLE_FORMAT_VERSION {
+            return Err(LoaderError::Format(format!(
+                "unsupported ACHB format version 0x{version:02x}: only \
+                 0x{EXECUTABLE_FORMAT_VERSION:02x} is supported; recompile the program \
+                 from source with this toolchain"
+            )));
         }
+        Self::read_body(reader)
     }
 
-    pub(crate) fn read_v12_body<R: Read>(reader: &mut R) -> Result<Self, LoaderError> {
-        Self::read_canonical_body(reader, LEGACY_CANONICAL_FORMAT_VERSION, false)
-    }
-
-    pub(crate) fn read_v13_body<R: Read>(reader: &mut R) -> Result<Self, LoaderError> {
-        Self::read_canonical_body(reader, EXECUTABLE_FORMAT_VERSION, true)
-    }
-
-    fn read_canonical_body<R: Read>(
-        reader: &mut R,
-        format_version: u8,
-        has_native_metadata: bool,
-    ) -> Result<Self, LoaderError> {
+    fn read_body<R: Read>(reader: &mut R) -> Result<Self, LoaderError> {
         let prime_byte = reader.read_u8()?;
         let prime_id = PrimeId::from_byte(prime_byte).ok_or_else(|| {
             LoaderError::Format(format!("unknown PrimeId byte 0x{prime_byte:02x}"))
@@ -76,14 +65,10 @@ impl CompiledProgram {
         let main_chunk = read_u32_values(reader, MAX_BYTECODE, "main bytecode")?;
         let main_line_info = read_u32_values(reader, MAX_BYTECODE, "main line table")?;
         let debug_symbols = read_debug_symbols(reader)?;
-        let native_metadata = if has_native_metadata {
-            read_native_metadata(reader)?
-        } else {
-            Self::builtin_native_metadata()
-        };
+        let native_metadata = read_native_metadata(reader)?;
 
         let program = Self {
-            format_version,
+            format_version: EXECUTABLE_FORMAT_VERSION,
             bytecode_version,
             capabilities,
             prime_id,
@@ -129,18 +114,6 @@ fn read_native_metadata<R: Read>(
                 "native metadata {index} has unknown capability bits 0x{capability_bits:x}"
             ))
         })?;
-        // Reserved: former behavior, cancellation, and resource
-        // (operation, kind) bytes. Zero was Immediate / None / None; any
-        // other value describes a retired suspending, blocking, cancellable,
-        // or resource-owning native, so fail closed.
-        let mut reserved = [0u8; 4];
-        reader.read_exact(&mut reserved)?;
-        if reserved != [0u8; 4] {
-            return Err(LoaderError::Format(format!(
-                "native metadata {index} uses retired behavior/cancellation/resource \
-                 encoding {reserved:?}"
-            )));
-        }
         let previous = metadata.insert(
             index,
             ProgramNativeMetadata {

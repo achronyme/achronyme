@@ -214,9 +214,6 @@ fn walk_expr_writes(
         }
         Expr::FnExpr { .. }
         | Expr::Prove { .. }
-        | Expr::Concurrent { .. }
-        | Expr::Spawn { .. }
-        | Expr::Await { .. }
         | Expr::Number { .. }
         | Expr::FieldLit { .. }
         | Expr::BigIntLit { .. }

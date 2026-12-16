@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use byteorder::{LittleEndian, WriteBytesExt};
 use memory::field::PrimeId;
 use memory::{Function, Value};
 
@@ -43,9 +42,15 @@ fn executable_roundtrip_preserves_program() {
     let program = minimal_program();
     let mut bytes = Vec::new();
     program.write_executable(&mut bytes).unwrap();
-    assert_eq!(&bytes[..4], b"ACH\x0D");
+    assert_eq!(&bytes[..4], b"ACH\x0E");
+    assert_eq!(super::EXECUTABLE_FORMAT_VERSION, 0x0E);
+    assert_eq!(super::BYTECODE_VERSION, 3);
+    // Header: magic + version, prime byte, then the u16 bytecode version.
+    assert_eq!(&bytes[5..7], &3u16.to_le_bytes());
 
     let decoded = CompiledProgram::read_executable(&mut bytes.as_slice()).unwrap();
+    assert_eq!(decoded.format_version, 0x0E);
+    assert_eq!(decoded.bytecode_version, 3);
     assert_eq!(decoded.main.chunk, program.main.chunk);
     assert_eq!(decoded.main.line_info, vec![7]);
     assert_eq!(decoded.strings, vec!["hello"]);
@@ -54,44 +59,64 @@ fn executable_roundtrip_preserves_program() {
 }
 
 #[test]
-fn legacy_v12_canonical_executable_remains_readable() {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"ACH\x0C");
-    bytes.write_u8(PrimeId::Bn254.to_byte()).unwrap();
-    bytes.write_u16::<LittleEndian>(1).unwrap();
-    bytes.write_u64::<LittleEndian>(0).unwrap();
-    bytes.write_u16::<LittleEndian>(1).unwrap();
-    bytes.write_u32::<LittleEndian>(1).unwrap();
-    bytes.write_u32::<LittleEndian>(5).unwrap();
-    bytes.extend_from_slice(b"hello");
-    for _ in 0..4 {
-        bytes.write_u32::<LittleEndian>(0).unwrap();
+fn older_and_newer_container_versions_are_rejected_with_a_recompile_hint() {
+    let mut current = Vec::new();
+    minimal_program().write_executable(&mut current).unwrap();
+
+    for version in [0x09u8, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F] {
+        // Same body, different version byte: the reader must refuse on the
+        // header alone instead of guessing at an older layout.
+        let mut bytes = current.clone();
+        bytes[3] = version;
+        let error = CompiledProgram::read_executable(&mut bytes.as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("0x{version:02x}")),
+            "version 0x{version:02x}: {error}"
+        );
+        assert!(error.contains("0x0e"), "version 0x{version:02x}: {error}");
+        assert!(
+            error.contains("recompile"),
+            "version 0x{version:02x}: {error}"
+        );
+
+        // A bare legacy header with a truncated body is a format error too,
+        // never an I/O error from attempting to parse it.
+        let header = [b'A', b'C', b'H', version];
+        assert!(matches!(
+            CompiledProgram::read_executable(&mut header.as_slice()),
+            Err(crate::loader::LoaderError::Format(_))
+        ));
     }
-    bytes.write_u32::<LittleEndian>(1).unwrap();
-    bytes.write_u8(crate::specs::SER_TAG_STRING).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(1).unwrap();
-    bytes
-        .write_u32::<LittleEndian>(encode_abc(OpCode::Return.as_u8(), 0, 0, 0))
-        .unwrap();
-    bytes.write_u32::<LittleEndian>(1).unwrap();
-    bytes.write_u32::<LittleEndian>(7).unwrap();
-    bytes.extend_from_slice(&[0xDB, 0x67]);
-    bytes.write_u16::<LittleEndian>(1).unwrap();
-    bytes.write_u16::<LittleEndian>(14).unwrap();
-    bytes.write_u16::<LittleEndian>(5).unwrap();
-    bytes.extend_from_slice(b"print");
+}
 
-    let decoded = CompiledProgram::read_executable(&mut bytes.as_slice()).unwrap();
-    assert_eq!(decoded.format_version, 0x0C);
-    assert_eq!(decoded.bytecode_version, 1);
-    assert_eq!(decoded.main.line_info, vec![7]);
-    assert!(!decoded.native_metadata.is_empty());
+#[test]
+fn bytecode_version_other_than_current_is_rejected() {
+    let mut current = Vec::new();
+    minimal_program().write_executable(&mut current).unwrap();
 
-    let mut vm = VM::new();
-    vm.load_program(decoded).unwrap();
-    vm.interpret().unwrap();
+    for bytecode_version in [0u16, 1, 2, 4] {
+        let mut bytes = current.clone();
+        bytes[5..7].copy_from_slice(&bytecode_version.to_le_bytes());
+        let error = CompiledProgram::read_executable(&mut bytes.as_slice())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported format/bytecode pair"),
+            "bytecode {bytecode_version}: {error}"
+        );
+
+        let mut program = minimal_program();
+        program.bytecode_version = bytecode_version;
+        assert!(program.validate().is_err(), "bytecode {bytecode_version}");
+        assert!(VM::new().load_program(program).is_err());
+    }
+
+    let mut program = minimal_program();
+    program.format_version = 0x0D;
+    assert!(program.validate().is_err());
+    assert!(program.write_executable(&mut Vec::new()).is_err());
 }
 
 #[test]

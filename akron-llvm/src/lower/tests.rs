@@ -323,3 +323,29 @@ fn tier2_capabilities_can_be_disabled_independently_in_lowering() {
     assert!(!no_lists.ir.contains("call i32 %list_index_fn"));
     assert_eq!(no_lists.runtime_instruction_count, 4);
 }
+
+#[test]
+fn runtime_api_ir_type_matches_runtime_abi() {
+    use akron::compiled::{RuntimeApi, RUNTIME_ABI_SIZE, RUNTIME_ABI_VERSION};
+
+    let mut header = String::new();
+    super::module_ir::module_header(&mut header);
+    let runtime_api = header
+        .lines()
+        .find(|line| line.starts_with("%RuntimeApi = type"))
+        .expect("module header declares %RuntimeApi");
+    assert!(
+        runtime_api.starts_with("%RuntimeApi = type { [8 x i8], i32, i32, i64, ptr"),
+        "{runtime_api}"
+    );
+
+    // 24-byte header followed by one pointer per runtime entry point.
+    let pointers = runtime_api.matches("ptr").count();
+    assert_eq!(pointers, 17, "{runtime_api}");
+    assert_eq!(
+        std::mem::size_of::<RuntimeApi>(),
+        24 + pointers * std::mem::size_of::<usize>()
+    );
+    assert_eq!(RUNTIME_ABI_SIZE as usize, std::mem::size_of::<RuntimeApi>());
+    assert_eq!(RUNTIME_ABI_VERSION, 7);
+}

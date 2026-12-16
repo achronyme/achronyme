@@ -139,12 +139,8 @@ impl Validator<'_> {
                 self.block(body, restricted);
             }
             Expr::Forever { body, .. }
-            | Expr::Concurrent { body, .. }
             | Expr::Block { block: body, .. }
             | Expr::FnExpr { body, .. } => self.block(body, restricted),
-            Expr::Spawn { call: inner, .. } | Expr::Await { task: inner, .. } => {
-                self.expr(inner, restricted)
-            }
             Expr::Prove { body, .. } => self.block(body, Some("prove")),
             Expr::Array { elements, .. } => {
                 for element in elements {

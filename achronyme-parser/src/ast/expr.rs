@@ -101,27 +101,6 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
-    /// Structured-concurrency scope: `concurrent { ... }`.
-    Concurrent {
-        id: ExprId,
-        body: Block,
-        span: Span,
-    },
-    /// Start a child task owned by the nearest concurrent scope.
-    Spawn {
-        id: ExprId,
-        call: Box<Expr>,
-        span: Span,
-    },
-    /// Explicit suspension while waiting for a task or async operation.
-    Await {
-        id: ExprId,
-        task: Box<Expr>,
-        /// Whether failure is returned as an explicit outcome value instead
-        /// of being propagated through the owning concurrent scope.
-        mode: AwaitMode,
-        span: Span,
-    },
     /// Block expression. The [`ExprId`] is attached to the expression
     /// wrapper; the inner [`Block`] carries its own span but no id.
     Block {
@@ -172,18 +151,6 @@ pub enum Expr {
     },
 }
 
-/// Failure handling selected at an explicit `await` suspension point.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AwaitMode {
-    /// Propagate a child failure through the owning concurrent scope.
-    #[default]
-    Propagate,
-    /// Return `{ ok, value }` or `{ ok, error }` to the awaiting task.
-    Outcome,
-    /// Return the first terminal task from a bounded list and cancel the rest.
-    Race,
-}
-
 impl Expr {
     /// Borrow the source span covering this expression.
     pub fn span(&self) -> &Span {
@@ -204,9 +171,6 @@ impl Expr {
             | Expr::For { span, .. }
             | Expr::While { span, .. }
             | Expr::Forever { span, .. }
-            | Expr::Concurrent { span, .. }
-            | Expr::Spawn { span, .. }
-            | Expr::Await { span, .. }
             | Expr::FnExpr { span, .. }
             | Expr::Prove { span, .. }
             | Expr::Array { span, .. }
@@ -240,9 +204,6 @@ impl Expr {
             | Expr::For { id, .. }
             | Expr::While { id, .. }
             | Expr::Forever { id, .. }
-            | Expr::Concurrent { id, .. }
-            | Expr::Spawn { id, .. }
-            | Expr::Await { id, .. }
             | Expr::Block { id, .. }
             | Expr::FnExpr { id, .. }
             | Expr::Prove { id, .. }

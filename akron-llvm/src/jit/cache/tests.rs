@@ -12,8 +12,8 @@ use crate::jit::LlvmVersion;
 fn identity() -> CacheIdentity {
     CacheIdentity {
         program: b"canonical-program".to_vec(),
-        runtime_abi_version: 5,
-        runtime_abi_size: 168,
+        runtime_abi_version: akron::compiled::RUNTIME_ABI_VERSION,
+        runtime_abi_size: akron::compiled::RUNTIME_ABI_SIZE,
         runtime_capabilities: 0x3fff,
         llvm_version: LlvmVersion {
             major: 21,

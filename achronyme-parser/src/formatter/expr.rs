@@ -1,8 +1,6 @@
 use std::fmt::Write;
 
-use crate::ast::{
-    AwaitMode, BigIntRadix, BinOp, ElseBranch, Expr, FieldRadix, ForIterable, MapKey, UnaryOp,
-};
+use crate::ast::{BigIntRadix, BinOp, ElseBranch, Expr, FieldRadix, ForIterable, MapKey, UnaryOp};
 
 use super::{FormatError, Formatter};
 
@@ -137,23 +135,6 @@ impl Formatter {
                 self.output.push_str("forever ");
                 self.write_block(body)?;
             }
-            Expr::Concurrent { body, .. } => {
-                self.output.push_str("concurrent ");
-                self.write_block(body)?;
-            }
-            Expr::Spawn { call, .. } => {
-                self.output.push_str("spawn ");
-                self.write_expr(call, 11)?;
-            }
-            Expr::Await { task, mode, .. } => {
-                self.output.push_str("await ");
-                self.write_expr(task, 11)?;
-                match mode {
-                    AwaitMode::Propagate => {}
-                    AwaitMode::Outcome => self.output.push_str(" as outcome"),
-                    AwaitMode::Race => self.output.push_str(" as race"),
-                }
-            }
             Expr::Block { block, .. } => self.write_block(block)?,
             Expr::FnExpr {
                 name,
@@ -231,7 +212,7 @@ impl Formatter {
 fn expression_binding_power(expression: &Expr) -> u8 {
     match expression {
         Expr::BinOp { op, .. } => binary_binding_power(op).0,
-        Expr::UnaryOp { .. } | Expr::Spawn { .. } | Expr::Await { .. } => 11,
+        Expr::UnaryOp { .. } => 11,
         Expr::Call { .. } | Expr::Index { .. } | Expr::DotAccess { .. } => 13,
         _ => 14,
     }
