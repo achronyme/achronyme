@@ -116,7 +116,7 @@ fn escalarmulany_groth16() {
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("instantiation failed: {e}"));
     ir::passes::optimize(&mut program);
 
@@ -199,7 +199,7 @@ fn eddsaposeidon_compile() {
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("EdDSAPoseidon instantiation failed: {e}"));
 
     ir::passes::optimize(&mut program);

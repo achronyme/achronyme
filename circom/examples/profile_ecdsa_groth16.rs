@@ -43,7 +43,7 @@ fn main() {
     let start = Instant::now();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("instantiate: {e}"));
     eprintln!(
         "instantiate_ms={:.3} ir_len={}",

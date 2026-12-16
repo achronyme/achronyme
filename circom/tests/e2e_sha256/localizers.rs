@@ -28,7 +28,7 @@ fn sha256_decompose_dump() {
         let outs: HashSet<String> = compile_result.output_names.iter().cloned().collect();
         let mut program = compile_result
             .prove_ir
-            .instantiate_lysis_with_outputs(&captures, &outs)
+            .instantiate(&captures, Some(&outs))
             .unwrap_or_else(|e| panic!("{label} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 
@@ -115,7 +115,7 @@ fn sha256_boolcheck_site_localiser() {
         let outs: HashSet<String> = compile_result.output_names.iter().cloned().collect();
         let mut program = compile_result
             .prove_ir
-            .instantiate_lysis_with_outputs(&captures, &outs)
+            .instantiate(&captures, Some(&outs))
             .unwrap_or_else(|e| panic!("{label} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 

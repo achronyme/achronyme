@@ -191,7 +191,7 @@ fn bits2point_strict_compile() {
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("Bits2Point_Strict instantiation failed: {e}"));
     ir::passes::optimize(&mut program);
 
@@ -240,7 +240,7 @@ fn eddsa_verifier_compile() {
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("EdDSAVerifier instantiation failed: {e}"));
     ir::passes::optimize(&mut program);
 
@@ -303,7 +303,7 @@ fn secp256k1_addunequal_loop_nested_lysis_frame_fit() {
 
     let program = result
         .prove_ir
-        .instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &result.output_names)
+        .instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| {
             panic!("Secp256k1AddUnequalLoopNested lysis instantiation failed: {e}")
         });

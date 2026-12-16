@@ -1,5 +1,5 @@
 //! CPU sampling profile of the full Circom→R1CS pipeline:
-//! `compile_file` + `instantiate_lysis_with_outputs` + `ir::passes::optimize`
+//! `compile_file` + `instantiate` + `ir::passes::optimize`
 //! + `R1CSCompiler::compile_ir` + `optimize_r1cs`.
 //!
 //! Sister of `profile_compile_cpu` for circuits where lowering is *not* the
@@ -161,7 +161,7 @@ fn main() {
     let t = Instant::now();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     let inst_ms = t.elapsed().as_secs_f64() * 1000.0;
     report_field_ops("instantiate");

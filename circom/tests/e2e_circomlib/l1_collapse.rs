@@ -31,7 +31,7 @@ fn l1_incremental_collapse_correct() {
         .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
         .collect();
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .expect("poseidon instantiate");
     ir::passes::optimize(&mut program);
 
@@ -225,7 +225,7 @@ fn l1_collapse_no_dangling_eliminated_refs() {
             .collect();
         let mut program = result
             .prove_ir
-            .instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &result.output_names)
+            .instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names))
             .unwrap_or_else(|e| panic!("{fx} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 
@@ -313,7 +313,7 @@ fn l1_compose_map_canonical_on_real_fixtures() {
             .collect();
         let mut program = result
             .prove_ir
-            .instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &result.output_names)
+            .instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names))
             .unwrap_or_else(|e| panic!("{fx} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 

@@ -75,7 +75,7 @@ fn probe_embedded_sha256(n_bits: u64, all_const: bool, label: &str) {
     };
 
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    match synthetic.instantiate_lysis::<Bn254Fr>(&captures) {
+    match synthetic.instantiate::<Bn254Fr>(&captures, None) {
         Ok(prog) => eprintln!("  Lysis OK — {} flat instructions", prog.len()),
         Err(e) => eprintln!("  Lysis FAILED: {e}"),
     }
@@ -154,7 +154,7 @@ fn probe_embedded_sha256_one_const(n_bits: u64, label: &str) {
     };
 
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    match synthetic.instantiate_lysis::<Bn254Fr>(&captures) {
+    match synthetic.instantiate::<Bn254Fr>(&captures, None) {
         Ok(prog) => eprintln!("  Lysis OK — {} flat instructions", prog.len()),
         Err(e) => eprintln!("  Lysis FAILED: {e}"),
     }
@@ -211,9 +211,9 @@ fn probe_embedded_sha256_8_var_dump_first_30() {
     };
 
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    let extended = synthetic
-        .instantiate_extended::<Bn254Fr>(&captures)
-        .expect("instantiate_extended succeeds");
+    let extended =
+        ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&synthetic, &captures, None)
+            .expect("instantiate_extended succeeds");
 
     eprintln!();
     eprintln!("================================================================");
@@ -266,9 +266,9 @@ fn probe_embedded_sha256_8_const_track_low_ssa() {
     };
 
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    let extended = synthetic
-        .instantiate_extended::<Bn254Fr>(&captures)
-        .expect("instantiate_extended succeeds");
+    let extended =
+        ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&synthetic, &captures, None)
+            .expect("instantiate_extended succeeds");
 
     fn collect_uses<F: memory::FieldBackend>(
         inst: &ExtendedInstruction<F>,
@@ -395,9 +395,9 @@ fn probe_embedded_sha256_8_const_dump_first_30() {
     };
 
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    let extended = synthetic
-        .instantiate_extended::<Bn254Fr>(&captures)
-        .expect("instantiate_extended succeeds");
+    let extended =
+        ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&synthetic, &captures, None)
+            .expect("instantiate_extended succeeds");
 
     eprintln!();
     eprintln!("================================================================");

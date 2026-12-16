@@ -35,12 +35,13 @@ fn assert_fused_parity(name: &str, circom_file: &str, expect_fallback: Option<bo
         .collect();
 
     let mut reference = prove_ir
-        .instantiate_lysis_lean_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
+        .map(ir_forge::LysisSinkBundle::into_program)
         .unwrap_or_else(|e| panic!("{name}: reference instantiation failed: {e}"));
     let ref_stats = ir::passes::optimize(&mut reference);
 
     let bundle = prove_ir
-        .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
         .unwrap_or_else(|e| panic!("{name}: sink instantiation failed: {e}"));
     let outcome = ir::passes::fused::optimize_lean_sink(bundle);
 

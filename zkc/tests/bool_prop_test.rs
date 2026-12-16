@@ -472,7 +472,7 @@ fn ir_forge_not_and_or_double_not_reject_non_boolean_witnesses() {
     for (src, inputs) in cases {
         let prove_ir = ir_forge::ProveIrCompiler::<Bn254Fr>::compile_circuit(src, None).unwrap();
         let mut prog = prove_ir
-            .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+            .instantiate::<Bn254Fr>(&HashMap::new(), None)
             .unwrap();
         ir::passes::optimize(&mut prog);
         let proven = compute_proven_boolean(&prog);

@@ -55,11 +55,10 @@ fn poseidon_real_circomlib() {
         .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
         .collect();
 
-    let mut program =
-        match prove_ir.instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names) {
-            Ok(p) => p,
-            Err(e) => panic!("Poseidon instantiation failed: {e}"),
-        };
+    let mut program = match prove_ir.instantiate(&fe_captures, Some(&compile_result.output_names)) {
+        Ok(p) => p,
+        Err(e) => panic!("Poseidon instantiation failed: {e}"),
+    };
 
     ir::passes::optimize(&mut program);
     eprintln!(
@@ -239,11 +238,10 @@ fn mimcsponge_real_circomlib() {
         .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
         .collect();
 
-    let mut program =
-        match prove_ir.instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names) {
-            Ok(p) => p,
-            Err(e) => panic!("MiMCSponge instantiation failed: {e}"),
-        };
+    let mut program = match prove_ir.instantiate(&fe_captures, Some(&compile_result.output_names)) {
+        Ok(p) => p,
+        Err(e) => panic!("MiMCSponge instantiation failed: {e}"),
+    };
 
     ir::passes::optimize(&mut program);
     eprintln!(

@@ -128,7 +128,7 @@ impl ProveHandler for RealProveHandler {
             .map_err(|e| ProveError::IrLowering(format!("ProveIR: {e}")))?;
 
         let mut program = prove_ir
-            .instantiate_lysis(scope_values)
+            .instantiate(scope_values, None)
             .map_err(|e| ProveError::IrLowering(format!("{e}")))?;
 
         ir::passes::optimize(&mut program);

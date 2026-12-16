@@ -168,13 +168,13 @@ fn round_trip_instantiate_produces_same_result() {
         .unwrap();
 
     // Instantiate original
-    let program1 = ir.instantiate_lysis::<Bn254Fr>(&HashMap::new()).unwrap();
+    let program1 = ir.instantiate::<Bn254Fr>(&HashMap::new(), None).unwrap();
 
     // Round-trip and instantiate
     let bytes = ir.to_bytes(PrimeId::Bn254).unwrap();
     let (restored, _) = ProveIR::from_bytes(&bytes).unwrap();
     let program2 = restored
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
 
     // Both should produce identical instruction counts and types

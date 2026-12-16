@@ -71,8 +71,8 @@ fn sha256_64_circom_o2_histogram_diff() {
     let outs: HashSet<String> = compile_result.output_names.iter().cloned().collect();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &outs)
-        .expect("instantiate_lysis");
+        .instantiate(&captures, Some(&outs))
+        .expect("instantiate");
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).expect("R1CS compile");
@@ -205,8 +205,8 @@ fn sha256_8_circom_o2_histogram_diff() {
     let outs: HashSet<String> = compile_result.output_names.iter().cloned().collect();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &outs)
-        .expect("instantiate_lysis");
+        .instantiate(&captures, Some(&outs))
+        .expect("instantiate");
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).expect("R1CS compile");

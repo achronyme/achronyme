@@ -61,7 +61,7 @@ fn sha256_32_lysis_hard_gate() {
 }
 
 /// **SHA-256(64) HARD GATE.** SHA-256(64) through the Lysis
-/// pipeline (`ProveIR::instantiate_lysis_with_outputs`) must:
+/// pipeline (`ProveIR::instantiate`) must:
 ///
 /// 1. Complete end-to-end (compile + instantiate + IR-optimize +
 ///    R1CS-build + R1CS-O1) in under 120 seconds wall-clock. The

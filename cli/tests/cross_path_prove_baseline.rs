@@ -9,7 +9,7 @@
 //!    [`CapturingProveHandler`] that records `(seq, name, prove_ir_bytes,
 //!    scope_values)` on every `Prove` opcode and returns
 //!    `ProveResult::VerifiedOnly` so the script proceeds.
-//! 3. Replays each captured prove block via `instantiate_lysis`,
+//! 3. Replays each captured prove block via `instantiate`,
 //!    compiles the resulting `IrProgram` to R1CS, runs `optimize_r1cs`,
 //!    and computes a `FrozenBaseline` snapshot.
 //! 4. Compares the snapshot to a pinned `FrozenBaseline` keyed by

@@ -15,7 +15,7 @@
 //!
 //! ```ignore
 //! let prove_ir = circom::compile_to_prove_ir(source)?;
-//! let program = prove_ir.instantiate_lysis(&inputs)?;
+//! let program = prove_ir.instantiate(&inputs, None)?;
 //! ```
 
 pub mod analysis;

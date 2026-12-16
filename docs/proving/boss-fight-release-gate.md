@@ -110,8 +110,9 @@ scripts/proving/run-boss-fight.sh \
   --work-dir /var/tmp/achronyme-0.1.0-proving
 ```
 
-The harness uses `ach circom --low-memory`, the fixed fixture at
-`test/proving/ecdsa_verify.inputs.toml`, GNU `time`, `timeout`, and `prlimit`.
+The harness uses `ach circom` (the default streaming R1CS export), the fixed
+fixture at `test/proving/ecdsa_verify.inputs.toml`, GNU `time`, `timeout`, and
+`prlimit`.
 It checks the resulting witness with snarkjs and rejects the output if the
 actual constraint domain exceeds power 21. It writes
 `bossfight-export.json`, `export.metrics.jsonl`, and `export.log`.

@@ -65,7 +65,7 @@ fn sha256_64_r1cs_probe() {
     let t1 = Instant::now();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     eprintln!(
         "  [instantiate] {:?}  instructions={}",

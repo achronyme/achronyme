@@ -210,7 +210,7 @@ fn pedersen_o2() {
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap();
     ir::passes::optimize(&mut program);
 

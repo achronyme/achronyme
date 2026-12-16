@@ -1295,7 +1295,7 @@ mod tests {
             .collect();
         let bundle = compiled
             .prove_ir
-            .instantiate_lysis_lean_sink_slotted_with_outputs(&fe_captures, &compiled.output_names)
+            .instantiate_sink(&fe_captures, Some(&compiled.output_names), true)
             .expect("slotted instantiate");
         let catalog = bundle
             .slot_catalog

@@ -63,8 +63,8 @@ pub fn run_sha256_lysis_hard_gate(
     let t1 = Instant::now();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
-        .expect("instantiate_lysis");
+        .instantiate(&captures, Some(&output_names))
+        .expect("instantiate");
     eprintln!(
         "[{label}] [instantiate]   {:?}  instructions={}",
         t1.elapsed(),

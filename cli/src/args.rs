@@ -206,9 +206,6 @@ pub enum Commands {
         /// Generate a cryptographic proof (requires --inputs)
         #[arg(long)]
         prove: bool,
-        /// Bound metadata retention for very large optimized R1CS exports
-        #[arg(long)]
-        low_memory: bool,
         /// Output .r1cs file path
         #[arg(long)]
         r1cs: Option<String>,
@@ -351,21 +348,27 @@ mod tests {
     }
 
     #[test]
-    fn circom_low_memory_export_is_explicit() {
-        let parsed = Cli::try_parse_from([
+    fn circom_low_memory_flag_is_retired() {
+        // Streaming is the only optimized-R1CS path, so the old opt-in
+        // flag no longer exists: clap must reject it, not ignore it.
+        let args = [
             "ach",
             "circom",
             "circuit.circom",
-            "--low-memory",
             "--r1cs",
             "circuit.r1cs",
             "--wtns",
             "witness.wtns",
-        ])
-        .unwrap();
-        let Commands::Circom { low_memory, .. } = parsed.command else {
-            panic!("expected circom command");
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).map(|cli| cli.command),
+            Ok(Commands::Circom { .. })
+        ));
+
+        let error = match Cli::try_parse_from(args.into_iter().chain(["--low-memory"])) {
+            Ok(_) => panic!("--low-memory must be rejected"),
+            Err(error) => error,
         };
-        assert!(low_memory);
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

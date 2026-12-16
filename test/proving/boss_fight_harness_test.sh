@@ -36,7 +36,12 @@ plan=$("$harness" --ach-bin "$ach_bin" --work-dir /tmp/achronyme-bossfight-test 
 grep -Fq 'ecdsa_verify_test.circom' <<<"$plan"
 grep -Fq 'ecdsa_verify.inputs.toml' <<<"$plan"
 grep -Fq 'phase-1 power: 21' <<<"$plan"
-grep -Fq -- '--low-memory' <<<"$plan"
+# Streaming is the default optimized-R1CS path; the retired opt-in flag
+# must not come back into the export plan.
+if grep -Fq -- '--low-memory' <<<"$plan"; then
+    printf 'export plan still passes the retired low-memory flag\n' >&2
+    exit 1
+fi
 grep -Fq 'max_virtual_memory_gib: 30' <<<"$plan"
 grep -Eq 'git_commit: [0-9a-f]{40}' <<<"$plan"
 grep -Eq 'achronyme_binary_sha256: [0-9a-f]{64}' <<<"$plan"

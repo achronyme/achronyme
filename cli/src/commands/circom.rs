@@ -46,7 +46,6 @@ pub fn circom_command(
     backend: &str,
     prime_id: PrimeId,
     prove: bool,
-    low_memory: bool,
     solidity_path: Option<&str>,
     plonkish_json_path: Option<&str>,
     dump_ir: bool,
@@ -64,7 +63,6 @@ pub fn circom_command(
         backend,
         prime_id,
         prove,
-        low_memory,
         solidity_path,
         plonkish_json_path,
         dump_ir,
@@ -86,7 +84,6 @@ pub fn circom_command_with_key_source(
     backend: &str,
     prime_id: PrimeId,
     prove: bool,
-    low_memory: bool,
     solidity_path: Option<&str>,
     plonkish_json_path: Option<&str>,
     dump_ir: bool,
@@ -120,12 +117,6 @@ pub fn circom_command_with_key_source(
         ));
     }
 
-    if low_memory && (backend != "r1cs" || no_optimize || dump_ir || circuit_stats) {
-        return Err(anyhow::anyhow!(
-            "--low-memory requires an optimized r1cs export without --dump-ir or --circuit-stats"
-        ));
-    }
-
     if inputs.is_some() && !input_files.is_empty() {
         return Err(anyhow::anyhow!(
             "--inputs and --input-file are mutually exclusive"
@@ -156,7 +147,6 @@ pub fn circom_command_with_key_source(
             backend,
             prime_id,
             prove,
-            low_memory,
             solidity_path,
             plonkish_json_path,
             dump_ir,
@@ -175,7 +165,6 @@ pub fn circom_command_with_key_source(
             backend,
             prime_id,
             prove,
-            low_memory,
             solidity_path,
             plonkish_json_path,
             dump_ir,
@@ -204,7 +193,6 @@ fn circom_command_inner<
     backend: &str,
     prime_id: PrimeId,
     prove: bool,
-    low_memory: bool,
     solidity_path: Option<&str>,
     plonkish_json_path: Option<&str>,
     dump_ir: bool,
@@ -298,23 +286,26 @@ fn circom_command_inner<
     let user_inputs: HashMap<String, FieldElement<F>> = resolved_inputs.take().unwrap_or_default();
 
     // Instantiate ProveIR → SSA IR with captures from main component args
-    // (Lysis path). Prove-bound runs and explicit low-memory exports drop
-    // the program after optimized constraint emission and read none of its
-    // metadata maps, so they take the lean instantiate. On large circuits
-    // those maps are a dominant share of the materialized program's heap.
-    // Flows that keep the program for diagnostics (dump, stats, or
-    // verify-failure spans) stay on the full instantiate.
+    // (Lysis path). Optimized R1CS always takes the streaming pipeline:
+    // the walk interns straight into the Lysis sink and the fused pass
+    // pipeline streams into constraint emission, so neither the program's
+    // instruction Vec nor its metadata maps are ever built. On large
+    // circuits those are the dominant share of the heap. `--circuit-stats`
+    // reads the same stream and never changes the pipeline. Only flows
+    // that must print or walk the program (`--no-optimize`, `--dump-ir`,
+    // the Plonkish backend) take the materialized instantiate.
     let fe_captures: HashMap<String, FieldElement<F>> = capture_values
         .iter()
         .map(|(k, v)| (k.clone(), FieldElement::<F>::from_u64(*v)))
         .collect();
-    let lean_r1cs =
-        backend == "r1cs" && (prove || low_memory) && !no_optimize && !dump_ir && !circuit_stats;
+    let streaming_r1cs = backend == "r1cs" && !no_optimize && !dump_ir;
+    // Multi-input runs keep a reusable prover whose repeat hint walks are
+    // name-keyed, so they stay on the unslotted walk.
     let want_reusable = input_files.len() > 1;
-    let use_slotted_r1cs = lean_r1cs && !want_reusable;
+    let use_slotted_r1cs = streaming_r1cs && !want_reusable;
     let t_inst = std::time::Instant::now();
     let (mut program, mut fused_stream, mut fused_slot_catalog, fused_stats, fused_proven_dense) =
-        if lean_r1cs {
+        if streaming_r1cs {
             // Streaming fused pipeline: the pass pipeline runs against the
             // interner's emission events and streams directly into R1CS
             // emission — neither the unoptimized nor the post-optimize
@@ -323,21 +314,14 @@ fn circom_command_inner<
             // IDs (`InputSlot(SlotId)`) so internal component signals never
             // allocate heap `String`s across Instantiator, Lysis, R1CSCompiler,
             // or `walk_hints`.
-            let bundle = if use_slotted_r1cs {
-                prove_ir
-                    .as_ref()
-                    .unwrap()
-                    .instantiate_lysis_lean_sink_slotted_with_outputs(&fe_captures, &output_names)
-            } else {
-                prove_ir
-                    .as_ref()
-                    .unwrap()
-                    .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &output_names)
-            }
-            .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
+            let bundle = prove_ir
+                .as_ref()
+                .unwrap()
+                .instantiate_sink(&fe_captures, Some(&output_names), use_slotted_r1cs)
+                .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
             if stage_prof {
                 eprintln!(
-                    "[STAGE] instantiate_lysis_lean: {:.3}s",
+                    "[STAGE] instantiate_sink: {:.3}s",
                     t_inst.elapsed().as_secs_f64()
                 );
             }
@@ -360,7 +344,7 @@ fn circom_command_inner<
             let program = prove_ir
                 .as_ref()
                 .unwrap()
-                .instantiate_lysis_with_outputs(&fe_captures, &output_names)
+                .instantiate(&fe_captures, Some(&output_names))
                 .map_err(|e| anyhow::anyhow!("ProveIR Lysis instantiation error: {e}"))?;
             (Some(program), None, None, None, None)
         };
@@ -506,7 +490,7 @@ fn circom_command_inner<
 
     // Bool propagation (dense bitset avoids inflating a multi-million-entry
     // HashSet<SsaVar> on large circuits; only materialize the HashSet when
-    // `--circuit-stats` or the Plonkish backend needs it). When the fused
+    // the Plonkish backend needs it). When the fused
     // optimizer already computed the exact post-DCE proven-boolean bitset,
     // reuse it directly instead of rebuilding DefIndex + ConstIndex over the
     // full materialized IR.
@@ -531,18 +515,16 @@ fn circom_command_inner<
 
     // Build the backend-independent IR estimate now. The R1CS branch attaches
     // the exact finalized constraint count after backend optimization.
-    let circuit_stats = if circuit_stats {
-        let proven_set: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
-        super::circuit_stats::collect(
-            true,
-            path,
-            program
-                .as_ref()
-                .expect("circuit_stats disables streaming fused path"),
-            &proven_set,
-        )
-    } else {
-        None
+    // On the streaming path the estimate is read off the stream by reference:
+    // `--circuit-stats` never forces the materialized pipeline.
+    let circuit_stats = match (fused_stream.as_ref(), program.as_ref()) {
+        (Some(stream), _) => {
+            super::circuit_stats::collect_from_stream(circuit_stats, path, stream, &proven_dense)
+        }
+        (None, Some(program)) => {
+            super::circuit_stats::collect(circuit_stats, path, program, &proven_dense)
+        }
+        (None, None) => unreachable!("either the stream or the program is present"),
     };
 
     // 6. Backend compilation
@@ -612,7 +594,7 @@ fn circom_command_inner<
                 no_optimize,
                 proven_dense,
                 want_reusable,
-                lean_r1cs,
+                streaming_r1cs,
                 key_source,
             )?;
             super::circuit_stats::print(circuit_stats, Some(final_constraints));

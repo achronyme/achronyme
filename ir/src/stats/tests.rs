@@ -8,3 +8,4 @@ fn empty_proven() -> HashSet<SsaVar> {
 
 mod behavior;
 mod costs;
+mod stream_parity;

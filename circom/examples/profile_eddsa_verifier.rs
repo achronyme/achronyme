@@ -3,7 +3,7 @@
 //! Mirrors the body of `circom/tests/e2e.rs::eddsa_verifier_compile`,
 //! adding a phase-by-phase live-heap snapshot via `dhat-rs` so we can
 //! attribute peak memory to {compile_file, capture_values map,
-//! instantiate_lysis, ir::passes::optimize}. On `Profiler` drop the
+//! instantiate, ir::passes::optimize}. On `Profiler` drop the
 //! tool also writes `dhat-heap.json` next to the working directory,
 //! viewable at <https://nnethercote.github.io/dh_view/dh_view.html>.
 //!
@@ -65,10 +65,10 @@ fn main() {
         .collect();
     snapshot("after fe_captures map", t0);
 
-    eprintln!("\n[3/4] instantiate_lysis_with_outputs (Lysis VM run → IR program) ...");
+    eprintln!("\n[3/4] instantiate (Lysis VM run → IR program) ...");
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     snapshot(
         "after instantiate (ProveIR + Lysis bytecode + IR all alive)",

@@ -38,7 +38,7 @@ fn assert_post_o1_replay_matches_fused(fixture: &str, inputs_u64: &[(&str, u64)]
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .expect("instantiate");
     ir::passes::optimize(&mut program);
 

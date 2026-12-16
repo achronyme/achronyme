@@ -613,4 +613,44 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
 
         Ok(())
     }
+
+    /// Overrides the trait default so the deferred `Mul` (held back for
+    /// `Mul` + `AssertEq` fusion) is always flushed once the program
+    /// ends — on success *and* on error. Without this, a generic caller
+    /// going through `ConstraintBackend` (rather than the inherent
+    /// [`R1CSCompiler::compile_ir`]) could finish with a trailing `Mul`
+    /// whose constraint was never emitted.
+    ///
+    /// The loop dispatches through the trait's `compile_instruction`
+    /// explicitly: the inherent `compile_ir` delegates *here*, so calling
+    /// it would recurse.
+    fn compile_ir(&mut self, program: &ir::types::IrProgram<F>) -> Result<(), R1CSError>
+    where
+        F: PoseidonParamsProvider,
+    {
+        let res = program.iter().enumerate().try_for_each(|(ir_idx, inst)| {
+            <Self as constraints::ConstraintBackend<F>>::compile_instruction(self, ir_idx, inst)
+        });
+        self.flush_pending_mul();
+        res
+    }
+
+    /// Streaming counterpart of [`Self::compile_ir`]; same trailing-flush
+    /// guarantee and the same no-recursion note.
+    fn compile_instructions<I>(&mut self, instructions: I) -> Result<(), R1CSError>
+    where
+        F: PoseidonParamsProvider,
+        I: IntoIterator<Item = IrInstruction<F>>,
+    {
+        let res = instructions
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(ir_idx, inst)| {
+                <Self as constraints::ConstraintBackend<F>>::compile_instruction(
+                    self, ir_idx, &inst,
+                )
+            });
+        self.flush_pending_mul();
+        res
+    }
 }

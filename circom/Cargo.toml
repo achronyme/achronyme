@@ -38,6 +38,10 @@ cpu-profile = ["dep:pprof"]
 
 [dev-dependencies]
 akronc = { path = "../akronc" }
+# `probe_dispatch_path_diff` inspects the pre-Lysis `ExtendedIrProgram`
+# through `ir_forge::test_utils::instantiate_extended`, which is gated
+# behind `test-support`. Dev-only: never enable it in `[dependencies]`.
+ir-forge = { path = "../ir-forge", features = ["test-support"] }
 # `cross_path_baseline` test imports `zkc::test_support` for the
 # frozen-baseline machinery (Phase 2.C).
 zkc = { path = "../zkc", features = ["test-support"] }

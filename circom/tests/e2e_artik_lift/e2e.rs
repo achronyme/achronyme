@@ -22,7 +22,7 @@ fn fn_witness_lift_array_param_e2e_groth16() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     ir::passes::optimize(&mut program);
 
@@ -94,7 +94,7 @@ fn fn_witness_lift_array_literal_e2e_groth16() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     ir::passes::optimize(&mut program);
 
@@ -165,7 +165,7 @@ fn fn_witness_lift_e2e_groth16_triangle_sum() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     ir::passes::optimize(&mut program);
 
@@ -236,7 +236,7 @@ fn fn_witness_lift_e2e_r1cs_bitops_dispatch() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
 
     ir::passes::optimize(&mut program);
@@ -298,7 +298,7 @@ fn fn_witness_lift_e2e_r1cs_artik_dispatch() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
 
     ir::passes::optimize(&mut program);
@@ -353,7 +353,7 @@ fn fn_witness_lift_artik_memo_witness_byte_identical() {
 
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &output_names)
+        .instantiate(&captures, Some(&output_names))
         .expect("instantiate");
     ir::passes::optimize(&mut program);
 

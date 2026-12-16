@@ -33,7 +33,7 @@ pub fn circomlib_e2e_verify(test_name: &str, circom_file: &str, inputs: &[(&str,
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("{test_name} instantiation failed: {e}"));
 
     ir::passes::optimize(&mut program);
@@ -104,7 +104,7 @@ pub fn circomlib_e2e_verify_fe(
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("{test_name} instantiation failed: {e}"));
 
     ir::passes::optimize(&mut program);
@@ -163,7 +163,7 @@ pub fn circomlib_e2e_optimized(
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("{test_name} instantiation failed: {e}"));
 
     ir::passes::optimize(&mut program);

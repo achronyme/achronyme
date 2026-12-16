@@ -87,7 +87,7 @@ struct LoweredCircuit {
 }
 
 /// Lower every `circuit` declaration in the file through the production
-/// pipeline (`ProveIrCompiler::compile_circuit` → `instantiate_lysis` →
+/// pipeline (`ProveIrCompiler::compile_circuit` → `instantiate` →
 /// `optimize`), in source order.
 ///
 /// `compile_circuit` accepts exactly one circuit declaration per source,
@@ -160,7 +160,7 @@ fn lower_single_circuit(
         source,
         Some(std::path::Path::new(path)),
     )?;
-    let mut program = prove_ir.instantiate_lysis(&std::collections::HashMap::new())?;
+    let mut program = prove_ir.instantiate(&std::collections::HashMap::new(), None)?;
     ir::passes::optimize(&mut program);
     Ok(LoweredCircuit {
         pub_names: flatten_input_names(&prove_ir.public_inputs),

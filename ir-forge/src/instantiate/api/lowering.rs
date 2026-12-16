@@ -7,11 +7,22 @@ use ir_core::IrProgram;
 
 use crate::extended_program::ExtendedIrProgram;
 use crate::lysis_lift::Walker;
-use crate::lysis_materialize::materialize_interning_sink;
 use crate::lysis_roundtrip::RoundTripError;
 
 use super::bundles::LysisSinkBundle;
 use super::errors::LysisInstantiateError;
+#[cfg(debug_assertions)]
+use super::profile::trace_lysis_program_profile;
+
+/// Parse a positive `usize` from an optional env-var value, falling
+/// back to `default` when it is missing, zero, or not a number.
+#[cfg(any(debug_assertions, test))]
+pub(super) fn positive_usize_or_default(value: Option<&str>, default: usize) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
 
 /// Drive a populated [`ExtendedIrProgram<F>`] through Walker →
 /// encode → decode → executor and return the still-populated
@@ -80,6 +91,11 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
     #[cfg(not(debug_assertions))]
     let decoded = bytecode;
 
+    #[cfg(debug_assertions)]
+    if std::env::var("ACH_LYSIS_PROFILE").as_deref() == Ok("1") {
+        trace_lysis_program_profile(&decoded);
+    }
+
     // The materialized stream's only consumer here is
     // `materialize_interning_sink`, which discards the interner's
     // span channels — span accumulation is skipped to avoid one
@@ -102,25 +118,23 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
     // instructions back to canonical form. Document new values
     // alongside `R1PP_ENABLED` in the workspace `CLAUDE.md`.
     #[cfg(debug_assertions)]
-    let mut sink = match std::env::var("LYSIS_STREAMING_WINDOW")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-    {
-        Some(window) => {
-            // `LYSIS_CHUNKED_OUTPUT=1` selects a per-chunk emission
-            // buffer instead of a single doubling Vec. Same dedup
-            // contract; the worst-case single allocation drops from
-            // the next Vec doubling target (multi-gigabyte at the
-            // boss-fight) to one chunk.
-            if std::env::var("LYSIS_CHUNKED_OUTPUT").as_deref() == Ok("1") {
-                InterningSink::<F>::with_streaming_window_chunked(window)
-            } else {
-                InterningSink::<F>::with_streaming_window(window)
+    let mut sink =
+        match positive_usize_or_default(std::env::var("LYSIS_STREAMING_WINDOW").ok().as_deref(), 0)
+        {
+            0 => InterningSink::<F>::without_span_tracking(),
+            window => {
+                // `LYSIS_CHUNKED_OUTPUT=1` selects a per-chunk emission
+                // buffer instead of a single doubling Vec. Same dedup
+                // contract; the worst-case single allocation drops from
+                // the next Vec doubling target (multi-gigabyte at the
+                // boss-fight) to one chunk.
+                if std::env::var("LYSIS_CHUNKED_OUTPUT").as_deref() == Ok("1") {
+                    InterningSink::<F>::with_streaming_window_chunked(window)
+                } else {
+                    InterningSink::<F>::with_streaming_window(window)
+                }
             }
-        }
-        None => InterningSink::<F>::without_span_tracking(),
-    };
+        };
     #[cfg(not(debug_assertions))]
     let mut sink = InterningSink::<F>::without_span_tracking();
     execute(
@@ -140,45 +154,19 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         slot_catalog: None,
     })
 }
+
+/// Reassembly path behind [`ProveIR::instantiate`]: lower through
+/// Lysis keeping `var_names` / `input_spans`, then materialize. SSA
+/// renumbering by the interner means the metadata maps may reference
+/// vars that no longer appear in the output — downstream passes treat
+/// missing entries gracefully (`Option<T>` returns).
+///
+/// [`ProveIR::instantiate`]: crate::ProveIR::instantiate
 pub(super) fn lower_extended_through_lysis<F: FieldBackend>(
     extended: ExtendedIrProgram<F>,
 ) -> Result<IrProgram<F>, LysisInstantiateError> {
-    lower_extended_through_lysis_with(extended, true)
-}
-
-/// Lean variant of [`lower_extended_through_lysis`]: the extended
-/// program's metadata maps are dropped on entry instead of being
-/// carried onto the output program, which comes back with empty
-/// `var_names` / `var_types` / `input_spans`. The
-/// instruction stream is identical to the full variant's.
-pub(super) fn lower_extended_through_lysis_lean<F: FieldBackend>(
-    extended: ExtendedIrProgram<F>,
-) -> Result<IrProgram<F>, LysisInstantiateError> {
-    lower_extended_through_lysis_with(extended, false)
-}
-
-fn lower_extended_through_lysis_with<F: FieldBackend>(
-    extended: ExtendedIrProgram<F>,
-    keep_metadata: bool,
-) -> Result<IrProgram<F>, LysisInstantiateError> {
-    let bundle = lower_extended_to_sink(extended, keep_metadata)?;
-    let instructions = materialize_interning_sink(bundle.sink);
-
-    // Reassemble: the materialised stream replaces the body, but
-    // metadata (var_names/var_types/input_spans) carries
-    // over from the ExtendedSink's parallel skeleton. SSA renumbering
-    // by the interner means the metadata maps may reference vars that
-    // no longer appear in the output — downstream passes treat
-    // missing entries gracefully (Option<T> returns).
-    let mut out = IrProgram::<F>::new();
-    let watermark = ssa_watermark(&instructions);
-    let final_next_var = watermark.max(bundle.next_var);
-    out.set_instructions(instructions);
-    out.set_next_var(final_next_var);
-    out.var_names = bundle.var_names;
-    out.var_types = HashMap::new();
-    out.input_spans = bundle.input_spans;
-    Ok(out)
+    let bundle = lower_extended_to_sink(extended, true)?;
+    Ok(bundle.into_program())
 }
 
 /// Highest result-var index across `insts` plus 1. Mirrors the

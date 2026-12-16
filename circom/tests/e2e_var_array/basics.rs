@@ -206,7 +206,7 @@ fn var_array_accumulator_witness_verify() {
 
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     ir::passes::optimize(&mut program);
 

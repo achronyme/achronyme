@@ -22,10 +22,12 @@
 //! [`NodeInterner`]: lysis::NodeInterner
 //! [`InterningSink`]: lysis::InterningSink
 
-use ir_core::Instruction;
+use ir_core::{Instruction, SlotCatalog, Visibility};
 use memory::FieldBackend;
 
-use crate::lysis_bridge::{instruction_from_kind, instruction_from_kind_owned};
+use crate::lysis_bridge::{
+    instruction_from_kind, instruction_from_kind_owned, ssa_var_from_node_id,
+};
 
 /// Consume a Lysis [`NodeInterner`] and produce a flat
 /// `Vec<Instruction<F>>` ready for the R1CS backend.
@@ -36,6 +38,39 @@ pub fn materialize_interner<F: FieldBackend>(
         .materialize()
         .into_iter()
         .map(|kind| instruction_from_kind(&kind))
+        .collect()
+}
+
+/// Consume a Lysis [`NodeInterner`] and resolve only typed
+/// [`lysis::InstructionKind::InputSlot`] entries through `slot_catalog`.
+///
+/// Unlike rewriting `__slot_N` strings after flattening, matching on
+/// `InstructionKind::InputSlot` preserves literal root inputs named
+/// `__slot_0` verbatim instead of panicking or colliding with a component slot.
+pub fn materialize_interner_with_catalog<F: FieldBackend>(
+    interner: lysis::NodeInterner<F>,
+    slot_catalog: Option<&SlotCatalog>,
+) -> Vec<Instruction<F>> {
+    let Some(catalog) = slot_catalog else {
+        return materialize_interner(interner);
+    };
+    interner
+        .into_instruction_stream()
+        .map(|kind| match kind {
+            lysis::InstructionKind::InputSlot {
+                result,
+                slot,
+                visibility,
+            } => Instruction::Input {
+                result: ssa_var_from_node_id(result),
+                name: catalog.format_name(slot),
+                visibility: match visibility {
+                    lysis::Visibility::Public => Visibility::Public,
+                    lysis::Visibility::Witness => Visibility::Witness,
+                },
+            },
+            other => instruction_from_kind_owned(other),
+        })
         .collect()
 }
 

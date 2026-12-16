@@ -601,7 +601,8 @@ impl<F: FieldBackend> ConstraintPool<F> {
     }
 }
 
-/// Linear / non-linear split storage enabled on proving paths (`--low-memory`).
+/// Linear / non-linear split storage enabled on the optimized R1CS paths
+/// (`ConstraintSystem::enable_compact_pool`).
 #[derive(Clone)]
 pub struct SplitPool<F: FieldBackend> {
     pub nonlinear: ConstraintPool<F>,

@@ -59,7 +59,6 @@ declare -a export_command=(
     --lib "$library_dir"
     --r1cs "$work_dir/export/circuit.r1cs"
     --wtns "$work_dir/export/witness.wtns"
-    --low-memory
 )
 
 if [[ "$dry_run" == true ]]; then

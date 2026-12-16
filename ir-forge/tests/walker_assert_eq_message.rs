@@ -9,7 +9,7 @@
 //! `assert_eq failed: values are not equal` shape instead of the
 //! user's string, breaking
 //! `cli/tests/circuit_test.rs::circuit_assert_eq_message_shown_on_failure`
-//! whenever the prove handler routes through `instantiate_lysis`.
+//! whenever the prove handler routes through `instantiate`.
 //!
 //! Solution: a sibling opcode `EmitAssertEqMsg { lhs, rhs, msg_idx }`
 //! references the const pool's `String` entry; the executor reads

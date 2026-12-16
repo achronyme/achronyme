@@ -1,8 +1,8 @@
 //! Lean-instantiate parity for the prove pipeline.
 //!
-//! Prove-bound CLI flows instantiate through the lean Lysis entry
-//! points (`instantiate_lysis_lean*`), which skip the program's
-//! metadata maps. This test pins the lean path against the full path
+//! Prove-bound CLI flows instantiate through the streaming Lysis entry
+//! point (`instantiate_sink`), which skips the program's metadata
+//! maps. This test pins the lean path against the full path
 //! on the exact pipeline those flows run: instantiate →
 //! `ir::passes::optimize` → bool_prop → R1CS emission → witness fill →
 //! O1 → substitution fixup → verify. Everything observable must be
@@ -70,9 +70,11 @@ fn run_prove_pipeline(
         .collect();
 
     let mut program = if lean {
-        prove_ir.instantiate_lysis_lean_with_outputs(&fe_captures, &compile_result.output_names)
+        prove_ir
+            .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
+            .map(ir_forge::LysisSinkBundle::into_program)
     } else {
-        prove_ir.instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        prove_ir.instantiate(&fe_captures, Some(&compile_result.output_names))
     }
     .unwrap_or_else(|e| panic!("{name}: instantiation (lean={lean}) failed: {e}"));
 

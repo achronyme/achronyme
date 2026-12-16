@@ -22,7 +22,7 @@ use super::EvalError;
 ///     None,
 /// )
 /// .unwrap()
-/// .instantiate_lysis(&HashMap::new())
+/// .instantiate(&HashMap::new(), None)
 /// .unwrap();
 /// let mut inputs = HashMap::new();
 /// inputs.insert("x".to_string(), FieldElement::from_u64(42));

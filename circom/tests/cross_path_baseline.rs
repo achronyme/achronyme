@@ -89,15 +89,15 @@ fn run_template_lysis(
 
     let baseline_for = |lean: bool| -> Result<FrozenBaseline, String> {
         let mut program: IrProgram<Bn254Fr> = if lean {
-            prove_ir.instantiate_lysis_lean_with_outputs::<Bn254Fr>(
-                &fe_captures,
-                &compile_result.output_names,
-            )
+            prove_ir
+                .instantiate_sink::<Bn254Fr>(
+                    &fe_captures,
+                    Some(&compile_result.output_names),
+                    false,
+                )
+                .map(ir_forge::LysisSinkBundle::into_program)
         } else {
-            prove_ir.instantiate_lysis_with_outputs::<Bn254Fr>(
-                &fe_captures,
-                &compile_result.output_names,
-            )
+            prove_ir.instantiate::<Bn254Fr>(&fe_captures, Some(&compile_result.output_names))
         }
         .map_err(|e| format!("[{name}] instantiate (lean={lean}) failed: {e}"))?;
 

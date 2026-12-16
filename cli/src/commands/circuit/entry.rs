@@ -11,7 +11,7 @@ use super::super::ErrorFormat;
 use super::bn254::Bn254Ops;
 use super::inputs::{parse_inputs, parse_inputs_toml};
 use super::plonkish::run_plonkish_pipeline;
-use super::r1cs::run_r1cs_pipeline;
+use super::r1cs::{run_r1cs_pipeline, R1csSource};
 use crate::commands::r1cs_proof::Groth16Field;
 use crate::style::Styler;
 
@@ -230,20 +230,58 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
     }
 
     // 1. Compile to ProveIR and instantiate to IR SSA via Lysis.
+    //
+    // Optimized R1CS always takes the streaming pipeline: the slotted
+    // direct walk interns straight into the Lysis sink, the fused pass
+    // pipeline runs over the interner's emission events, and the result
+    // streams into R1CS emission — no `Vec<Instruction<F>>` is ever
+    // materialized. `--circuit-stats` reads the same stream and never
+    // changes the pipeline. The materialized program is kept only for
+    // flows that need to print or walk it: `--no-optimize`, `--dump-ir`,
+    // and the Plonkish backend.
     let source_path = std::path::Path::new(path);
     let prove_ir = ProveIrCompiler::<F>::compile_circuit(&source, Some(source_path))
         .map_err(render_prove_ir_error)?;
-    let mut program = prove_ir
-        .instantiate_lysis(&std::collections::HashMap::new())
-        .map_err(render_lysis_instantiate_error)?;
+    let no_captures = HashMap::new();
+    let streaming_r1cs = backend == "r1cs" && !no_optimize && !dump_ir;
+    let (mut program, fused_stream, fused_slot_catalog, fused_stats, fused_proven_dense) =
+        if streaming_r1cs {
+            let bundle = prove_ir
+                .instantiate_sink::<F>(&no_captures, None, true)
+                .map_err(render_lysis_instantiate_error)?;
+            let outcome = ir::passes::fused::optimize_lean_sink_streaming(bundle);
+            (
+                None,
+                Some(outcome.stream),
+                outcome.slot_catalog,
+                Some(outcome.stats),
+                outcome.proven_booleans,
+            )
+        } else {
+            let program = prove_ir
+                .instantiate(&no_captures, None)
+                .map_err(render_lysis_instantiate_error)?;
+            (Some(program), None, None, None, None)
+        };
 
     if verbose {
-        eprintln!("    {}: {} instructions", style.cyan("IR"), program.len());
+        let ir_len = fused_stats.as_ref().map_or_else(
+            || program.as_ref().map_or(0, |p| p.len()),
+            |s| s.total_before,
+        );
+        eprintln!("    {}: {} instructions", style.cyan("IR"), ir_len);
     }
 
     // 2. Optimize (unless --no-optimize)
     if !no_optimize {
-        let stats = ir::passes::optimize(&mut program);
+        let stats = match fused_stats {
+            Some(stats) => stats,
+            None => ir::passes::optimize(
+                program
+                    .as_mut()
+                    .expect("program present when not using the streaming path"),
+            ),
+        };
         let eliminated = stats.const_fold_converted
             + stats.dce_eliminated
             + stats.tautological_asserts_eliminated;
@@ -273,9 +311,18 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
 
         // W003: warn about unbounded comparisons (~761 constraints each)
         if !stats.bound_inference.unbounded.is_empty() {
+            // The streaming sink carries no variable names. W003 is rare
+            // and `.ach` circuits are small, so recover the name table by
+            // materializing once, only when the warning actually fires.
+            let name_table = if program.is_none() {
+                prove_ir.instantiate::<F>(&no_captures, None).ok()
+            } else {
+                None
+            };
+            let names = program.as_ref().or(name_table.as_ref());
             for &(_, lhs, rhs) in &stats.bound_inference.unbounded {
-                let lhs_name = program.get_name(lhs).unwrap_or("%?");
-                let rhs_name = program.get_name(rhs).unwrap_or("%?");
+                let lhs_name = names.and_then(|p| p.get_name(lhs)).unwrap_or("%?");
+                let rhs_name = names.and_then(|p| p.get_name(rhs)).unwrap_or("%?");
                 eprintln!(
                     "{}: unbounded comparison between `{}` and `{}` uses ~761 constraints",
                     style.warning("warning[W003]"),
@@ -313,6 +360,9 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
 
     // 3. If --dump-ir, print the IR and exit
     if dump_ir {
+        let program = program
+            .as_ref()
+            .expect("--dump-ir disables the streaming path");
         println!("== Circuit IR for {} ==\n", path);
         print!("{program}");
         let n = program.len();
@@ -329,7 +379,11 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
     }
 
     // 4. Analyze for under-constrained inputs
-    let warnings = ir::passes::analyze(&program);
+    let warnings = match (fused_stream.as_ref(), program.as_ref()) {
+        (Some(stream), _) => stream.taint_warnings(),
+        (None, Some(program)) => ir::passes::analyze(program),
+        (None, None) => unreachable!("either the stream or the program is present"),
+    };
     for w in &warnings {
         let span = w
             .span()
@@ -339,25 +393,49 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
         super::super::emit_diagnostic(&diag, &source, error_format);
     }
 
-    // Bool propagation
-    let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
-    if verbose && !proven.is_empty() {
+    // Bool propagation. The fused optimizer already computed the exact
+    // post-DCE proven-boolean bitset on its fast path; reuse it.
+    let proven_dense =
+        fused_proven_dense.unwrap_or_else(|| match (fused_stream.as_ref(), program.as_ref()) {
+            (Some(stream), _) => stream.compute_proven_boolean_dense(),
+            (None, Some(program)) => ir::passes::bool_prop::compute_proven_boolean_dense(program),
+            (None, None) => unreachable!("either the stream or the program is present"),
+        });
+    if verbose && !proven_dense.is_empty() {
         eprintln!(
             "    {}: {} proven",
             style.cyan("Boolean propagation"),
-            proven.len()
+            proven_dense.len()
         );
     }
 
     // Build the backend-independent IR estimate now. The R1CS branch attaches
-    // the exact finalized constraint count after backend optimization.
-    let circuit_stats =
-        super::super::circuit_stats::collect(circuit_stats, path, &program, &proven);
+    // the exact finalized constraint count after backend optimization. On the
+    // streaming path the estimate is read off the stream by reference —
+    // `--circuit-stats` never forces the materialized pipeline.
+    let circuit_stats = match (fused_stream.as_ref(), program.as_ref()) {
+        (Some(stream), _) => super::super::circuit_stats::collect_from_stream(
+            circuit_stats,
+            path,
+            stream,
+            &proven_dense,
+        ),
+        (None, Some(program)) => {
+            super::super::circuit_stats::collect(circuit_stats, path, program, &proven_dense)
+        }
+        (None, None) => unreachable!("either the stream or the program is present"),
+    };
 
     match backend {
         "r1cs" => {
+            let r1cs_source = match (fused_stream, program.as_ref()) {
+                (Some(stream), _) => R1csSource::Stream(Box::new(stream), fused_slot_catalog),
+                (None, Some(program)) => R1csSource::Program(program),
+                (None, None) => unreachable!("either the stream or the program is present"),
+            };
             let final_constraints = run_r1cs_pipeline(
-                &program,
+                r1cs_source,
+                &prove_ir,
                 r1cs_path,
                 wtns_path,
                 resolved_inputs.as_ref(),
@@ -367,7 +445,7 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
                 &style,
                 verbose,
                 no_optimize,
-                &proven,
+                proven_dense,
                 key_source,
             )?;
             super::super::circuit_stats::print(circuit_stats, Some(final_constraints));
@@ -375,8 +453,11 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
         }
         "plonkish" => {
             super::super::circuit_stats::print(circuit_stats, None);
+            let proven: std::collections::HashSet<ir::SsaVar> = proven_dense.iter().collect();
             run_plonkish_pipeline(
-                &program,
+                program
+                    .as_ref()
+                    .expect("the Plonkish backend disables the streaming path"),
                 resolved_inputs.as_ref(),
                 prove,
                 plonkish_json_path,
