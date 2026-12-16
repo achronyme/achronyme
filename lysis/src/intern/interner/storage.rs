@@ -390,6 +390,23 @@ impl<F: FieldBackend> ChunkedNodeMap<F> {
         Some(old.1)
     }
 
+    /// Binary-search the key whose node id is `id`. Sound only while
+    /// entries sit in ascending-id insertion order — i.e. on a map that
+    /// has never seen `swap_remove` (the eager interner).
+    pub(crate) fn key_by_ascending_id(&self, id: NodeId) -> Option<&NodeKey<F>> {
+        let (mut lo, mut hi) = (0usize, self.len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (key, meta) = self.get_index_unchecked(mid);
+            match meta.id.raw().cmp(&id.raw()) {
+                std::cmp::Ordering::Equal => return Some(key),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&NodeKey<F>, &NodeMeta)> {
         self.chunks
             .iter()

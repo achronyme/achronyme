@@ -221,3 +221,72 @@ fn lean_prove_parity_poseidon() {
         &u64_inputs(&[("inputs_0", 1), ("inputs_1", 2), ("initialState", 0)]),
     );
 }
+
+/// Instruction-for-instruction pin on circuits whose walk emits
+/// symbolic loops (dynamic shifts, symbolic array reads / writes with
+/// lazily synthesized slots): the streaming entry point replays them
+/// directly and must materialize the exact stream `instantiate`
+/// produces, on both the unslotted and the slotted walk — and the
+/// slotted walk keeps its `SlotCatalog`.
+fn assert_sink_stream_matches_full(circom_file: &str) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let path = manifest_dir.join(circom_file);
+    let lib_dirs = vec![manifest_dir.join("test/circomlib")];
+    let compile_result = circom::compile_file(&path, &lib_dirs)
+        .unwrap_or_else(|e| panic!("{circom_file}: compilation failed: {e}"));
+    let prove_ir = &compile_result.prove_ir;
+    let fe_captures: HashMap<String, Fe> = compile_result
+        .capture_values
+        .iter()
+        .map(|(k, v)| (k.clone(), Fe::from_u64(*v)))
+        .collect();
+    let outputs = Some(&compile_result.output_names);
+
+    let full = prove_ir
+        .instantiate(&fe_captures, outputs)
+        .unwrap_or_else(|e| panic!("{circom_file}: instantiate failed: {e}"));
+    for slotted in [false, true] {
+        let bundle = prove_ir
+            .instantiate_sink(&fe_captures, outputs, slotted)
+            .unwrap_or_else(|e| panic!("{circom_file}: instantiate_sink failed: {e}"));
+        assert_eq!(
+            bundle.slot_catalog.is_some(),
+            slotted,
+            "{circom_file}: slot catalog presence (slotted={slotted})"
+        );
+        let lean = bundle.into_program();
+        assert_eq!(
+            lean.instructions.len(),
+            full.instructions.len(),
+            "{circom_file}: instruction count (slotted={slotted})"
+        );
+        for (i, (l, f)) in lean
+            .instructions
+            .iter()
+            .zip(full.instructions.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                format!("{l:?}"),
+                format!("{f:?}"),
+                "{circom_file}: instruction {i} diverged (slotted={slotted})"
+            );
+        }
+        assert_eq!(lean.next_var, full.next_var, "{circom_file}: next_var");
+    }
+}
+
+#[test]
+fn sink_stream_matches_full_on_sha256_64() {
+    assert_sink_stream_matches_full("test/circomlib/sha256_test.circom");
+}
+
+#[test]
+fn sink_stream_matches_full_on_sha256_8() {
+    assert_sink_stream_matches_full("test/circomlib/sha256_8_test.circom");
+}
+
+#[test]
+fn sink_stream_matches_full_on_sha256_compression() {
+    assert_sink_stream_matches_full("test/circomlib/sha256compression_test.circom");
+}

@@ -5,11 +5,12 @@
 //! **Streaming** — [`ProveIR::instantiate_sink`] returns a
 //! [`LysisSinkBundle<F>`]: the populated interning sink, ready for
 //! `ir::passes::fused::optimize_lean_sink{,_streaming}` and the R1CS
-//! backend, without ever materializing a `Vec<Instruction<F>>`. All-
-//! Plain walks intern directly (see [`direct_sink`]); a walk that emits
-//! symbolic nodes (rolled loops, dynamic shifts, indexed effects)
-//! re-runs through the extended-body cable (`ExtendedSink` → Walker →
-//! bytecode → executor). The bundle carries no name / span metadata.
+//! backend, without ever materializing a `Vec<Instruction<F>>`. The
+//! walk interns directly in a single pass (see [`direct_sink`]):
+//! Plain emissions go straight to the interner, and symbolic loops
+//! (with their dynamic shifts / indexed reads and effects) are
+//! buffered and replayed per iteration. The bundle carries no name /
+//! span metadata.
 //!
 //! **Materialized** — [`ProveIR::instantiate`] returns a flat
 //! [`IrProgram<F>`] with `var_names` / `input_spans` preserved, for
@@ -31,6 +32,7 @@ mod direct_core;
 #[cfg(test)]
 mod direct_plain;
 mod direct_sink;
+mod direct_symbolic;
 mod errors;
 mod lowering;
 #[cfg(debug_assertions)]
@@ -41,6 +43,8 @@ mod walk;
 mod tests;
 #[cfg(test)]
 mod tests_direct;
+#[cfg(test)]
+mod tests_symbolic;
 
 use std::collections::{HashMap, HashSet};
 
@@ -57,7 +61,7 @@ pub use bundles::LysisSinkBundle;
 pub use errors::LysisInstantiateError;
 
 use direct_sink::instantiate_direct_sink;
-use lowering::{lower_extended_through_lysis, lower_extended_to_sink};
+use lowering::lower_extended_through_lysis;
 use walk::{assemble_extended, run_walk};
 
 /// `Some(empty)` and `None` select the same walk: no public-output
@@ -106,16 +110,13 @@ impl ProveIR {
     /// populated [`LysisSinkBundle<F>`] without materializing an
     /// `IrProgram`.
     ///
-    /// All-Plain walks (every circom-frontend body) intern directly,
-    /// skipping the extended-body Vec and the Walker → bytecode →
-    /// executor cable. With `slotted == true` that direct walk emits
-    /// compact `SlotId(u32)` handles backed by a run-coalesced
-    /// [`ir_core::SlotCatalog`] (returned in `slot_catalog`) instead of
-    /// allocating one mangled component-signal `String` per input.
-    ///
-    /// A walk that emits symbolic nodes falls back to the extended-body
-    /// cable; the fallback bundle always has `slot_catalog: None`, so
-    /// callers must handle both shapes regardless of `slotted`.
+    /// The walk interns directly, skipping the extended-body Vec and
+    /// the Walker → bytecode → executor cable; symbolic loops are
+    /// replayed per iteration inside the same pass. With
+    /// `slotted == true` the walk emits compact `SlotId(u32)` handles
+    /// backed by a run-coalesced [`ir_core::SlotCatalog`] instead of
+    /// allocating one mangled component-signal `String` per input, and
+    /// `slot_catalog` is `Some` exactly when `slotted` is.
     ///
     /// The bundle's metadata maps are empty and its `next_var` is the
     /// walk counter — materializing consumers must apply the
@@ -130,20 +131,16 @@ impl ProveIR {
         slotted: bool,
     ) -> Result<LysisSinkBundle<F>, LysisInstantiateError> {
         let output_names = normalize_outputs(output_names);
-        if let Some((sink, next_var, slot_catalog)) =
-            instantiate_direct_sink::<F>(self, captures, output_names, slotted)?
-        {
-            return Ok(LysisSinkBundle {
-                sink,
-                next_var,
-                var_names: HashMap::new(),
-                var_types: HashMap::new(),
-                input_spans: HashMap::new(),
-                slot_catalog,
-            });
-        }
-        let extended = self.instantiate_extended_inner::<F>(captures, output_names, true)?;
-        lower_extended_to_sink(extended, false)
+        let (sink, next_var, slot_catalog) =
+            instantiate_direct_sink::<F>(self, captures, output_names, slotted)?;
+        Ok(LysisSinkBundle {
+            sink,
+            next_var,
+            var_names: HashMap::new(),
+            var_types: HashMap::new(),
+            input_spans: HashMap::new(),
+            slot_catalog,
+        })
     }
 
     /// **Materialized entry point.** Instantiate this template through

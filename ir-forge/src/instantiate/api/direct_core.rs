@@ -13,17 +13,21 @@
 //! through the same [`WalkError`] variants — so the interner assigns
 //! identical `NodeId`s and the materialized stream is byte-identical.
 //!
-//! The walk-facing sink and the fallback contract for non-Plain
-//! bodies live in [`super::direct_sink`]. The core is generic over
-//! [`IrSink`] so the chunk-draining path can share it.
+//! The walk-facing sink lives in [`super::direct_sink`]; the symbolic
+//! constructs (rolled loops, symbolic reads / writes / shifts) replay
+//! through [`super::direct_symbolic`]. The core is generic over
+//! [`DirectTarget`] so the chunk-draining path can share it.
 
-use lysis::{InstructionKind, IrSink, NodeId};
+use lysis::{InstructionKind, NodeId};
 use lysis_types::WitnessCallBody as LysisWitnessCallBody;
 use memory::{FieldBackend, FieldElement};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ir_core::{Instruction, SsaVar, Visibility};
 
 use crate::lysis_lift::WalkError;
+
+use super::direct_symbolic::DirectTarget;
 
 const BIT_LIMIT: u32 = u8::MAX as u32;
 
@@ -31,14 +35,27 @@ const BIT_LIMIT: u32 = u8::MAX as u32;
 pub(super) struct DirectInternState {
     /// Dense `SsaVar.0` → `NodeId` map (the walk numbers vars
     /// sequentially, so a Vec beats a hash map at circuit scale).
-    map: Vec<Option<NodeId>>,
+    pub(super) map: Vec<Option<NodeId>>,
     /// Memoized `Const(1)` for the desugared forms — the walker's
     /// lazy `one` register. Interner dedup makes the memo an
     /// optimization only: a body-level `Const(1)` interns to it.
-    one: Option<NodeId>,
+    pub(super) one: Option<NodeId>,
     /// First error, surfaced after the walk through the same
     /// [`WalkError`] variants the cable raises. Sticky.
-    error: Option<WalkError>,
+    pub(super) error: Option<WalkError>,
+    /// Nesting depth of the symbolic-loop replay in progress; `0` on
+    /// the top-level walk, where none of the fields below are touched.
+    pub(super) replay_depth: usize,
+    /// Walker-style `i64` const-prop over the vars the replayed body
+    /// defines. Empty outside a replay.
+    pub(super) walker_const: FxHashMap<SsaVar, i64>,
+    /// Vars defined by the outermost replayed body (nested bodies and
+    /// iteration vars included): `walker_const` is authoritative for
+    /// these. Empty outside a replay.
+    pub(super) replay_defined: FxHashSet<SsaVar>,
+    /// Structural const-fold memo for nodes interned outside a replay.
+    /// Only populated when a symbolic construct asks.
+    pub(super) node_const_memo: FxHashMap<NodeId, Option<i64>>,
 }
 
 impl DirectInternState {
@@ -47,6 +64,10 @@ impl DirectInternState {
             map: Vec::new(),
             one: None,
             error: None,
+            replay_depth: 0,
+            walker_const: FxHashMap::default(),
+            replay_defined: FxHashSet::default(),
+            node_const_memo: FxHashMap::default(),
         }
     }
 
@@ -54,7 +75,11 @@ impl DirectInternState {
         self.error.take()
     }
 
-    fn bind(&mut self, var: SsaVar, id: NodeId) {
+    pub(super) fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub(super) fn bind(&mut self, var: SsaVar, id: NodeId) {
         let idx = var.0 as usize;
         if idx >= self.map.len() {
             self.map.resize(idx + 1, None);
@@ -62,7 +87,7 @@ impl DirectInternState {
         self.map[idx] = Some(id);
     }
 
-    fn resolve(&mut self, var: SsaVar) -> Option<NodeId> {
+    pub(super) fn resolve(&mut self, var: SsaVar) -> Option<NodeId> {
         let found = self.map.get(var.0 as usize).copied().flatten();
         if found.is_none() {
             self.error.get_or_insert(WalkError::UndefinedSsaVar(var));
@@ -70,7 +95,7 @@ impl DirectInternState {
         found
     }
 
-    fn guard_bits(&mut self, kind: &'static str, got: u32) -> bool {
+    pub(super) fn guard_bits(&mut self, kind: &'static str, got: u32) -> bool {
         if got > BIT_LIMIT {
             self.error.get_or_insert(WalkError::OperandOutOfRange {
                 kind,
@@ -82,7 +107,7 @@ impl DirectInternState {
         true
     }
 
-    fn one_id<F: FieldBackend, S: IrSink<F>>(&mut self, sink: &mut S) -> NodeId {
+    pub(super) fn one_id<F: FieldBackend, S: DirectTarget<F>>(&mut self, sink: &mut S) -> NodeId {
         if let Some(id) = self.one {
             return id;
         }
@@ -94,7 +119,7 @@ impl DirectInternState {
         id
     }
 
-    fn pure_bin<F: FieldBackend, S: IrSink<F>>(
+    fn pure_bin<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &mut S,
         result: SsaVar,
@@ -111,7 +136,7 @@ impl DirectInternState {
 
     /// Emit a slotted internal input (`InputSlot`) directly into `sink` without
     /// constructing a mangled `String`.
-    pub(super) fn feed_input_slot<F: FieldBackend, S: IrSink<F>>(
+    pub(super) fn feed_input_slot<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &mut S,
         result: SsaVar,
@@ -131,17 +156,23 @@ impl DirectInternState {
             },
         });
         self.bind(result, id);
+        if self.replay_depth > 0 {
+            self.walker_const.remove(&result);
+        }
     }
 
     /// Feed one Plain instruction, performing the same sink-call
     /// sequence the executor performs for the walker's lowering of it.
-    pub(super) fn feed_plain<F: FieldBackend, S: IrSink<F>>(
+    pub(super) fn feed_plain<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &mut S,
         inst: Instruction<F>,
     ) {
         if self.error.is_some() {
             return;
+        }
+        if self.replay_depth > 0 {
+            self.track_const(sink, &inst);
         }
         match inst {
             Instruction::Const { result, value } => {

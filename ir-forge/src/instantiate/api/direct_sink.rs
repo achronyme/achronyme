@@ -1,9 +1,9 @@
 //! The [`InstrSink`] adapter and entry point for the direct interning
-//! path. The per-instruction mirror lives in [`super::direct_core`];
-//! this module owns the walk-facing surface: the sink that feeds
-//! Plain instructions into the interner (and poisons itself on
-//! symbolic emission), and the entry `ProveIR::instantiate_sink` calls
-//! before falling back to the extended-body cable.
+//! path. The per-instruction mirror lives in [`super::direct_core`]
+//! and the symbolic replay in [`super::direct_symbolic`]; this module
+//! owns the walk-facing surface: the sink that feeds top-level
+//! emissions straight into the interner and buffers symbolic loop
+//! bodies for replay, and the entry `ProveIR::instantiate_sink` calls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,23 +19,25 @@ use crate::types::ProveIR;
 
 use super::super::InstrSink;
 use super::direct_core::DirectInternState;
+use super::direct_symbolic::DirectOp;
 use super::errors::LysisInstantiateError;
 use super::walk::run_walk_with_catalog;
 
 /// [`InstrSink`] that feeds the instantiate walk straight into an
 /// interner. Borrows entry-owned state (the `ExtendedSink` pattern)
-/// so the entry function inspects poison/error after `run_walk`
-/// consumed the box.
+/// so the entry function inspects the error after `run_walk` consumed
+/// the box.
 pub(super) struct InterningDirectSink<'a, F: FieldBackend> {
     state: &'a mut DirectInternState,
     interner: &'a mut InterningSink<F>,
     next_var: &'a mut u64,
-    poisoned: &'a mut bool,
+    /// One buffer per open symbolic loop, innermost last. Empty on the
+    /// top-level walk, where every emission interns immediately.
+    loop_frames: Vec<Vec<DirectOp<F>>>,
     /// Dense transient type table — same lean behavior as
     /// `ExtendedSink::new_lean`, so the ternary type-propagation in
     /// the emitters reads identical answers and the walk emits the
-    /// identical instruction stream. Stays live after poisoning for
-    /// the same reason.
+    /// identical instruction stream.
     lean_types: Vec<Option<IrType>>,
 }
 
@@ -44,19 +46,14 @@ impl<'a, F: FieldBackend> InterningDirectSink<'a, F> {
         state: &'a mut DirectInternState,
         interner: &'a mut InterningSink<F>,
         next_var: &'a mut u64,
-        poisoned: &'a mut bool,
     ) -> Self {
         Self {
             state,
             interner,
             next_var,
-            poisoned,
+            loop_frames: Vec::new(),
             lean_types: Vec::new(),
         }
-    }
-
-    fn poison(&mut self) {
-        *self.poisoned = true;
     }
 }
 
@@ -69,16 +66,23 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
 
     fn push_inst(&mut self, inst: Instruction<F>, _span: Option<&SpanRange>) -> SsaVar {
         let var = inst.result_var();
-        if !*self.poisoned {
-            self.state.feed_plain(self.interner, inst);
+        match self.loop_frames.last_mut() {
+            Some(frame) => frame.push(DirectOp::Plain(inst)),
+            None => self.state.feed_plain(self.interner, inst),
         }
         var
     }
 
     fn push_input_slot(&mut self, result: SsaVar, slot: SlotId, visibility: Visibility) -> SsaVar {
-        if !*self.poisoned {
-            self.state
-                .feed_input_slot(self.interner, result, slot, visibility);
+        match self.loop_frames.last_mut() {
+            Some(frame) => frame.push(DirectOp::InputSlot {
+                result,
+                slot,
+                visibility,
+            }),
+            None => self
+                .state
+                .feed_input_slot(self.interner, result, slot, visibility),
         }
         result
     }
@@ -87,10 +91,6 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
 
     fn keeps_metadata(&self) -> bool {
         false
-    }
-
-    fn is_poisoned(&self) -> bool {
-        *self.poisoned
     }
 
     fn set_type(&mut self, var: SsaVar, ty: IrType) {
@@ -112,53 +112,112 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
     }
 
     fn begin_symbolic_loop(&mut self) {
-        self.poison();
+        self.loop_frames.push(Vec::new());
     }
 
-    fn finish_symbolic_loop(&mut self, _iter_var: SsaVar, _start: i64, _end: i64) {
-        self.poison();
+    fn finish_symbolic_loop(&mut self, iter_var: SsaVar, start: i64, end: i64) {
+        let body = self
+            .loop_frames
+            .pop()
+            .expect("finish_symbolic_loop without matching begin_symbolic_loop");
+        match self.loop_frames.last_mut() {
+            Some(outer) => outer.push(DirectOp::LoopUnroll {
+                iter_var,
+                start,
+                end,
+                body,
+            }),
+            // Outermost loop closed: replay it now. A walk that already
+            // failed has nothing left to intern.
+            None => {
+                if !self.state.has_error() {
+                    self.state
+                        .feed_loop_unroll(self.interner, iter_var, start, end, &body);
+                }
+            }
+        }
     }
 
     fn push_symbolic_indexed_effect(
         &mut self,
-        _kind: IndexedEffectKind,
-        _array_slots: Vec<SsaVar>,
-        _index_var: SsaVar,
-        _value_var: Option<SsaVar>,
+        kind: IndexedEffectKind,
+        array_slots: Vec<SsaVar>,
+        index_var: SsaVar,
+        value_var: Option<SsaVar>,
         _span: Option<SpanRange>,
     ) {
-        self.poison();
+        match self.loop_frames.last_mut() {
+            Some(frame) => frame.push(DirectOp::SymbolicIndexedEffect {
+                kind,
+                array_slots,
+                index_var,
+                value_var,
+            }),
+            None => self.state.feed_symbolic_indexed_effect(
+                self.interner,
+                kind,
+                &array_slots,
+                index_var,
+                value_var,
+            ),
+        }
     }
 
     fn push_symbolic_array_read(
         &mut self,
-        _result_var: SsaVar,
-        _array_slots: Vec<SsaVar>,
-        _index_var: SsaVar,
+        result_var: SsaVar,
+        array_slots: Vec<SsaVar>,
+        index_var: SsaVar,
         _span: Option<SpanRange>,
     ) {
-        self.poison();
+        match self.loop_frames.last_mut() {
+            Some(frame) => frame.push(DirectOp::SymbolicArrayRead {
+                result_var,
+                array_slots,
+                index_var,
+            }),
+            None => self.state.feed_symbolic_array_read(
+                self.interner,
+                result_var,
+                &array_slots,
+                index_var,
+            ),
+        }
     }
 
     fn push_symbolic_shift(
         &mut self,
-        _result_var: SsaVar,
-        _operand_var: SsaVar,
-        _shift_var: SsaVar,
-        _num_bits: u32,
-        _direction: ShiftDirection,
+        result_var: SsaVar,
+        operand_var: SsaVar,
+        shift_var: SsaVar,
+        num_bits: u32,
+        direction: ShiftDirection,
         _span: Option<SpanRange>,
     ) {
-        self.poison();
+        match self.loop_frames.last_mut() {
+            Some(frame) => frame.push(DirectOp::SymbolicShift {
+                result_var,
+                operand_var,
+                shift_var,
+                num_bits,
+                direction,
+            }),
+            None => self.state.feed_symbolic_shift(
+                self.interner,
+                result_var,
+                operand_var,
+                shift_var,
+                num_bits,
+                direction,
+            ),
+        }
     }
 }
 
 /// Run the instantiate walk straight into an eager interner and hand
-/// back the still-populated sink plus the walk's SSA counter. Returns
-/// `Ok(None)` when the walk emitted a symbolic node (rolled loop /
-/// dynamic shift / indexed effect) — the caller falls back to the
-/// extended-body cable by re-running the walk; the partial interner
-/// state is discarded.
+/// back the still-populated sink plus the walk's SSA counter. Symbolic
+/// loops are buffered and replayed per iteration, so the walk always
+/// completes in a single pass.
 ///
 /// With `use_slot_catalog == true` the walk allocates compact
 /// `SlotId(u32)` handles in a run-coalesced [`SlotCatalog`] instead of
@@ -174,14 +233,12 @@ pub(super) fn instantiate_direct_sink<F: FieldBackend>(
     captures: &HashMap<String, FieldElement<F>>,
     output_names: Option<&HashSet<String>>,
     use_slot_catalog: bool,
-) -> Result<Option<DirectSinkOutput<F>>, LysisInstantiateError> {
+) -> Result<DirectSinkOutput<F>, LysisInstantiateError> {
     let mut interner = InterningSink::<F>::without_span_tracking();
     let mut state = DirectInternState::new();
     let mut next_var = 0u64;
-    let mut poisoned = false;
     let catalog = {
-        let sink =
-            InterningDirectSink::new(&mut state, &mut interner, &mut next_var, &mut poisoned);
+        let sink = InterningDirectSink::new(&mut state, &mut interner, &mut next_var);
         run_walk_with_catalog::<F>(
             prove_ir,
             captures,
@@ -190,9 +247,6 @@ pub(super) fn instantiate_direct_sink<F: FieldBackend>(
             use_slot_catalog,
         )?
     };
-    if poisoned {
-        return Ok(None);
-    }
     if let Some(err) = state.take_error() {
         return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
     }
@@ -201,7 +255,7 @@ pub(super) fn instantiate_direct_sink<F: FieldBackend>(
         use_slot_catalog,
         "the walk returns a SlotCatalog exactly when one was requested"
     );
-    Ok(Some((interner, next_var, catalog)))
+    Ok((interner, next_var, catalog))
 }
 
 /// `(sink, walk counter, slot catalog)` — see [`instantiate_direct_sink`].

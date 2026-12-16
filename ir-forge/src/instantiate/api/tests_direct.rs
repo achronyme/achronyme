@@ -1,6 +1,6 @@
-//! Differential pins for the direct interning path: the synthetic
+//! Differential pin for the direct interning core: the synthetic
 //! all-Plain body covering the walker-desugared forms (unreachable
-//! from real fixtures) and the rolled-loop fallback.
+//! from real fixtures). Symbolic-loop pins live in `tests_symbolic`.
 
 use std::collections::HashMap;
 
@@ -8,7 +8,6 @@ use ir_core::{Instruction, SsaVar};
 use memory::Bn254Fr;
 
 use crate::extended::ExtendedInstruction;
-use crate::test_utils::compile_circuit;
 
 type F = Bn254Fr;
 
@@ -204,44 +203,4 @@ fn direct_core_matches_cable_on_desugared_forms() {
         assert_eq!(format!("{d:?}"), format!("{c:?}"));
     }
     assert_eq!(direct_next_var, cable_program.next_var);
-}
-
-#[test]
-fn sink_entry_falls_back_to_cable_on_rolled_loop_bodies() {
-    // The direct interning path serves all-Plain walks only; a body
-    // that emits a symbolic LoopUnroll poisons the direct sink and the
-    // sink entry re-runs the walk through the extended-body cable.
-    // Pin: the fallback output matches the materialized entry's stream
-    // on both the unslotted and slotted requests, and the fallback
-    // never carries a SlotCatalog.
-    let source = "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], arr[i]) }\nassert(out == out)";
-    let prove_ir = compile_circuit(source).expect("compile_circuit");
-
-    let extended = prove_ir
-        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
-        .expect("instantiate_extended_inner");
-    assert!(
-        !extended.is_fully_plain(),
-        "fixture precondition: the body must exercise the fallback"
-    );
-
-    let full = prove_ir
-        .instantiate::<F>(&HashMap::new(), None)
-        .expect("instantiate");
-    for slotted in [false, true] {
-        let bundle = prove_ir
-            .instantiate_sink::<F>(&HashMap::new(), None, slotted)
-            .expect("instantiate_sink");
-        assert!(
-            bundle.slot_catalog.is_none(),
-            "the extended-cable fallback never returns a SlotCatalog"
-        );
-        let lean = bundle.into_program();
-
-        assert_eq!(lean.instructions.len(), full.instructions.len());
-        for (l, f) in lean.instructions.iter().zip(full.instructions.iter()) {
-            assert_eq!(format!("{l:?}"), format!("{f:?}"));
-        }
-        assert_eq!(lean.next_var, full.next_var);
-    }
 }

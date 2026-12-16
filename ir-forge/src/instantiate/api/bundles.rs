@@ -30,7 +30,7 @@ pub struct LysisSinkBundle<F: FieldBackend> {
     pub var_types: HashMap<SsaVar, ir_core::IrType>,
     pub input_spans: HashMap<String, diagnostics::SpanRange>,
     /// Populated on slotted proving paths
-    /// (`instantiate_sink(.., slotted = true)` on an all-Plain walk) to
+    /// (`instantiate_sink(.., slotted = true)`) to
     /// resolve `SideEffect::InputSlot(SlotId)` back to component signal
     /// names on demand and drive zero-string `SlottedWitnessEnv` hint
     /// replay.
