@@ -4,7 +4,7 @@ use super::*;
 fn dce_preserves_range_check_unused_result() {
     // range_check(x, 8) — result not used in assert_eq, but must not be eliminated
     let source = "range_check(x, 8)";
-    let mut program = IrLowering::<memory::Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let mut program = lower_circuit::<memory::Bn254Fr>(source, &[], &["x"]).unwrap();
     let before = program.len();
     let has_rc_before = program
         .iter()
@@ -31,8 +31,7 @@ fn dce_preserves_range_check_unused_result() {
 fn dce_eliminates_poseidon_unused_result() {
     // poseidon(a, b) — result not used → DCE should eliminate it
     let source = "poseidon(a, b)";
-    let mut program =
-        IrLowering::<memory::Bn254Fr>::lower_circuit(source, &[], &["a", "b"]).unwrap();
+    let mut program = lower_circuit::<memory::Bn254Fr>(source, &[], &["a", "b"]).unwrap();
     let has_poseidon_before = program
         .iter()
         .any(|i| matches!(i, Instruction::PoseidonHash { .. }));
@@ -56,8 +55,7 @@ fn dce_eliminates_poseidon_unused_result() {
 fn dce_preserves_assert_eq_and_deps() {
     // assert_eq(x * y, out) — the Mul is used by AssertEq, neither should be eliminated
     let source = "assert_eq(x * y, out)";
-    let mut program =
-        IrLowering::<memory::Bn254Fr>::lower_circuit(source, &["out"], &["x", "y"]).unwrap();
+    let mut program = lower_circuit::<memory::Bn254Fr>(source, &["out"], &["x", "y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let has_mul = program.iter().any(|i| matches!(i, Instruction::Mul { .. }));
@@ -72,8 +70,7 @@ fn dce_preserves_assert_eq_and_deps() {
 fn dce_eliminates_unused_add() {
     // let unused = x + 1; assert_eq(x, out) — the Add should be eliminated
     let source = "let unused = x + 1\nassert_eq(x, out)";
-    let mut program =
-        IrLowering::<memory::Bn254Fr>::lower_circuit(source, &["out"], &["x"]).unwrap();
+    let mut program = lower_circuit::<memory::Bn254Fr>(source, &["out"], &["x"]).unwrap();
     let adds_before = program
         .iter()
         .filter(|i| matches!(i, Instruction::Add { .. }))

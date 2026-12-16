@@ -202,77 +202,50 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 name: callee_name.into(),
             });
         }
-        self.call_stack.insert(callee_name.to_string());
-
-        // Save env
-        let param_names: Vec<String> = fn_def.params.iter().map(|p| p.name.clone()).collect();
-        let mut all_shadow_names: Vec<String> = param_names.clone();
-        for (i, param) in fn_def.params.iter().enumerate() {
-            if let Some(ref ta) = param.type_ann {
-                if let Some(size) = ta.array_size {
-                    for j in 0..size {
-                        all_shadow_names.push(format!("{}_{j}", param_names[i]));
-                    }
-                }
-            }
-        }
-        let saved: Vec<(String, Option<CompEnvValue>)> = all_shadow_names
-            .iter()
-            .map(|p| (p.clone(), self.env.get(p).cloned()))
-            .collect();
 
         let invoke_id = self.inline_counter;
         self.inline_counter = self.inline_counter.wrapping_add(1);
 
-        // Bind parameters (array-aware)
-        for (i, (param, arg)) in param_names.iter().zip(args.iter()).enumerate() {
-            let is_array_param = fn_def.params[i]
-                .type_ann
-                .as_ref()
-                .and_then(|ta| ta.array_size)
-                .is_some();
+        // Compile arguments in the caller's context before touching `self.env`,
+        // `self.resolver_module_stack`, or `self.call_stack` (matching
+        // `compile_user_fn_call`).
+        let pending_bindings =
+            self.prepare_fn_args(callee_name, invoke_id, &fn_def.params, &args, span)?;
 
-            if is_array_param {
-                self.bind_array_fn_param(callee_name, invoke_id, param, arg, span)?;
-            } else {
-                let compiled = self.compile_expr(arg)?;
-                let param_ssa = format!("__{callee_name}${invoke_id}_{param}");
-                self.body.push(CircuitNode::Let {
-                    name: param_ssa.clone(),
-                    value: compiled,
-                    span: Some(SpanRange::from(span)),
-                });
-                self.env
-                    .insert(param.clone(), CompEnvValue::Scalar(param_ssa));
-            }
+        let saved = self.save_fn_param_env(&fn_def.params);
+        for (key, val) in pending_bindings {
+            self.env.insert(key, val);
         }
+
+        let module_pushed = fn_def
+            .owner_module
+            .map(|module| {
+                self.resolver_module_stack.push(module);
+                true
+            })
+            .unwrap_or(false);
+
+        self.call_stack.insert(callee_name.to_string());
 
         // Compile the function body — all statements except the last one
-        // (which is the array return expression, not a real statement).
-        let stmts = &fn_def.body.stmts;
-        if !stmts.is_empty() {
-            for stmt in &stmts[..stmts.len() - 1] {
-                self.compile_stmt(stmt)?;
-            }
-        }
-
-        // Find the array result: the last expression should be an array name.
-        let result_array = self.find_array_result(stmts, span)?;
-
-        // Restore env
-        for (p, old_val) in saved {
-            match old_val {
-                Some(v) => {
-                    self.env.insert(p, v);
-                }
-                None => {
-                    self.env.remove(&p);
+        // (which is the array return expression, not a real statement) —
+        // then always restore env, module stack, and call stack on error too.
+        let result = (|| {
+            let stmts = &fn_def.body.stmts;
+            if !stmts.is_empty() {
+                for stmt in &stmts[..stmts.len() - 1] {
+                    self.compile_stmt(stmt)?;
                 }
             }
-        }
+            self.find_array_result(stmts, span)
+        })();
 
+        self.restore_fn_param_env(saved);
+        if module_pushed {
+            self.resolver_module_stack.pop();
+        }
         self.call_stack.remove(callee_name);
-        Ok(Some(result_array))
+        result.map(Some)
     }
 
     /// Find the array name returned by the last statement/expression in a

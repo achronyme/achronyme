@@ -244,7 +244,7 @@ proptest! {
         let wit_names = &["a", "b"];
         let source = "assert_eq(a * b, out)";
 
-        let program = IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+        let program = lower_circuit(source, pub_names, wit_names).unwrap();
         let mut compiler = R1CSCompiler::new();
         compiler.compile_ir(&program).unwrap();
 
@@ -363,7 +363,7 @@ proptest! {
 
         // R1CS should reject
         {
-            let program = IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+            let program = lower_circuit(source, pub_names, wit_names).unwrap();
             let mut compiler = R1CSCompiler::new();
             compiler.compile_ir(&program).unwrap();
             let wg = WitnessGenerator::from_compiler(&compiler);
@@ -377,7 +377,7 @@ proptest! {
 
         // Plonkish should also reject
         {
-            let program = IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+            let program = lower_circuit(source, pub_names, wit_names).unwrap();
             let mut compiler = PlonkishCompiler::new();
             compiler.compile_ir(&program).unwrap();
             let wg = PlonkishWitnessGenerator::from_compiler(&compiler);

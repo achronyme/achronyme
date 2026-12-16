@@ -1,11 +1,30 @@
-use ir::{Instruction, IrLowering, Visibility};
+use ir::{Instruction, Visibility};
+use ir_forge::test_utils::{lower_circuit, lower_self_contained, lower_self_contained_extended};
+use ir_forge::{ExtendedInstruction, ExtendedIrProgram};
 use memory::FieldElement;
 
 /// Helper: lower a circuit with given public/witness inputs.
 fn lower(source: &str, public: &[&str], witness: &[&str]) -> Vec<Instruction> {
-    IrLowering::<memory::Bn254Fr>::lower_circuit(source, public, witness)
+    lower_circuit::<memory::Bn254Fr>(source, public, witness)
         .expect("lowering failed")
         .into_instructions()
+}
+
+/// Lower to the pre-Lysis `ExtendedIrProgram`. Lysis intentionally clears
+/// `var_types` at its boundary (downstream passes must not trust type
+/// metadata for soundness), so type-propagation tests observe types here.
+fn lower_typed(source: &str) -> ExtendedIrProgram {
+    lower_self_contained_extended::<memory::Bn254Fr>(source)
+        .expect("should lower")
+        .2
+}
+
+/// The top-level plain instructions of an extended program.
+fn plain(prog: &ExtendedIrProgram) -> impl Iterator<Item = &Instruction> {
+    prog.body.iter().filter_map(|node| match node {
+        ExtendedInstruction::Plain(inst) => Some(inst),
+        _ => None,
+    })
 }
 
 /// Count instructions of a specific type.

@@ -100,7 +100,7 @@ fn test_plonkish_mux_non_boolean_flag_rejected() {
         assert_eq(r, out)
     "#;
     let program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["c", "a", "b"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["c", "a", "b"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -125,7 +125,7 @@ fn test_plonkish_mux_non_boolean_flag_rejected() {
 fn test_plonkish_assert_non_boolean_rejected() {
     // assert(x) with x=2 must fail boolean enforcement
     let source = "assert(x)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x"]).unwrap();
+    let program = ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -147,7 +147,7 @@ fn test_plonkish_assert_non_boolean_rejected() {
 
 /// Helper: compile source, return row count (proxy for circuit size).
 fn plonkish_row_count(source: &str, public: &[&str], witness: &[&str]) -> usize {
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, public, witness).unwrap();
+    let program = ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, public, witness).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
     compiler.num_circuit_rows()

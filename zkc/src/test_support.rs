@@ -27,8 +27,8 @@ use std::collections::HashMap;
 use constraints::poseidon::PoseidonParamsProvider;
 use constraints::r1cs::{Constraint, ConstraintSystem, LinearCombination};
 use constraints::r1cs_optimize::SubstitutionMap;
-use ir::IrLowering;
 use ir_core::{Instruction, IrProgram, Visibility};
+use ir_forge::test_utils::lower_circuit;
 use memory::{FieldBackend, FieldElement};
 #[cfg(feature = "test-support")]
 use sha2::{Digest, Sha256};
@@ -56,7 +56,7 @@ pub fn compile_and_solve(
 ) -> (R1CSCompiler, Vec<FieldElement>) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness_inputs.iter().map(|(n, _)| *n).collect();
-    let mut program = IrLowering::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit(source, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = R1CSCompiler::new();

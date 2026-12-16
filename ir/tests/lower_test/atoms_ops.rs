@@ -18,9 +18,16 @@ fn lower_number_constant() {
 #[test]
 fn lower_negative_number() {
     let insts = lower("-5", &[], &[]);
-    // Should produce Const(5) + Neg
-    assert!(count(&insts, |i| matches!(i, Instruction::Const { .. })) >= 1);
-    assert!(count(&insts, |i| matches!(i, Instruction::Neg { .. })) >= 1);
+    // ProveIR folds negation of a literal at compile time: the program
+    // carries Const(-5) directly instead of Const(5) + Neg.
+    let minus_five = FieldElement::from_u64(5).neg();
+    assert!(
+        insts
+            .iter()
+            .any(|i| matches!(i, Instruction::Const { value, .. } if *value == minus_five)),
+        "expected a folded Const(-5), got {insts:?}"
+    );
+    assert_eq!(count(&insts, |i| matches!(i, Instruction::Neg { .. })), 0);
 }
 
 #[test]

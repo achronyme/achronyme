@@ -26,7 +26,7 @@
 //! `expected` constant. **Verify the new pin is intentional** — every
 //! re-pin is a regression suppressed.
 
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::test_support::{assert_frozen_baseline_matches, compute_frozen_baseline, FrozenBaseline};
 
@@ -56,12 +56,9 @@ fn check_pin(label: &str, actual: &FrozenBaseline, expected: &FrozenBaseline) {
 
 #[test]
 fn pin_simple_mul() {
-    let mut program = IrLowering::<memory::Bn254Fr>::lower_circuit(
-        "assert_eq(a * b, out)",
-        &["out"],
-        &["a", "b"],
-    )
-    .expect("lower simple mul");
+    let mut program =
+        lower_circuit::<memory::Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"])
+            .expect("lower simple mul");
     ir::passes::optimize(&mut program);
 
     let actual = compute_frozen_baseline(&program);
@@ -82,12 +79,9 @@ fn pin_simple_mul() {
 
 #[test]
 fn pin_add_chain() {
-    let mut program = IrLowering::<memory::Bn254Fr>::lower_circuit(
-        "assert_eq(a + b + c, out)",
-        &["out"],
-        &["a", "b", "c"],
-    )
-    .expect("lower add chain");
+    let mut program =
+        lower_circuit::<memory::Bn254Fr>("assert_eq(a + b + c, out)", &["out"], &["a", "b", "c"])
+            .expect("lower add chain");
     ir::passes::optimize(&mut program);
 
     let actual = compute_frozen_baseline(&program);
@@ -108,7 +102,7 @@ fn pin_add_chain() {
 
 #[test]
 fn pin_mul_then_assert_with_range() {
-    let mut program = IrLowering::<memory::Bn254Fr>::lower_circuit(
+    let mut program = lower_circuit::<memory::Bn254Fr>(
         "let p = a * b\nrange_check(p, 16)\nassert_eq(p, out)",
         &["out"],
         &["a", "b"],
@@ -139,12 +133,9 @@ fn pin_mul_then_assert_with_range() {
 #[test]
 fn baseline_is_deterministic() {
     let make = || {
-        let mut p = IrLowering::<memory::Bn254Fr>::lower_circuit(
-            "assert_eq(a * b, out)",
-            &["out"],
-            &["a", "b"],
-        )
-        .unwrap();
+        let mut p =
+            lower_circuit::<memory::Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"])
+                .unwrap();
         ir::passes::optimize(&mut p);
         compute_frozen_baseline(&p)
     };
@@ -159,17 +150,14 @@ fn baseline_is_deterministic() {
 #[test]
 fn baseline_discriminates_different_programs() {
     let mul = {
-        let mut p = IrLowering::<memory::Bn254Fr>::lower_circuit(
-            "assert_eq(a * b, out)",
-            &["out"],
-            &["a", "b"],
-        )
-        .unwrap();
+        let mut p =
+            lower_circuit::<memory::Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"])
+                .unwrap();
         ir::passes::optimize(&mut p);
         compute_frozen_baseline(&p)
     };
     let add = {
-        let mut p = IrLowering::<memory::Bn254Fr>::lower_circuit(
+        let mut p = lower_circuit::<memory::Bn254Fr>(
             "assert_eq(a + b + c, out)",
             &["out"],
             &["a", "b", "c"],
@@ -194,12 +182,8 @@ fn pinned_program_still_solvable() {
     use zkc::r1cs_backend::R1CSCompiler;
     use zkc::witness::WitnessGenerator;
 
-    let mut program = IrLowering::<memory::Bn254Fr>::lower_circuit(
-        "assert_eq(a * b, out)",
-        &["out"],
-        &["a", "b"],
-    )
-    .unwrap();
+    let mut program =
+        lower_circuit::<memory::Bn254Fr>("assert_eq(a * b, out)", &["out"], &["a", "b"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let mut compiler = R1CSCompiler::<memory::Bn254Fr>::new();

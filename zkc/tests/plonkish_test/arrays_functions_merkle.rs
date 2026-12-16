@@ -11,7 +11,7 @@ fn compile_source_arrays(
     witness: &[&str],
     inputs: &HashMap<String, FieldElement>,
 ) -> PlonkishCompiler {
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, public, witness).unwrap();
+    let program = ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, public, witness).unwrap();
     compile_and_verify(&program, inputs)
 }
 

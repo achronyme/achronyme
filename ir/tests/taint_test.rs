@@ -217,7 +217,7 @@ fn taint_transitive_constraint() {
 #[test]
 fn taint_merkle_no_warnings() {
     // Full Merkle proof circuit — all inputs should be constrained
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_circuit;
 
     let source = r#"
 let l0 = mux(d0, s0, leaf)
@@ -235,7 +235,7 @@ let h2 = poseidon(l2, r2)
 assert_eq(h2, root)
 "#;
 
-    let program: IrProgram = IrLowering::lower_circuit(
+    let program: IrProgram = lower_circuit(
         source,
         &["root"],
         &["leaf", "s0", "s1", "s2", "d0", "d1", "d2"],
@@ -251,7 +251,7 @@ assert_eq(h2, root)
 
 #[test]
 fn taint_self_contained_no_warnings() {
-    use ir::IrLowering;
+    use ir_forge::test_utils::lower_self_contained;
 
     let source = r#"
 public root
@@ -274,7 +274,7 @@ let h2 = poseidon(l2, r2)
 assert_eq(h2, root)
 "#;
 
-    let (_, _, program) = IrLowering::<memory::Bn254Fr>::lower_self_contained(source).unwrap();
+    let (_, _, program) = lower_self_contained::<memory::Bn254Fr>(source).unwrap();
     let (_, warnings) = taint_analysis(&program);
     assert!(
         warnings.is_empty(),

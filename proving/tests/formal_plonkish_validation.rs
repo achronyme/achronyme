@@ -21,7 +21,7 @@ use constraints::plonkish::{
     CellRef, Column, ColumnKind, CopyConstraint, Expression, PlonkishSystem,
 };
 use ir::types::{Instruction, IrProgram, Visibility};
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::{Bn254Fr, FieldElement};
 use proving::halo2_proof::{
     generate_plonkish_proof, trace_halo2_circuit, Halo2CellRef, Halo2ColKind, Halo2Expr,
@@ -510,8 +510,8 @@ fn compile_source_plonkish(
     wits: &[&str],
     inputs: &[(&str, u64)],
 ) -> PlonkishCompiler<Bn254Fr> {
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, pubs, wits)
-        .unwrap_or_else(|e| panic!("IrLowering failed: {e:?}"));
+    let mut program = lower_circuit::<Bn254Fr>(source, pubs, wits)
+        .unwrap_or_else(|e| panic!("lowering failed: {e:?}"));
     ir::passes::optimize(&mut program);
     compile_ir_plonkish(&program, inputs)
 }
@@ -590,7 +590,7 @@ fn real_plonkish_and_halo2_circuits_pass_lean_plonk_check() {
             FieldElement::from_u64(1),
             FieldElement::from_u64(2),
         );
-        let mut program = IrLowering::<Bn254Fr>::lower_circuit(
+        let mut program = lower_circuit::<Bn254Fr>(
             "let h = poseidon(a, b)\nassert_eq(h, out)\n",
             &["out"],
             &["a", "b"],

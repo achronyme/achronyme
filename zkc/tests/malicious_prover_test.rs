@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 
 use ir::passes::bool_prop::compute_proven_boolean;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::{Bn254Fr, FieldElement};
 use zkc::r1cs_backend::R1CSCompiler;
 
@@ -52,7 +52,7 @@ fn compile_valid_witness(
     witness: &[&str],
     inputs: &[(&str, FieldElement)],
 ) -> (R1CSCompiler, Vec<FieldElement>) {
-    let mut program = IrLowering::<Bn254Fr>::lower_circuit(source, public, witness).unwrap();
+    let mut program = lower_circuit::<Bn254Fr>(source, public, witness).unwrap();
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();

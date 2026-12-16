@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::r1cs_backend::R1CSCompiler;
 use zkc::witness::WitnessGenerator;
@@ -13,7 +13,7 @@ fn assert_witness_equivalence(
     source: &str,
     inputs: &HashMap<String, FieldElement>,
 ) {
-    let mut program = IrLowering::lower_circuit(source, pub_decls, wit_decls).unwrap();
+    let mut program = lower_circuit(source, pub_decls, wit_decls).unwrap();
     ir::passes::optimize(&mut program);
 
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
@@ -158,7 +158,7 @@ fn equiv_for_loop() {
     assert_witness_equivalence(
         &["out"],
         &[],
-        "let acc = 0\nfor i in 0..5 {\n  let acc = acc + i\n}\nassert_eq(out, acc)",
+        "mut acc = 0\nfor i in 0..5 {\n  acc = acc + i\n}\nassert_eq(out, acc)",
         &inputs,
     );
 }
@@ -192,7 +192,7 @@ fn equiv_is_neq() {
 #[test]
 fn eval_catches_assertion_before_compile() {
     let source = "assert_eq(x, y)";
-    let mut program = IrLowering::lower_circuit(source, &["x"], &["y"]).unwrap();
+    let mut program = lower_circuit(source, &["x"], &["y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let inputs = make_inputs(&[("x", 1), ("y", 2)]);
@@ -206,7 +206,7 @@ fn eval_catches_assertion_before_compile() {
 #[test]
 fn eval_catches_div_zero_early() {
     let source = "let r = x / y\nassert_eq(out, r)";
-    let mut program = IrLowering::lower_circuit(source, &["out"], &["x", "y"]).unwrap();
+    let mut program = lower_circuit(source, &["out"], &["x", "y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let inputs = make_inputs(&[("x", 1), ("y", 0), ("out", 0)]);
@@ -220,7 +220,7 @@ fn eval_catches_div_zero_early() {
 #[test]
 fn eval_catches_missing_input_early() {
     let source = "assert_eq(x, y)";
-    let mut program = IrLowering::lower_circuit(source, &["x"], &["y"]).unwrap();
+    let mut program = lower_circuit(source, &["x"], &["y"]).unwrap();
     ir::passes::optimize(&mut program);
 
     let inputs = make_inputs(&[("x", 1)]); // missing "y"

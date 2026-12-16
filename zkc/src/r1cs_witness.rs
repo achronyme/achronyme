@@ -34,11 +34,16 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// ```
     /// use std::collections::HashMap;
     /// use zkc::r1cs_backend::R1CSCompiler;
-    /// use ir::IrLowering;
-    /// use memory::FieldElement;
+    /// use ir_forge::ProveIrCompiler;
+    /// use memory::{Bn254Fr, FieldElement};
     ///
-    /// let prog: ir::types::IrProgram =
-    ///     IrLowering::lower_circuit("assert_eq(x * y, z)", &["z"], &["x", "y"]).unwrap();
+    /// let prog: ir::types::IrProgram = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+    ///     "circuit c(z: Public, x: Witness, y: Witness) { assert_eq(x * y, z) }",
+    ///     None,
+    /// )
+    /// .unwrap()
+    /// .instantiate_lysis(&HashMap::new())
+    /// .unwrap();
     /// let mut inputs = HashMap::new();
     /// inputs.insert("z".to_string(), FieldElement::from_u64(42));
     /// inputs.insert("x".to_string(), FieldElement::from_u64(6));

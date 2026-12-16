@@ -1,7 +1,7 @@
 //! Fuzz target: Full R1CS Pipeline
 //!
 //! Feeds arbitrary source through the entire pipeline:
-//!   source → parse → IR lower → optimize → R1CS compile → witness gen → verify
+//!   source → parse → ProveIR → Lysis instantiate → optimize → R1CS compile → witness gen → verify
 //!
 //! No step in this pipeline should panic on any input. Errors at any stage
 //! are expected (invalid syntax, unsupported ops, etc.) but panics indicate bugs.
@@ -22,12 +22,24 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(source) = std::str::from_utf8(data) {
         // Try the full pipeline — every error path must be graceful
         let result = std::panic::catch_unwind(|| {
-            // Step 1: Parse + lower
-            let lowered = ir::IrLowering::lower_self_contained(source);
-            let (pub_names, wit_names, mut program) = match lowered {
-                Ok(v) => v,
-                Err(_) => return,
+            // Step 1: Parse + compile to ProveIR + instantiate through Lysis
+            let Ok(prove_ir) =
+                ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(source, None)
+            else {
+                return;
             };
+            let Ok(mut program) = prove_ir.instantiate_lysis::<memory::Bn254Fr>(&HashMap::new())
+            else {
+                return;
+            };
+            // Flattened input names, as carried by the `Input` instructions.
+            let input_names: Vec<String> = program
+                .iter()
+                .filter_map(|inst| match inst {
+                    ir::Instruction::Input { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
 
             // Step 2: Optimize
             ir::passes::optimize(&mut program);
@@ -39,8 +51,8 @@ fuzz_target!(|data: &[u8]| {
 
             // Build dummy inputs (zero for everything)
             let mut inputs = HashMap::new();
-            for name in pub_names.iter().chain(wit_names.iter()) {
-                inputs.insert(name.clone(), memory::FieldElement::ZERO);
+            for name in input_names {
+                inputs.insert(name, memory::FieldElement::ZERO);
             }
 
             // Step 4: Compile with witness — may fail (e.g., div by zero), that's fine

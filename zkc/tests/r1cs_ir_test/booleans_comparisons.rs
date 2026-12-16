@@ -71,7 +71,7 @@ fn ir_assert_pass() {
     let source = "assert(flag)";
     let pub_names: Vec<&str> = vec![];
     let wit_names: Vec<&str> = vec!["flag"];
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -90,7 +90,7 @@ fn ir_assert_eq_via_operators() {
     let source = "assert(x == y)";
     let pub_names: Vec<&str> = vec![];
     let wit_names: Vec<&str> = vec!["x", "y"];
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -113,7 +113,7 @@ fn ir_assert_not_false() {
     let source = "assert(!flag)";
     let pub_names: Vec<&str> = vec![];
     let wit_names: Vec<&str> = vec!["flag"];
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -132,7 +132,7 @@ fn ir_assert_and() {
     let source = "assert(a && b)";
     let pub_names: Vec<&str> = vec![];
     let wit_names: Vec<&str> = vec!["a", "b"];
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -155,7 +155,7 @@ fn ir_assert_or() {
     let source = "assert(a || b)";
     let pub_names: Vec<&str> = vec![];
     let wit_names: Vec<&str> = vec!["a", "b"];
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &pub_names, &wit_names).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &pub_names, &wit_names).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();

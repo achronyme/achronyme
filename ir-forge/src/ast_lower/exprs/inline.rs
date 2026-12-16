@@ -5,8 +5,9 @@
 //!
 //! - `compile_user_fn_call` — arity check, recursion guard, env
 //!   shadowing, parameter binding, body inlining, env restore.
-//! - `bind_array_fn_param` — array-parameter wiring (`LetArray` node
-//!   + per-element env entries).
+//! - `prepare_fn_args` / `save_fn_param_env` / `restore_fn_param_env` —
+//!   caller-context argument evaluation and deferred env binding (shared
+//!   with array-returning calls in `stmts::lets`).
 
 use achronyme_parser::ast::*;
 use diagnostics::SpanRange;
@@ -58,15 +59,34 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         if self.call_stack.contains(name) {
             return Err(ProveIrError::RecursiveFunction { name: name.into() });
         }
-        self.call_stack.insert(name.to_string());
 
-        // Push the definer's module onto the resolver module stack
-        // before compiling the inlined body so bare identifiers in the
-        // body resolve against the definer's scope rather than the
-        // caller's. Both the annotation-driven dispatch path and the
-        // legacy name-based path land here, so all inlined bodies
-        // share this scoping behaviour. `owner_module` is embedded in
-        // FnDef at registration time from the dispatch maps.
+        // Allocate this invocation's unique id *before* compiling arguments
+        // so any nested call `f(f(x))` or `f(g(x))` receives a distinct id.
+        let invoke_id = self.inline_counter;
+        self.inline_counter = self.inline_counter.wrapping_add(1);
+
+        // Compile and resolve every argument in the caller's exact context —
+        // before mutating `self.env`, pushing `fn_def.owner_module` onto
+        // `self.resolver_module_stack`, or inserting `name` into
+        // `self.call_stack`. That guarantees:
+        //   1. `f(a, x)` does not let parameter `x` shadow caller `x`.
+        //   2. `b::middle(helper(x))` resolves `helper` against the caller's
+        //      `ModuleId` (not `b`'s, whose `ExprId`s start at 1 independently).
+        //   3. `f(f(x))` is compiled as two sequential inlinings, not recursion.
+        let pending_bindings = self.prepare_fn_args(name, invoke_id, &fn_def.params, args, span)?;
+
+        // Save caller bindings for every parameter name (plus declared array
+        // element names) so they are restored after inlining, even on error.
+        let saved = self.save_fn_param_env(&fn_def.params);
+        for (key, val) in pending_bindings {
+            self.env.insert(key, val);
+        }
+
+        // Push the definer's module onto the resolver module stack now that
+        // all arguments have been compiled in the caller's module, so bare
+        // identifiers inside the inlined body resolve against the definer's
+        // scope. Both the annotation-driven dispatch path and the legacy
+        // name-based path land here.
         let module_pushed = fn_def
             .owner_module
             .map(|module| {
@@ -75,61 +95,94 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             })
             .unwrap_or(false);
 
-        // Save env for param names (+ array element names) and bind args
-        let param_names: Vec<String> = fn_def.params.iter().map(|p| p.name.clone()).collect();
+        self.call_stack.insert(name.to_string());
 
-        // Collect all names that might be shadowed (param names + element names
-        // for array params) so we can restore them after inlining.
-        let mut all_shadow_names: Vec<String> = param_names.clone();
-        for (i, param) in fn_def.params.iter().enumerate() {
-            if let Some(ref ta) = param.type_ann {
-                if let Some(size) = ta.array_size {
-                    for j in 0..size {
-                        all_shadow_names.push(format!("{}_{j}", param_names[i]));
-                    }
-                }
-            }
+        // Compile the function body, then always restore env, module stack,
+        // and call stack even if body compilation returns an error.
+        let result = self.compile_block_as_expr(&fn_def.body);
+
+        self.restore_fn_param_env(saved);
+        if module_pushed {
+            self.resolver_module_stack.pop();
         }
-        let saved: Vec<(String, Option<CompEnvValue>)> = all_shadow_names
-            .iter()
-            .map(|p| (p.clone(), self.env.get(p).cloned()))
-            .collect();
+        self.call_stack.remove(name);
+        result
+    }
 
-        // Use a unique invocation counter to avoid name collisions when the
-        // same function is inlined multiple times.
-        let invoke_id = self.inline_counter;
-        self.inline_counter = self.inline_counter.wrapping_add(1);
-
-        // Emit Let/LetArray nodes for each parameter binding.
-        for (i, (param, arg)) in param_names.iter().zip(args.iter()).enumerate() {
-            let is_array_param = fn_def.params[i]
+    /// Compile/resolve all call arguments left-to-right in the caller's
+    /// environment and module context, emitting their `Let`/`LetArray` nodes
+    /// under fresh `__{fn_name}${invoke_id}_{param}` names without inserting
+    /// any parameter name into `self.env` yet.
+    ///
+    /// Callers must install the returned `(name, value)` bindings only after
+    /// saving the caller's `self.env` via [`Self::save_fn_param_env`].
+    pub(in crate::ast_lower) fn prepare_fn_args(
+        &mut self,
+        fn_name: &str,
+        invoke_id: u32,
+        params: &[TypedParam],
+        args: &[&Expr],
+        span: &Span,
+    ) -> Result<Vec<(String, CompEnvValue)>, ProveIrError> {
+        let mut pending = Vec::with_capacity(params.len());
+        for (param, arg) in params.iter().zip(args.iter()) {
+            let is_array_param = param
                 .type_ann
                 .as_ref()
                 .and_then(|ta| ta.array_size)
                 .is_some();
 
             if is_array_param {
-                // Array parameter: resolve the argument as an array identifier
-                // and create SSA copies of each element.
-                self.bind_array_fn_param(name, invoke_id, param, arg, span)?;
+                self.prepare_array_fn_param(
+                    fn_name,
+                    invoke_id,
+                    &param.name,
+                    arg,
+                    span,
+                    &mut pending,
+                )?;
             } else {
-                // Scalar parameter: compile as expression and bind.
                 let compiled = self.compile_expr(arg)?;
-                let param_ssa = format!("__{name}${invoke_id}_{param}");
+                let param_ssa = format!("__{fn_name}${invoke_id}_{}", param.name);
                 self.body.push(CircuitNode::Let {
                     name: param_ssa.clone(),
                     value: compiled,
                     span: Some(SpanRange::from(span)),
                 });
-                self.env
-                    .insert(param.clone(), CompEnvValue::Scalar(param_ssa));
+                pending.push((param.name.clone(), CompEnvValue::Scalar(param_ssa)));
             }
         }
+        Ok(pending)
+    }
 
-        // Compile the function body, collecting the result
-        let result = self.compile_block_as_expr(&fn_def.body)?;
+    /// Snapshot caller `self.env` entries that will be shadowed by `params`
+    /// (and their declared element names `param_0 .. param_{N-1}`).
+    pub(in crate::ast_lower) fn save_fn_param_env(
+        &self,
+        params: &[TypedParam],
+    ) -> Vec<(String, Option<CompEnvValue>)> {
+        let mut all_shadow_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        for param in params {
+            if let Some(size) = param.type_ann.as_ref().and_then(|ta| ta.array_size) {
+                for j in 0..size {
+                    all_shadow_names.push(format!("{}_{j}", param.name));
+                }
+            }
+        }
+        all_shadow_names
+            .into_iter()
+            .map(|p| {
+                let prev = self.env.get(&p).cloned();
+                (p, prev)
+            })
+            .collect()
+    }
 
-        // Restore env
+    /// Restore `self.env` entries previously captured by [`Self::save_fn_param_env`].
+    pub(in crate::ast_lower) fn restore_fn_param_env(
+        &mut self,
+        saved: Vec<(String, Option<CompEnvValue>)>,
+    ) {
         for (p, old_val) in saved {
             match old_val {
                 Some(v) => {
@@ -140,31 +193,19 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 }
             }
         }
-
-        // Pop the definer's module we pushed above. Paired with the
-        // push so the stack stays balanced across nested inlinings.
-        // Only executes when we actually pushed — see the
-        // `module_pushed` discussion above.
-        if module_pushed {
-            self.resolver_module_stack.pop();
-        }
-
-        self.call_stack.remove(name);
-        Ok(result)
     }
 
-    /// Bind an array parameter for function inlining.
-    ///
-    /// Resolves the argument as an array name in the environment, creates
-    /// SSA-renamed copies of each element, and registers the parameter as
-    /// `CompEnvValue::Array` in the env.
-    pub(in crate::ast_lower) fn bind_array_fn_param(
+    /// Resolve an array argument in the caller's environment, emit its
+    /// SSA-renamed `LetArray` node, and append the pending element and array
+    /// bindings to `pending` without mutating `self.env`.
+    fn prepare_array_fn_param(
         &mut self,
         fn_name: &str,
         invoke_id: u32,
         param_name: &str,
         arg: &Expr,
         span: &Span,
+        pending: &mut Vec<(String, CompEnvValue)>,
     ) -> Result<(), ProveIrError> {
         let arg_ident = match arg {
             Expr::Ident { name, .. } => name.as_str(),
@@ -226,13 +267,12 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             span: Some(SpanRange::from(span)),
         });
 
-        // Register each element as Scalar and the array in env.
+        // Queue each element as Scalar and the array for installation after
+        // all call arguments finish compiling in the caller's context.
         for ename in &new_elem_names {
-            self.env
-                .insert(ename.clone(), CompEnvValue::Scalar(ename.clone()));
+            pending.push((ename.clone(), CompEnvValue::Scalar(ename.clone())));
         }
-        self.env
-            .insert(param_name.to_string(), CompEnvValue::Array(new_elem_names));
+        pending.push((param_name.to_string(), CompEnvValue::Array(new_elem_names)));
 
         Ok(())
     }

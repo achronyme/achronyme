@@ -10,7 +10,7 @@ fn test_r1cs_div_by_zero_witness_error() {
     let wit_names = &["a", "b"];
     let source = "assert_eq(a / b, out)";
 
-    let program = IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program = lower_circuit(source, pub_names, wit_names).unwrap();
     let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -33,7 +33,7 @@ fn test_plonkish_div_by_zero_witness_error() {
     let wit_names = &["a", "b"];
     let source = "assert_eq(a / b, out)";
 
-    let program = IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program = lower_circuit(source, pub_names, wit_names).unwrap();
     let mut compiler = PlonkishCompiler::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -59,8 +59,7 @@ fn test_r1cs_div_by_zero_in_expression() {
     let wit_names = &["a"];
     let source = "assert_eq(a / (a - a), out)";
 
-    let program: ir::types::IrProgram =
-        IrLowering::lower_circuit(source, pub_names, wit_names).unwrap();
+    let program: ir::types::IrProgram = lower_circuit(source, pub_names, wit_names).unwrap();
     let mut compiler = R1CSCompiler::new();
     let result = compiler.compile_ir(&program);
     assert!(

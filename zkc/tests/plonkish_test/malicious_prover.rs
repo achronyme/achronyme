@@ -10,7 +10,8 @@ use constraints::plonkish::PlonkishError;
 #[test]
 fn test_c1_forge_is_zero_rejected() {
     let source = "let eq = x == y\nassert_eq(eq, out)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["x", "y"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["x", "y"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -62,7 +63,8 @@ fn test_c1_forge_is_zero_rejected() {
 #[test]
 fn test_c2_forge_division_rejected() {
     let source = "let c = x / y\nassert_eq(c, out)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["x", "y"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["x", "y"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -112,7 +114,8 @@ fn test_c2_forge_division_rejected() {
 #[test]
 fn test_c3_forge_bit_coeff_rejected() {
     let source = "let r = a < b\nassert_eq(r, out)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["a", "b"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -166,7 +169,8 @@ fn test_c3_forge_bit_coeff_rejected() {
 #[test]
 fn test_c4_forge_addition_identity_rejected() {
     let source = "let r = x + y\nassert_eq(r, out)";
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["x", "y"]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["x", "y"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 

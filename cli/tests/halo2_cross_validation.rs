@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use akron::ProveResult;
 use ir::passes::bool_prop::compute_proven_boolean;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 
@@ -46,7 +46,7 @@ fn lower_and_compile(source: &str, input_pairs: &[(&str, u64)]) -> PlonkishCompi
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut program = IrLowering::lower_circuit(&body, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit(&body, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 
@@ -90,7 +90,7 @@ fn lower_and_compile_fe(source: &str, input_pairs: &[(&str, FieldElement)]) -> P
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut program = IrLowering::lower_circuit(&body, &pub_names, &wit_names).unwrap();
+    let mut program = lower_circuit(&body, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
     let proven = compute_proven_boolean(&program);
 

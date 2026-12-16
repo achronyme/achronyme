@@ -46,7 +46,7 @@ fn lower_and_compile_r1cs_fe(
     input_map: HashMap<String, FieldElement>,
 ) -> (R1CSCompiler, Vec<FieldElement>) {
     let (_, _, mut program) =
-        ir::IrLowering::lower_self_contained(source).expect("lower_self_contained failed");
+        ir_forge::test_utils::lower_self_contained(source).expect("lower_self_contained failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 
@@ -69,7 +69,7 @@ fn lower_and_compile_r1cs_fe(
 /// Returns the compiler ready for proof generation.
 fn lower_and_compile_plonkish(source: &str, inputs: &[(&str, u64)]) -> PlonkishCompiler {
     let (_, _, mut program) =
-        ir::IrLowering::lower_self_contained(source).expect("lower_self_contained failed");
+        ir_forge::test_utils::lower_self_contained(source).expect("lower_self_contained failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 
@@ -226,7 +226,8 @@ public c
 assert_eq(a * b, c)
 "#;
     // a=6, b=7 but c=99 (should be 42)
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("lower failed");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("lower failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 
@@ -332,7 +333,7 @@ assert_eq((a + b) * b, out)
         .collect();
 
     let (_, _, mut program) =
-        ir::IrLowering::lower_self_contained(source).expect("lower_self_contained failed");
+        ir_forge::test_utils::lower_self_contained(source).expect("lower_self_contained failed");
     ir::passes::optimize(&mut program);
     let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
 

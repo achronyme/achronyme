@@ -294,6 +294,21 @@ fn disassemble_valid_source() {
 }
 
 #[test]
+fn disassemble_multi_circuit_file() {
+    // Two `circuit` declarations plus a shared top-level helper: every
+    // declaration must lower through ProveIR + Lysis.
+    let src = write_temp_source(
+        "fn double(v) { v + v }\n\
+         circuit first(out: Public, a: Witness, b: Witness) { assert_eq(a * b, out) }\n\
+         circuit second(root: Public, bits: Witness Bool[2], x: Witness) {\n\
+             assert_eq(double(x) + bits[0] + bits[1], root)\n\
+         }\n",
+    );
+    let result = cli::commands::disassemble::disassemble_file(src.path().to_str().unwrap(), EF);
+    assert!(result.is_ok(), "disassemble failed: {:?}", result.err());
+}
+
+#[test]
 fn disassemble_invalid_source_returns_error() {
     let src = write_temp_source("let = ???");
     let result = cli::commands::disassemble::disassemble_file(src.path().to_str().unwrap(), EF);

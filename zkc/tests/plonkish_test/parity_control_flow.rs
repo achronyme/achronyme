@@ -9,7 +9,8 @@ fn test_plonkish_if_else_boolean_enforcement() {
     // flag=2 should fail (non-boolean condition)
     let source = "let result = if flag { a } else { b }; assert_eq(result, out)";
     let program =
-        ir::IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["flag", "a", "b"]).unwrap();
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>(source, &["out"], &["flag", "a", "b"])
+            .unwrap();
 
     let a_val = FieldElement::from_u64(42);
     let b_val = FieldElement::from_u64(99);
@@ -37,7 +38,8 @@ fn test_plonkish_if_else_boolean_enforcement() {
 
 #[test]
 fn test_plonkish_fn_declaration_accepted() {
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit("fn foo() { 1 }", &[], &[]).unwrap();
+    let program =
+        ir_forge::test_utils::lower_circuit::<Bn254Fr>("fn foo() { 1 }", &[], &[]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
     assert_eq!(

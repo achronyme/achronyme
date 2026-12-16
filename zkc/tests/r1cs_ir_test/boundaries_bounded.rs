@@ -101,7 +101,7 @@ fn ir_division_malicious_witness_divisor_zero_rejected() {
     // Compile a/b, then craft a witness where b=0 and a=0, claiming result=42.
     // The constraint den * inv = 1 cannot be satisfied when den=0.
     let source = "assert_eq(a / b, out)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -129,7 +129,7 @@ fn ir_division_malicious_witness_divisor_zero_rejected() {
 fn ir_division_malicious_witness_forged_result_rejected() {
     // Honest computation: 42/7=6. Prover claims result=99.
     let source = "assert_eq(a / b, out)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["out"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["out"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -153,7 +153,7 @@ fn ir_division_malicious_witness_forged_result_rejected() {
 
 /// Helper: compile source with given pub/wit names and return constraint count.
 fn compile_constraint_count(source: &str, public: &[&str], witness: &[&str]) -> usize {
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, public, witness).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, public, witness).unwrap();
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
     compiler.cs.num_constraints()

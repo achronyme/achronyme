@@ -40,7 +40,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             .collect::<Result<_, _>>()?;
 
         if compiled.len() == 1 {
-            // Match IrLowering semantics: single arg → poseidon(arg, ZERO)
+            // Single arg → poseidon(arg, ZERO)
             let zero = self.emit_const(FieldElement::<F>::zero());
             let v = self.fresh_var();
             self.push_inst(Instruction::PoseidonHash {

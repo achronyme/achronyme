@@ -302,6 +302,53 @@ fn export_list_undefined_name() {
     );
 }
 
+#[test]
+fn prove_cross_module_call_arg_resolves_in_caller_module() {
+    // Regression: `compile_user_fn_call` must compile arguments *before*
+    // pushing the callee's `ModuleId` onto `resolver_module_stack`. Both files
+    // start `ExprId` numbering at 1, so `b.ach` includes a decoy `helper` at
+    // the same structural position as `main.ach`'s `helper`. Resolving the
+    // argument `helper(x)` against `b`'s module would compute `5 * 100 + 1`
+    // instead of `5 * 3 + 1 = 16` (or fail annotation dispatch).
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("b.ach"),
+        "fn helper(u) { u * 100 }\n\
+         fn decoy(u) { helper(u) }\n\
+         export fn middle(v) { v + 1 }\n",
+    )
+    .unwrap();
+    let main_path = dir.path().join("main.ach");
+    std::fs::write(
+        &main_path,
+        "import \"./b.ach\" as b\n\
+         fn helper(u) { u * 3 }\n\
+         let x = 0p5\n\
+         let out = 0p16\n\
+         prove(out: Public) {\n\
+             assert_eq(b::middle(helper(x)), out)\n\
+         }\n",
+    )
+    .unwrap();
+    let result = cli::commands::run::run_file_with_key_source(
+        main_path.to_str().unwrap(),
+        false,
+        "r1cs",
+        PrimeId::Bn254,
+        None,
+        false,
+        false,
+        EF,
+        &[],
+        &proving::groth16::ProvingKeySource::InsecureLocal,
+    );
+    assert!(
+        result.is_ok(),
+        "cross-module prove failed: {:?}",
+        result.err()
+    );
+}
+
 // ======================================================================
 // W005: Unused selective imports
 // ======================================================================

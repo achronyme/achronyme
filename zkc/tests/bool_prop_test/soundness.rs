@@ -9,7 +9,8 @@ fn soundness_let_bool_on_untyped_witness_enforced() {
     // The critical soundness test: `let b: Bool = x` where x is an untyped witness.
     // If x=5 is assigned, the circuit MUST reject the witness.
     let source = "witness x\nlet b: Bool = x\nassert(b)";
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);
@@ -44,7 +45,8 @@ fn f(x: Field) -> Bool { x }
 let r = f(w)
 assert(r)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);
@@ -77,7 +79,8 @@ witness w
 fn f(b: Bool) { assert(b) }
 f(w)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);
@@ -116,7 +119,8 @@ witness a: Field
 witness b: Field
 let r = mux(flag, a, b)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);
@@ -155,7 +159,8 @@ witness b: Field
 let r1 = mux(indices[0], a, b)
 let r2 = mux(indices[1], b, a)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);
@@ -195,7 +200,8 @@ witness a: Field
 witness b: Field
 let r = mux(flag, a, b)
 "#;
-    let (_, _, mut program) = ir::IrLowering::lower_self_contained(source).expect("should lower");
+    let (_, _, mut program) =
+        ir_forge::test_utils::lower_self_contained(source).expect("should lower");
     ir::passes::optimize(&mut program);
 
     let proven = compute_proven_boolean(&program);

@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn ir_assert_false_fails_verification() {
     let source = "assert(flag)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["flag"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &[], &["flag"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -27,7 +27,7 @@ fn ir_assert_false_fails_verification() {
 fn ir_is_eq_soundness_wrong_result_rejected() {
     // x == y where x=5, y=10 but we claim result=1 (forged equality)
     let source = "let eq = x == y\nassert_eq(eq, expected)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["x", "y"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["expected"], &["x", "y"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -49,7 +49,7 @@ fn ir_is_eq_soundness_wrong_result_rejected() {
 fn ir_is_neq_soundness_wrong_result_rejected() {
     // x != y where x=7, y=7 but we claim result=1 (forged inequality)
     let source = "let neq = x != y\nassert_eq(neq, expected)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["x", "y"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["expected"], &["x", "y"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -70,7 +70,7 @@ fn ir_is_neq_soundness_wrong_result_rejected() {
 #[test]
 fn ir_is_lt_soundness_wrong_result_rejected() {
     let source = "let lt = a < b\nassert_eq(lt, expected)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -91,7 +91,7 @@ fn ir_is_lt_soundness_wrong_result_rejected() {
 #[test]
 fn ir_and_non_boolean_input_fails() {
     let source = "let r = a && b\nassert_eq(r, expected)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
@@ -112,7 +112,7 @@ fn ir_and_non_boolean_input_fails() {
 #[test]
 fn ir_or_non_boolean_input_fails() {
     let source = "let r = a || b\nassert_eq(r, expected)";
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, &["expected"], &["a", "b"]).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, &["expected"], &["a", "b"]).unwrap();
 
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();

@@ -12,7 +12,7 @@ fn ir_array_verify(
     wit_decls: &[&str],
     source: &str,
 ) {
-    let program = IrLowering::<Bn254Fr>::lower_circuit(source, pub_decls, wit_decls).unwrap();
+    let program = lower_circuit::<Bn254Fr>(source, pub_decls, wit_decls).unwrap();
     let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&program).unwrap();
 
@@ -100,7 +100,7 @@ assert_eq(x + y + z, sum)"#,
 
 #[test]
 fn ir_array_index_out_of_bounds() {
-    let result = IrLowering::<Bn254Fr>::lower_circuit(
+    let result = lower_circuit::<Bn254Fr>(
         "let a = [x, y, z]\nassert_eq(a[5], x)",
         &[],
         &["x", "y", "z"],
@@ -116,16 +116,13 @@ fn ir_array_index_out_of_bounds() {
 #[test]
 fn ir_array_dynamic_index_rejected() {
     // a[x] where x is a witness (not compile-time constant) → error
-    let result = IrLowering::<Bn254Fr>::lower_circuit(
-        "let a = [y, y, y]\nassert_eq(a[x], y)",
-        &[],
-        &["x", "y"],
-    );
+    let result =
+        lower_circuit::<Bn254Fr>("let a = [y, y, y]\nassert_eq(a[x], y)", &[], &["x", "y"]);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(
-        format!("{err}").contains("compile-time constant"),
-        "expected compile-time constant error, got: {err}"
+        format!("{err}").contains("SymbolicArrayRead index could not be const-folded"),
+        "expected non-constant index rejection, got: {err}"
     );
 }
 
@@ -158,7 +155,7 @@ fn ir_array_in_let_binding() {
 
 #[test]
 fn ir_array_empty_rejected() {
-    let result = IrLowering::<Bn254Fr>::lower_circuit("let a = []", &[], &[]);
+    let result = lower_circuit::<Bn254Fr>("let a = []", &[], &[]);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(

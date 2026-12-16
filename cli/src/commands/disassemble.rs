@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
 
-use achronyme_parser::ast::*;
+use achronyme_parser::ast::{Program, Stmt};
 
 use super::ErrorFormat;
 
@@ -50,83 +50,140 @@ fn disassemble_circuit(
     ast: &Program,
     error_format: ErrorFormat,
 ) -> Result<()> {
-    let source_dir = std::path::Path::new(path)
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .to_path_buf();
-
-    // Try self-contained lowering first (works for inline circuit bodies
-    // that use `public x` / `witness y` declarations directly).
-    if let Ok((pub_names, wit_names, mut program)) =
-        ir::IrLowering::lower_self_contained_with_base(source, source_dir.clone())
-    {
-        ir::passes::optimize(&mut program);
-        print_circuit_ir(path, None, &pub_names, &wit_names, &program);
-        return Ok(());
+    let lowered = lower_circuit_decls(path, source, ast);
+    if lowered.is_empty() {
+        anyhow::bail!("no circuit declarations found in {path}");
     }
-
-    // Self-contained lowering failed - extract each CircuitDecl's body
-    // from the source using byte-range spans and reconstruct the input
-    // declarations from the typed parameters.
-    let mut found = false;
-    for stmt in &ast.stmts {
-        if let Stmt::CircuitDecl {
-            name, params, body, ..
-        } = stmt
-        {
-            found = true;
-
-            // Reconstruct self-contained source: param declarations + body
-            let mut circuit_src = String::new();
-            for p in params {
-                let ta = p.type_ann.as_ref();
-                let vis = ta.and_then(|t| t.visibility.as_ref());
-                let role = match vis {
-                    Some(Visibility::Public) => "public",
-                    Some(Visibility::Witness) => "witness",
-                    None => "witness", // default
+    for (name, result) in lowered {
+        match result {
+            Ok(circuit) => print_circuit_ir(
+                path,
+                Some(&name),
+                &circuit.pub_names,
+                &circuit.wit_names,
+                &circuit.program,
+            ),
+            Err(e) => {
+                let rendered = match &e {
+                    ir_forge::LysisInstantiateError::Instantiate(inner) => {
+                        super::render_diagnostic(&inner.to_diagnostic(), source, error_format)
+                    }
+                    other => other.to_string(),
                 };
-                // The self-contained format is: `role name` or `role name[size]`
-                let array_suffix = ta
-                    .and_then(|t| t.array_size.map(|sz| format!("[{sz}]")))
-                    .unwrap_or_default();
-                circuit_src.push_str(&format!("{} {}{}\n", role, p.name, array_suffix));
-            }
-
-            // Extract body source using span byte offsets
-            {
-                let start = body.span.byte_start;
-                let end = body.span.byte_end;
-                if start < source.len() && end <= source.len() && start < end {
-                    // span covers "{ ... }", strip the braces
-                    let body_src = &source[start..end];
-                    let inner = body_src
-                        .trim()
-                        .strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or(body_src);
-                    circuit_src.push_str(inner);
-                }
-            }
-
-            match ir::IrLowering::lower_self_contained_with_base(&circuit_src, source_dir.clone()) {
-                Ok((pub_names, wit_names, mut program)) => {
-                    ir::passes::optimize(&mut program);
-                    print_circuit_ir(path, Some(name), &pub_names, &wit_names, &program);
-                }
-                Err(e) => {
-                    let diag = e.to_diagnostic();
-                    let rendered = super::render_diagnostic(&diag, source, error_format);
-                    eprintln!("  (failed to lower circuit `{name}`: {rendered})");
-                }
+                eprintln!("  (failed to lower circuit `{name}`: {rendered})");
             }
         }
     }
-
-    if !found {
-        anyhow::bail!("no circuit declarations found in {path}");
-    }
     Ok(())
+}
+
+/// One lowered + optimized circuit declaration.
+struct LoweredCircuit {
+    /// Flattened public input names (`arr` of size 2 → `arr_0, arr_1`).
+    pub_names: Vec<String>,
+    /// Flattened witness input names.
+    wit_names: Vec<String>,
+    program: ir::IrProgram,
+}
+
+/// Lower every `circuit` declaration in the file through the production
+/// pipeline (`ProveIrCompiler::compile_circuit` → `instantiate_lysis` →
+/// `optimize`), in source order.
+///
+/// `compile_circuit` accepts exactly one circuit declaration per source,
+/// so for a multi-circuit file each declaration is compiled against a
+/// copy of the source in which the *other* declarations are blanked out
+/// with spaces. Top-level imports and helper `fn`s stay visible to every
+/// circuit, and byte offsets / line numbers are unchanged, so diagnostics
+/// still render against the original source.
+fn lower_circuit_decls(
+    path: &str,
+    source: &str,
+    ast: &Program,
+) -> Vec<(
+    String,
+    std::result::Result<LoweredCircuit, ir_forge::LysisInstantiateError>,
+)> {
+    let decls: Vec<(&str, std::ops::Range<usize>)> = ast
+        .stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::CircuitDecl { name, span, .. } => {
+                Some((name.as_str(), span.byte_start..span.byte_end))
+            }
+            _ => None,
+        })
+        .collect();
+
+    decls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let isolated = if decls.len() == 1 {
+                std::borrow::Cow::Borrowed(source)
+            } else {
+                let others = decls
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, (_, range))| range.clone());
+                std::borrow::Cow::Owned(blank_ranges(source, others))
+            };
+            (name.to_string(), lower_single_circuit(path, &isolated))
+        })
+        .collect()
+}
+
+/// Replace every byte in `ranges` with a space, keeping line breaks so
+/// spans in the remaining text are unaffected.
+fn blank_ranges(source: &str, ranges: impl Iterator<Item = std::ops::Range<usize>>) -> String {
+    let mut bytes = source.as_bytes().to_vec();
+    for range in ranges {
+        let end = range.end.min(bytes.len());
+        let start = range.start.min(end);
+        for b in &mut bytes[start..end] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
+    }
+    // Statement spans start and end on char boundaries and every blanked
+    // byte becomes ASCII, so the buffer is still valid UTF-8.
+    String::from_utf8(bytes).expect("blanking whole statements preserves UTF-8")
+}
+
+fn lower_single_circuit(
+    path: &str,
+    source: &str,
+) -> std::result::Result<LoweredCircuit, ir_forge::LysisInstantiateError> {
+    let prove_ir = ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(
+        source,
+        Some(std::path::Path::new(path)),
+    )?;
+    let mut program = prove_ir.instantiate_lysis(&std::collections::HashMap::new())?;
+    ir::passes::optimize(&mut program);
+    Ok(LoweredCircuit {
+        pub_names: flatten_input_names(&prove_ir.public_inputs),
+        wit_names: flatten_input_names(&prove_ir.witness_inputs),
+        program,
+    })
+}
+
+/// Input names as the IR's `Input` instructions carry them: scalars
+/// as-is, arrays expanded to `name_0 .. name_{N-1}`.
+fn flatten_input_names(decls: &[ir_forge::ProveInputDecl]) -> Vec<String> {
+    let mut names = Vec::new();
+    for decl in decls {
+        match &decl.array_size {
+            Some(ir_forge::ArraySize::Literal(n)) => {
+                names.extend((0..*n).map(|i| format!("{}_{i}", decl.name)));
+            }
+            // Capture-sized arrays only exist in prove blocks, never in a
+            // standalone circuit declaration.
+            Some(ir_forge::ArraySize::Capture(_)) | None => names.push(decl.name.clone()),
+        }
+    }
+    names
 }
 
 fn print_circuit_ir(
@@ -300,5 +357,73 @@ fn dump_prove_blocks_from_program(program: &akron::CompiledProgram) {
             }
             Err(e) => println!("  (failed to deserialize ProveIR: {e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO_CIRCUITS: &str = "\
+fn double(v) { v + v }
+
+circuit first(out: Public, a: Witness, b: Witness) {
+    assert_eq(a * b, out)
+}
+
+circuit second(root: Public, bits: Witness Bool[2], x: Witness) {
+    assert_eq(double(x) + bits[0] + bits[1], root)
+}
+";
+
+    #[test]
+    fn lowers_every_circuit_decl_in_a_multi_circuit_file() {
+        let (ast, errors) = achronyme_parser::parse_program(TWO_CIRCUITS);
+        assert!(errors.is_empty(), "{errors:?}");
+        let lowered = lower_circuit_decls("two.ach", TWO_CIRCUITS, &ast);
+        assert_eq!(lowered.len(), 2);
+
+        let (name, first) = &lowered[0];
+        let first = first.as_ref().expect("first circuit lowers");
+        assert_eq!(name, "first");
+        assert_eq!(first.pub_names, ["out"]);
+        assert_eq!(first.wit_names, ["a", "b"]);
+        assert!(first
+            .program
+            .iter()
+            .any(|i| matches!(i, ir::Instruction::Mul { .. })));
+
+        // The second circuit sees the shared top-level `fn`, keeps its
+        // param visibilities, expands the array, and enforces `Bool`.
+        let (name, second) = &lowered[1];
+        let second = second.as_ref().expect("second circuit lowers");
+        assert_eq!(name, "second");
+        assert_eq!(second.pub_names, ["root"]);
+        assert_eq!(second.wit_names, ["bits_0", "bits_1", "x"]);
+        let input_names: Vec<&str> = second
+            .program
+            .iter()
+            .filter_map(|i| match i {
+                ir::Instruction::Input { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(input_names, ["root", "bits_0", "bits_1", "x"]);
+        let bool_checks = second
+            .program
+            .iter()
+            .filter(|i| matches!(i, ir::Instruction::RangeCheck { bits: 1, .. }))
+            .count();
+        assert_eq!(bool_checks, 2);
+    }
+
+    #[test]
+    fn blanking_preserves_offsets_and_lines() {
+        let src = "circuit a() {\n  é\n}\ncircuit b() {}";
+        let blanked = blank_ranges(src, std::iter::once(0..src.find("circuit b").unwrap() - 1));
+        assert_eq!(blanked.len(), src.len());
+        assert_eq!(blanked.matches('\n').count(), src.matches('\n').count());
+        assert!(blanked.ends_with("circuit b() {}"));
+        assert!(!blanked.contains("circuit a"));
     }
 }

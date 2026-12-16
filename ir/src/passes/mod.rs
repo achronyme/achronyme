@@ -45,14 +45,17 @@ pub struct OptimizeStats {
 /// Returns statistics about what was optimized.
 ///
 /// ```
-/// use ir::IrLowering;
 /// use ir::passes::optimize;
+/// use ir_forge::ProveIrCompiler;
+/// use memory::Bn254Fr;
 ///
-/// let mut prog: ir::types::IrProgram = IrLowering::lower_circuit(
-///     "let a = 2 + 3\nassert_eq(x, a)",
-///     &["x"],
-///     &[],
-/// ).unwrap();
+/// let mut prog: ir::types::IrProgram = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+///     "circuit c(x: Public) { let a = 2 + 3\nassert_eq(x, a) }",
+///     None,
+/// )
+/// .unwrap()
+/// .instantiate_lysis(&Default::default())
+/// .unwrap();
 /// let before = prog.len();
 /// let stats = optimize(&mut prog);
 /// assert!(prog.len() <= before);

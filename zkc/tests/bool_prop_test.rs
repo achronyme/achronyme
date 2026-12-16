@@ -163,25 +163,83 @@ fn bool_prop_and_of_booleans() {
 // Integration: constraint count reduction
 // ============================================================================
 
-/// Helper: compile source via IR with and without bool_prop, return constraint counts.
+/// Builder for the hand-written IR the reduction tests feed the backends.
+///
+/// ProveIR desugars source-level `!` / `&&` before the IR reaches the
+/// backends (and skips operand checks it can already type as Bool), so the
+/// `Not` / `And` / `Assert` instructions whose boolean-enforcement cost
+/// `bool_prop` removes are built directly here.
+struct BoolProg(IrProgram<Bn254Fr>);
+
+impl BoolProg {
+    fn new() -> Self {
+        Self(IrProgram::new())
+    }
+
+    fn witness(&mut self, name: &str) -> ir::SsaVar {
+        let v = self.0.fresh_var();
+        self.0.push(Instruction::Input {
+            result: v,
+            name: name.into(),
+            visibility: Visibility::Witness,
+        });
+        v
+    }
+
+    fn is_eq(&mut self, lhs: ir::SsaVar, rhs: ir::SsaVar) -> ir::SsaVar {
+        let result = self.0.fresh_var();
+        self.0.push(Instruction::IsEq { result, lhs, rhs });
+        result
+    }
+
+    fn not(&mut self, operand: ir::SsaVar) -> ir::SsaVar {
+        let result = self.0.fresh_var();
+        self.0.push(Instruction::Not { result, operand });
+        result
+    }
+
+    fn and(&mut self, lhs: ir::SsaVar, rhs: ir::SsaVar) -> ir::SsaVar {
+        let result = self.0.fresh_var();
+        self.0.push(Instruction::And { result, lhs, rhs });
+        result
+    }
+
+    fn assert(&mut self, operand: ir::SsaVar) {
+        let result = self.0.fresh_var();
+        self.0.push(Instruction::Assert {
+            result,
+            operand,
+            message: None,
+        });
+    }
+}
+
+/// `let eq = x == y; let neg = !eq; assert(neg)`
+fn not_of_is_eq_program() -> IrProgram<Bn254Fr> {
+    let mut p = BoolProg::new();
+    let x = p.witness("x");
+    let y = p.witness("y");
+    let eq = p.is_eq(x, y);
+    let neg = p.not(eq);
+    p.assert(neg);
+    p.0
+}
+
+/// Helper: compile IR with and without bool_prop, return constraint counts.
 fn constraint_counts_with_without(
-    pub_decls: &[&str],
-    wit_decls: &[&str],
-    source: &str,
+    program: &IrProgram<Bn254Fr>,
     inputs: &[(&str, u64)],
 ) -> (usize, usize) {
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, pub_decls, wit_decls).unwrap();
-
     // Without bool_prop
     let mut compiler_no = R1CSCompiler::<Bn254Fr>::new();
-    compiler_no.compile_ir(&program).unwrap();
+    compiler_no.compile_ir(program).unwrap();
     let count_without = compiler_no.cs.num_constraints();
 
     // With bool_prop
-    let proven = compute_proven_boolean(&program);
+    let proven = compute_proven_boolean(program);
     let mut compiler_yes = R1CSCompiler::<Bn254Fr>::new();
     compiler_yes.set_proven_boolean(proven);
-    compiler_yes.compile_ir(&program).unwrap();
+    compiler_yes.compile_ir(program).unwrap();
     let count_with = compiler_yes.cs.num_constraints();
 
     // Verify the optimized circuit still passes
@@ -200,13 +258,8 @@ fn constraint_counts_with_without(
 fn bool_prop_reduces_not_constraints() {
     // assert(!(x == y)): without bool_prop = 2 (IsEq) + 1 (Not bool) + 2 (Assert) = 5
     // with bool_prop: IsEq result is proven boolean, Not skips check = 4
-    let source = r#"
-let eq = x == y
-let neg = !eq
-assert(neg)
-"#;
     let (without, with) =
-        constraint_counts_with_without(&[], &["x", "y"], source, &[("x", 3), ("y", 5)]);
+        constraint_counts_with_without(&not_of_is_eq_program(), &[("x", 3), ("y", 5)]);
     assert!(
         with < without,
         "bool_prop should reduce constraints: without={without}, with={with}"
@@ -224,18 +277,19 @@ fn bool_prop_reduces_and_constraints() {
     // With: both operands of And are proven boolean → skip 2 checks = 7
     // Also Assert operand is proven boolean → skip 1 more = 6? No, And result is also
     // proven boolean since both inputs are, so Assert skips its check = saved 3
-    let source = r#"
-let eq1 = x == y
-let eq2 = a == b
-let both = eq1 && eq2
-assert(both)
-"#;
-    let (without, with) = constraint_counts_with_without(
-        &[],
-        &["x", "y", "a", "b"],
-        source,
-        &[("x", 3), ("y", 3), ("a", 7), ("b", 7)],
+    let mut p = BoolProg::new();
+    let (x, y, a, b) = (
+        p.witness("x"),
+        p.witness("y"),
+        p.witness("a"),
+        p.witness("b"),
     );
+    let eq1 = p.is_eq(x, y);
+    let eq2 = p.is_eq(a, b);
+    let both = p.and(eq1, eq2);
+    p.assert(both);
+    let (without, with) =
+        constraint_counts_with_without(&p.0, &[("x", 3), ("y", 3), ("a", 7), ("b", 7)]);
     assert!(
         with < without,
         "bool_prop should reduce constraints: without={without}, with={with}"
@@ -250,12 +304,7 @@ assert(both)
 fn bool_prop_plonkish_reduces_rows() {
     use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 
-    let source = r#"
-let eq = x == y
-let neg = !eq
-assert(neg)
-"#;
-    let program = ir::IrLowering::<Bn254Fr>::lower_circuit(source, &[], &["x", "y"]).unwrap();
+    let program = not_of_is_eq_program();
 
     // Without bool_prop
     let mut compiler_no = PlonkishCompiler::<Bn254Fr>::new();

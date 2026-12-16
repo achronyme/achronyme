@@ -24,8 +24,8 @@ fn constraint_count_and() {
         "witness a\nwitness b\npublic out\nassert_eq(a && b, out)",
         &[("a", fe(1)), ("b", fe(1)), ("out", fe(1))],
     );
-    // And: 2 boolean enforcement + 1 multiplication + 1 assert_eq
-    assert!(n <= 5, "And constraint count too high: {n}");
+    // And: 2 × RangeCheck(_, 1) (2 constraints each) + 1 multiplication + 1 assert_eq
+    assert!(n <= 6, "And constraint count too high: {n}");
 }
 
 #[test]
@@ -34,8 +34,8 @@ fn constraint_count_or() {
         "witness a\nwitness b\npublic out\nassert_eq(a || b, out)",
         &[("a", fe(0)), ("b", fe(1)), ("out", fe(1))],
     );
-    // Or: 2 boolean enforcement + 1 multiplication + 1 assert_eq
-    assert!(n <= 5, "Or constraint count too high: {n}");
+    // Or: 2 × RangeCheck(_, 1) (2 constraints each) + 1 multiplication + 1 assert_eq
+    assert!(n <= 6, "Or constraint count too high: {n}");
 }
 
 #[test]
@@ -44,8 +44,8 @@ fn constraint_count_chained_and_or() {
         "witness a\nwitness b\nwitness c\npublic out\nassert_eq((a && b) || c, out)",
         &[("a", fe(1)), ("b", fe(1)), ("c", fe(0)), ("out", fe(1))],
     );
-    // Chained: boolean enforcement + 2 multiplications + 1 assert_eq
-    assert!(n <= 8, "chained And-Or constraint count too high: {n}");
+    // Chained: 3 × RangeCheck(_, 1) (2 constraints each) + 2 multiplications + 1 assert_eq
+    assert!(n <= 9, "chained And-Or constraint count too high: {n}");
 }
 
 #[test]

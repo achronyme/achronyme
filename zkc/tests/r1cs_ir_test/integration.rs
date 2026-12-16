@@ -7,14 +7,13 @@ use super::*;
 #[test]
 fn ir_fn_inline_same_constraints() {
     // double(a) should produce same constraints as a + a
-    let prog_fn = IrLowering::<Bn254Fr>::lower_circuit(
+    let prog_fn = lower_circuit::<Bn254Fr>(
         "fn double(x) { x + x }\nassert_eq(double(a), out)",
         &["out"],
         &["a"],
     )
     .unwrap();
-    let prog_direct =
-        IrLowering::<Bn254Fr>::lower_circuit("assert_eq(a + a, out)", &["out"], &["a"]).unwrap();
+    let prog_direct = lower_circuit::<Bn254Fr>("assert_eq(a + a, out)", &["out"], &["a"]).unwrap();
 
     let mut comp_fn = R1CSCompiler::<Bn254Fr>::new();
     comp_fn.compile_ir(&prog_fn).unwrap();
@@ -108,7 +107,7 @@ fn ir_fn_returning_expression() {
 #[test]
 fn ir_array_scalar_type_mismatch() {
     // Using a scalar as array → TypeMismatch
-    let result = IrLowering::<Bn254Fr>::lower_circuit("assert_eq(x[0], x)", &[], &["x"]);
+    let result = lower_circuit::<Bn254Fr>("assert_eq(x[0], x)", &[], &["x"]);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(
@@ -120,7 +119,7 @@ fn ir_array_scalar_type_mismatch() {
 #[test]
 fn ir_array_as_bare_expression_rejected() {
     // Array not in let binding → TypeMismatch
-    let result = IrLowering::<Bn254Fr>::lower_circuit("assert_eq([x, y], x)", &[], &["x", "y"]);
+    let result = lower_circuit::<Bn254Fr>("assert_eq([x, y], x)", &[], &["x", "y"]);
     assert!(result.is_err());
 }
 
@@ -132,7 +131,7 @@ let path = [s0, s1, s2]
 let dirs = [d0, d1, d2]
 merkle_verify(root, leaf, path, dirs)
 "#;
-    let prog = IrLowering::<Bn254Fr>::lower_circuit(
+    let prog = lower_circuit::<Bn254Fr>(
         source,
         &["root"],
         &["leaf", "s0", "s1", "s2", "d0", "d1", "d2"],

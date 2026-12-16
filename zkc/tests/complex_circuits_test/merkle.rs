@@ -1,5 +1,5 @@
 use constraints::poseidon::PoseidonParams;
-use ir::IrLowering;
+use ir_forge::test_utils::lower_circuit;
 use memory::FieldElement;
 use zkc::plonkish_backend::{PlonkishCompiler, PlonkishWitnessGenerator};
 use zkc::r1cs_backend::R1CSCompiler;
@@ -49,7 +49,7 @@ fn merkle_depth8_wrong_leaf_fails() {
     let wit_names = merkle_wit_names(8);
     let wit_refs: Vec<&str> = wit_names.iter().map(|s| s.as_str()).collect();
 
-    let mut program = IrLowering::lower_circuit(&source, &["root"], &wit_refs).unwrap();
+    let mut program = lower_circuit(&source, &["root"], &wit_refs).unwrap();
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::new();
     rc.compile_ir(&program).unwrap();
@@ -61,7 +61,7 @@ fn merkle_depth8_wrong_leaf_fails() {
     );
 
     // Also verify Plonkish rejects wrong leaf
-    let program_p = IrLowering::lower_circuit(&source, &["root"], &wit_refs).unwrap();
+    let program_p = lower_circuit(&source, &["root"], &wit_refs).unwrap();
     let mut pc = PlonkishCompiler::new();
     pc.compile_ir(&program_p).expect("compilation failed");
     let wg_p = PlonkishWitnessGenerator::from_compiler(&pc);

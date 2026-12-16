@@ -39,9 +39,9 @@ fn test_ir_for_unroll() {
     inputs.insert("out".to_string(), FieldElement::from_u64(10));
 
     let source = r#"
-        let acc = 0
+        mut acc = 0
         for i in 1..5 {
-            let acc = acc + i
+            acc = acc + i
         }
         assert_eq(acc, out)
     "#;

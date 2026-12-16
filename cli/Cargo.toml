@@ -49,6 +49,7 @@ resolve = { path = "../resolve" }
 
 [dev-dependencies]
 base64 = "0.22"
+ir-forge = { path = "../ir-forge", features = ["test-support"] }
 sha2 = "0.10"
 tempfile = "3"
 # `cross_path_prove_baseline` test imports `zkc::lysis_oracle::compare`,
