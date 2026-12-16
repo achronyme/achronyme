@@ -63,6 +63,12 @@ pub struct TypeAnnotation {
     pub visibility: Option<Visibility>,
     pub base: BaseType,
     pub array_size: Option<usize>,
+    /// Whether the base type was written in the source. `false` only for
+    /// a bare `Public` / `Witness` (with or without `[N]`), where the
+    /// base defaults to `Field`. Circuit compilation treats such a
+    /// parameter as *untyped* (gradual typing), unlike an explicit
+    /// `Public Field`.
+    pub base_explicit: bool,
 }
 
 impl TypeAnnotation {
@@ -71,6 +77,7 @@ impl TypeAnnotation {
             visibility,
             base,
             array_size,
+            base_explicit: true,
         }
     }
 
@@ -79,6 +86,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Field,
             array_size: None,
+            base_explicit: true,
         }
     }
 
@@ -87,6 +95,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Bool,
             array_size: None,
+            base_explicit: true,
         }
     }
 
@@ -95,6 +104,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Field,
             array_size: Some(n),
+            base_explicit: true,
         }
     }
 
@@ -103,6 +113,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Bool,
             array_size: Some(n),
+            base_explicit: true,
         }
     }
 
@@ -111,6 +122,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Int,
             array_size: None,
+            base_explicit: true,
         }
     }
 
@@ -119,6 +131,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::String,
             array_size: None,
+            base_explicit: true,
         }
     }
 
@@ -127,6 +140,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::Int,
             array_size: Some(n),
+            base_explicit: true,
         }
     }
 
@@ -135,6 +149,7 @@ impl TypeAnnotation {
             visibility: None,
             base: BaseType::String,
             array_size: Some(n),
+            base_explicit: true,
         }
     }
 
@@ -143,6 +158,7 @@ impl TypeAnnotation {
             visibility: Some(Visibility::Public),
             base: BaseType::Field,
             array_size: None,
+            base_explicit: false,
         }
     }
 
@@ -151,6 +167,7 @@ impl TypeAnnotation {
             visibility: Some(Visibility::Witness),
             base: BaseType::Field,
             array_size: None,
+            base_explicit: false,
         }
     }
 
@@ -169,9 +186,10 @@ impl std::fmt::Display for TypeAnnotation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(vis) = &self.visibility {
             write!(f, "{vis}")?;
-            // Only show base type if it's Bool or if there's an array size
-            // (Public alone = Public Field, so skip "Field" for brevity)
-            if self.base == BaseType::Bool || self.array_size.is_some() {
+            // Preserve `base_explicit` so formatting and reparsing keeps
+            // bare `Public` / `Witness` (gradually typed) distinct from
+            // explicit `Public Field` / `Witness Field`.
+            if self.base_explicit || self.base == BaseType::Bool {
                 write!(f, " {}", self.base)?;
             }
         } else {

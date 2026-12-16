@@ -91,13 +91,18 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         for (name, entry) in &outer_scope.values {
             match entry {
                 OuterScopeEntry::Scalar => {
+                    compiler.reserve_name(name);
+                    compiler.capture_elements.insert(name.clone());
                     compiler
                         .env
                         .insert(name.clone(), CompEnvValue::Capture(name.clone()));
                 }
                 OuterScopeEntry::Array(n) => {
                     let elem_names: Vec<String> = (0..*n).map(|i| format!("{name}_{i}")).collect();
+                    compiler.reserve_name(name);
                     for ename in &elem_names {
+                        compiler.reserve_name(ename);
+                        compiler.capture_elements.insert(ename.clone());
                         compiler
                             .env
                             .insert(ename.clone(), CompEnvValue::Capture(ename.clone()));

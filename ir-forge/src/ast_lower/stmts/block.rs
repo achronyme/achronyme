@@ -36,8 +36,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 body,
                 ..
             } => {
-                self.fn_table.insert(
-                    name.clone(),
+                self.declare_fn(
+                    name,
                     FnDef {
                         params: params.clone(),
                         body: body.clone(),

@@ -18,6 +18,8 @@ use super::super::{CompEnvValue, ProveIrCompiler};
 use crate::error::ProveIrError;
 use crate::types::*;
 
+use super::super::typing::{unify_types, TypedExpr};
+
 impl<F: FieldBackend> ProveIrCompiler<F> {
     pub(super) fn compile_if_expr(
         &mut self,
@@ -25,7 +27,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         then_block: &Block,
         else_branch: Option<&ElseBranch>,
         span: &Span,
-    ) -> Result<CircuitExpr, ProveIrError> {
+    ) -> Result<TypedExpr, ProveIrError> {
         let cond = self.compile_expr(condition)?;
 
         // Bind condition to a temporary to avoid duplicating it in both
@@ -44,21 +46,21 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         // Then branch
         self.body = Vec::new();
-        let then_result = self.compile_block_as_expr(then_block)?;
+        let (then_result, then_ty) = self.compile_block_as_expr(then_block)?;
         let then_nodes = std::mem::take(&mut self.body);
 
         // Else branch
         self.body = Vec::new();
-        let (else_result, else_nodes) = match else_branch {
+        let ((else_result, else_ty), else_nodes) = match else_branch {
             Some(ElseBranch::Block(block)) => {
                 let r = self.compile_block_as_expr(block)?;
                 (r, std::mem::take(&mut self.body))
             }
             Some(ElseBranch::If(if_expr)) => {
-                let r = self.compile_expr(if_expr)?;
+                let r = self.compile_expr_typed(if_expr)?;
                 (r, std::mem::take(&mut self.body))
             }
-            None => (CircuitExpr::Const(FieldConst::zero()), Vec::new()),
+            None => ((CircuitExpr::Const(FieldConst::zero()), None), Vec::new()),
         };
 
         // Restore body and emit the If node
@@ -76,12 +78,16 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             });
         }
 
-        // The expression result is a Mux over the two branch results
-        Ok(CircuitExpr::Mux {
-            cond: Box::new(cond_ref),
-            if_true: Box::new(then_result),
-            if_false: Box::new(else_result),
-        })
+        // The expression result is a Mux over the two branch results;
+        // it is typed only when both branches agree.
+        Ok((
+            CircuitExpr::Mux {
+                cond: Box::new(cond_ref),
+                if_true: Box::new(then_result),
+                if_false: Box::new(else_result),
+            },
+            unify_types(then_ty, else_ty),
+        ))
     }
 
     pub(super) fn compile_index(
@@ -130,50 +136,59 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         }
 
-        // Dynamic or capture-based index → ArrayIndex node
+        // Dynamic or capture-based index → ArrayIndex node, addressed by
+        // the array's emitted name (which differs from the source name
+        // for shadowing arrays and array parameters).
         let idx_expr = self.compile_expr(index)?;
         Ok(CircuitExpr::ArrayIndex {
-            array: name,
+            array: self.array_ssa_name(&name),
             index: Box::new(idx_expr),
         })
     }
 
-    /// Compile a block of statements and return the result of the last expression.
+    /// Compile a block of statements in its own lexical scope and return
+    /// the result of the last expression together with its type.
     /// Intermediate statements (Let, AssertEq, etc.) are appended to self.body.
     /// The last expression statement becomes the return value.
-    /// If the block has no expression result, returns Const(ZERO).
-    pub(super) fn compile_block_as_expr(
+    /// If the block has no expression result, returns an untyped Const(ZERO).
+    ///
+    /// Bindings declared inside the block are dropped on exit (also on
+    /// error); reassignments of outer `mut` variables survive.
+    pub(in crate::ast_lower) fn compile_block_as_expr(
         &mut self,
         block: &Block,
-    ) -> Result<CircuitExpr, ProveIrError> {
-        let stmts = &block.stmts;
-        if stmts.is_empty() {
-            return Ok(CircuitExpr::Const(FieldConst::zero()));
-        }
+    ) -> Result<TypedExpr, ProveIrError> {
+        self.scoped(|this| this.compile_block_body(block))
+    }
+
+    fn compile_block_body(&mut self, block: &Block) -> Result<TypedExpr, ProveIrError> {
+        let unit = || (CircuitExpr::Const(FieldConst::zero()), None);
+        let Some((last, init)) = block.stmts.split_last() else {
+            return Ok(unit());
+        };
 
         // Compile all but the last statement normally
-        for stmt in &stmts[..stmts.len() - 1] {
+        for stmt in init {
             // Handle Return inside function body
             if let Stmt::Return { value, .. } = stmt {
                 return match value {
-                    Some(expr) => self.compile_expr(expr),
-                    None => Ok(CircuitExpr::Const(FieldConst::zero())),
+                    Some(expr) => self.compile_expr_typed(expr),
+                    None => Ok(unit()),
                 };
             }
             self.compile_stmt(stmt)?;
         }
 
         // The last statement: if it's an Expr, return its value; otherwise compile and return ZERO
-        let last = &stmts[stmts.len() - 1];
         match last {
-            Stmt::Expr(expr) => self.compile_expr(expr),
-            Stmt::Return { value, .. } => match value {
-                Some(expr) => self.compile_expr(expr),
-                None => Ok(CircuitExpr::Const(FieldConst::zero())),
-            },
+            Stmt::Expr(expr)
+            | Stmt::Return {
+                value: Some(expr), ..
+            } => self.compile_expr_typed(expr),
+            Stmt::Return { value: None, .. } => Ok(unit()),
             other => {
                 self.compile_stmt(other)?;
-                Ok(CircuitExpr::Const(FieldConst::zero()))
+                Ok(unit())
             }
         }
     }

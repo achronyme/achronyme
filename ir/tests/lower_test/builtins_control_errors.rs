@@ -213,7 +213,6 @@ fn lower_circuit_convenience() {
 // ============================================================================
 
 #[test]
-#[ignore = "ProveIrCompiler gap: block/branch/loop-local `let` bindings are not lexically scoped (the removed legacy lowering rejected this)"]
 fn block_let_does_not_leak() {
     // `let y` inside the block should not be visible after the block
     let result = lower_circuit::<memory::Bn254Fr>("{\nlet y = x\ny\n}\ny", &[], &["x"]);
@@ -221,7 +220,6 @@ fn block_let_does_not_leak() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: block/branch/loop-local `let` bindings are not lexically scoped (the removed legacy lowering rejected this)"]
 fn nested_block_scoping() {
     // Inner block's `let z` should not leak to outer block
     let result =
@@ -233,7 +231,6 @@ fn nested_block_scoping() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: block/branch/loop-local `let` bindings are not lexically scoped (the removed legacy lowering rejected this)"]
 fn for_body_let_does_not_leak() {
     // `let acc` inside the for body should not leak after the for
     let result =
@@ -242,7 +239,6 @@ fn for_body_let_does_not_leak() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: block/branch/loop-local `let` bindings are not lexically scoped (the removed legacy lowering rejected this)"]
 fn if_branch_let_does_not_leak() {
     // `let y` inside the if branch should not be visible after the if
     let result =

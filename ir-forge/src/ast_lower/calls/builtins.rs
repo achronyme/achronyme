@@ -143,8 +143,11 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     ) -> Result<CircuitExpr, ProveIrError> {
         self.check_arity("mux", 3, args.len(), span)?;
         let cond = self.compile_expr(args[0])?;
-        let if_true = self.compile_expr(args[1])?;
-        let if_false = self.compile_expr(args[2])?;
+        let (if_true, true_ty) = self.compile_expr_typed(args[1])?;
+        let (if_false, false_ty) = self.compile_expr_typed(args[2])?;
+        // Typed from the branches as compiled: structural inference on
+        // the `Mux` alone could not tell `true` from `1`.
+        self.result_type_override = Some(super::super::typing::unify_types(true_ty, false_ty));
         Ok(CircuitExpr::Mux {
             cond: Box::new(cond),
             if_true: Box::new(if_true),

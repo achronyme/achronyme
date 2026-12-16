@@ -28,9 +28,11 @@ use achronyme_parser::ast::*;
 use memory::FieldBackend;
 
 use super::helpers::to_span;
+use super::typing::TypedExpr;
 use super::ProveIrCompiler;
 use crate::error::ProveIrError;
 use crate::types::*;
+use ir_core::IrType;
 
 mod atoms;
 mod control;
@@ -41,22 +43,59 @@ mod ops;
 impl<F: FieldBackend> ProveIrCompiler<F> {
     /// Compile an AST expression into a `CircuitExpr`.
     pub(crate) fn compile_expr(&mut self, expr: &Expr) -> Result<CircuitExpr, ProveIrError> {
+        self.compile_expr_typed(expr).map(|(compiled, _)| compiled)
+    }
+
+    /// Compile an AST expression and report its compile-time type
+    /// (`None` = untyped) alongside the `CircuitExpr`.
+    pub(crate) fn compile_expr_typed(&mut self, expr: &Expr) -> Result<TypedExpr, ProveIrError> {
         // Thread the current ExprId so the resolver-dispatch hooks in
         // `compile_ident` / `compile_named_call` can pair it with the
         // active resolver module to form the annotation lookup key.
         // Mirrors the VM compiler's pattern in
         // `compiler/src/expressions/mod.rs::compile_expr`. The
-        // previous id never needs saving — `compile_expr` is the only
-        // writer, and each recursive call re-overrides the field
+        // previous id never needs saving — `compile_expr_typed` is the
+        // only writer, and each recursive call re-overrides the field
         // before any hook reads it.
         self.current_expr_id = Some(expr.id());
+        match expr {
+            // Literals and block-shaped expressions know their type
+            // directly; a `Const` alone cannot tell `true` from `1`.
+            Expr::Bool { value, .. } => {
+                let c = if *value {
+                    FieldConst::one()
+                } else {
+                    FieldConst::zero()
+                };
+                Ok((CircuitExpr::Const(c), Some(IrType::Bool)))
+            }
+            Expr::If {
+                condition,
+                then_block,
+                else_branch,
+                span,
+                ..
+            } => self.compile_if_expr(condition, then_block, else_branch.as_ref(), span),
+            Expr::Block { block, .. } => self.compile_block_as_expr(block),
+            _ => {
+                let compiled = self.compile_expr_untyped(expr)?;
+                // An inlined user fn or `mux` reports its result type
+                // out of band; everything else is typed structurally.
+                let ty = match self.result_type_override.take() {
+                    Some(ty) => ty,
+                    None => self.infer_expr_type(&compiled),
+                };
+                Ok((compiled, ty))
+            }
+        }
+    }
+
+    fn compile_expr_untyped(&mut self, expr: &Expr) -> Result<CircuitExpr, ProveIrError> {
         match expr {
             Expr::Number { value, span, .. } => self.compile_number(value, span),
             Expr::FieldLit {
                 value, radix, span, ..
             } => self.compile_field_lit(value, radix, span),
-            Expr::Bool { value: true, .. } => Ok(CircuitExpr::Const(FieldConst::one())),
-            Expr::Bool { value: false, .. } => Ok(CircuitExpr::Const(FieldConst::zero())),
             Expr::Ident { name, span, .. } => self.compile_ident(name, span),
 
             Expr::BinOp {
@@ -87,14 +126,6 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 ..
             } => self.compile_dot_access(object, field, span),
 
-            Expr::If {
-                condition,
-                then_block,
-                else_branch,
-                span,
-                ..
-            } => self.compile_if_expr(condition, then_block, else_branch.as_ref(), span),
-
             Expr::For {
                 var,
                 iterable,
@@ -103,7 +134,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 ..
             } => self.compile_for_expr(var, iterable, body, span),
 
-            Expr::Block { block, .. } => self.compile_block_as_expr(block),
+            // Typed directly by `compile_expr_typed`.
+            Expr::Bool { .. } | Expr::If { .. } | Expr::Block { .. } => self.compile_expr(expr),
 
             Expr::Index {
                 object,

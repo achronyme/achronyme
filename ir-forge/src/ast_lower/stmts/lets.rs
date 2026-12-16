@@ -2,10 +2,12 @@ use achronyme_parser::ast::*;
 use diagnostics::SpanRange;
 use memory::FieldBackend;
 
-use super::super::helpers::to_span;
+use super::super::helpers::{annotation_to_ir_type, to_span};
+use super::super::typing::TypedExpr;
 use super::super::{CompEnvValue, ProveIrCompiler};
 use crate::error::ProveIrError;
 use crate::types::*;
+use ir_core::IrType;
 
 impl<F: FieldBackend> ProveIrCompiler<F> {
     pub(in crate::ast_lower) fn compile_let(
@@ -40,23 +42,20 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                             span: to_span(span),
                         }
                     })?;
+                    self.check_array_shape(type_ann, num_bits as usize, span)?;
 
-                    let elem_names: Vec<String> =
-                        (0..num_bits).map(|i| format!("{name}_{i}")).collect();
-
+                    let ssa_name = self.fresh_ssa_name(name, num_bits as usize);
                     self.body.push(CircuitNode::Decompose {
-                        name: name.to_string(),
+                        name: ssa_name.clone(),
                         value: compiled_value,
                         num_bits,
                         span: Some(SpanRange::from(span)),
                     });
-
+                    // Decompose constrains every output to a bit.
+                    let elem_names = self.declare_array(name, &ssa_name, num_bits as usize);
                     for ename in &elem_names {
-                        self.env
-                            .insert(ename.clone(), CompEnvValue::Scalar(ename.clone()));
+                        self.set_var_type(ename, Some(IrType::Bool));
                     }
-                    self.env
-                        .insert(name.to_string(), CompEnvValue::Array(elem_names));
                     return Ok(());
                 }
             }
@@ -69,88 +68,122 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             ..
         } = value
         {
-            if elements.is_empty() {
-                return Err(ProveIrError::UnsupportedOperation {
-                    description: "empty arrays are not allowed in circuits".into(),
-                    span: to_span(arr_span),
-                });
-            }
-            let compiled: Result<Vec<_>, _> =
-                elements.iter().map(|e| self.compile_expr(e)).collect();
-            let compiled = compiled?;
-            let elem_names: Vec<String> =
-                (0..compiled.len()).map(|i| format!("{name}_{i}")).collect();
-            self.body.push(CircuitNode::LetArray {
-                name: name.to_string(),
-                elements: compiled,
-                span: Some(SpanRange::from(span)),
-            });
-            for ename in &elem_names {
-                self.env
-                    .insert(ename.clone(), CompEnvValue::Scalar(ename.clone()));
-            }
-            self.env
-                .insert(name.to_string(), CompEnvValue::Array(elem_names));
+            let elements = self.compile_array_literal(elements, arr_span)?;
+            let elements = self.enforce_array_annotation(name, type_ann, elements, span)?;
+            self.bind_let_array(name, elements, span);
             return Ok(());
         }
 
         // Function call returning an array → inline the function and adopt
         // the resulting array under this binding's name.
-        if let Some(result_array_name) =
-            self.try_compile_array_fn_call(name, type_ann, value, span)?
-        {
-            // The function was inlined and created an array in the env under
-            // an internal SSA name. Re-register it under the let-binding name.
-            if let Some(CompEnvValue::Array(elems)) = self.env.get(&result_array_name).cloned() {
-                // Create new element names under the let-binding name.
-                let new_elem_names: Vec<String> =
-                    (0..elems.len()).map(|i| format!("{name}_{i}")).collect();
-                let elem_exprs: Vec<CircuitExpr> = elems
-                    .iter()
-                    .map(|e| match self.env.get(e) {
-                        Some(CompEnvValue::Scalar(s)) => CircuitExpr::Var(s.clone()),
-                        _ => CircuitExpr::Var(e.clone()),
-                    })
-                    .collect();
-                self.body.push(CircuitNode::LetArray {
-                    name: name.to_string(),
-                    elements: elem_exprs,
-                    span: Some(SpanRange::from(span)),
-                });
-                for ename in &new_elem_names {
-                    self.env
-                        .insert(ename.clone(), CompEnvValue::Scalar(ename.clone()));
-                }
-                self.env
-                    .insert(name.to_string(), CompEnvValue::Array(new_elem_names));
-                return Ok(());
-            }
+        if let Some(elements) = self.try_compile_array_fn_call(type_ann, value, span)? {
+            let elements = self.enforce_array_annotation(name, type_ann, elements, span)?;
+            self.bind_let_array(name, elements, span);
+            return Ok(());
         }
 
-        // Scalar value → Let
-        let compiled = self.compile_expr(value)?;
+        // Scalar value → Let. The value is compiled before the binding
+        // name is allocated, so `let x = x + 1` reads the outer `x`.
+        let (compiled, inferred) = self.compile_expr_typed(value)?;
+        let (compiled, ty) =
+            self.enforce_scalar_annotation(name, type_ann, compiled, inferred, span)?;
+        let ssa_name = self.fresh_ssa_name(name, 0);
         self.body.push(CircuitNode::Let {
-            name: name.to_string(),
+            name: ssa_name.clone(),
             value: compiled,
             span: Some(SpanRange::from(span)),
         });
-        self.env
-            .insert(name.to_string(), CompEnvValue::Scalar(name.to_string()));
+        self.set_var_type(&ssa_name, ty);
+        self.declare(name, CompEnvValue::Scalar(ssa_name));
         Ok(())
+    }
+
+    /// Compile the elements of an array literal with their types.
+    pub(in crate::ast_lower) fn compile_array_literal(
+        &mut self,
+        elements: &[Expr],
+        arr_span: &Span,
+    ) -> Result<Vec<TypedExpr>, ProveIrError> {
+        if elements.is_empty() {
+            return Err(ProveIrError::UnsupportedOperation {
+                description: "empty arrays are not allowed in circuits".into(),
+                span: to_span(arr_span),
+            });
+        }
+        elements
+            .iter()
+            .map(|e| self.compile_expr_typed(e))
+            .collect()
+    }
+
+    /// Emit a `LetArray` for `name` under a fresh SSA name, bind the
+    /// source name to it in the current scope, and record element types.
+    /// Returns the element names.
+    pub(in crate::ast_lower) fn bind_let_array(
+        &mut self,
+        name: &str,
+        elements: Vec<TypedExpr>,
+        span: &Span,
+    ) -> Vec<String> {
+        let ssa_name = self.fresh_ssa_name(name, elements.len());
+        let types: Vec<Option<IrType>> = elements.iter().map(|(_, ty)| *ty).collect();
+        self.body.push(CircuitNode::LetArray {
+            name: ssa_name.clone(),
+            elements: elements.into_iter().map(|(expr, _)| expr).collect(),
+            span: Some(SpanRange::from(span)),
+        });
+        let elem_names = self.declare_array(name, &ssa_name, types.len());
+        for (ename, ty) in elem_names.iter().zip(types) {
+            self.set_var_type(ename, ty);
+        }
+        elem_names
+    }
+
+    /// Validate an optional annotation against an array value of `len`
+    /// elements whose element types need no further enforcement.
+    fn check_array_shape(
+        &self,
+        type_ann: Option<&TypeAnnotation>,
+        len: usize,
+        span: &Span,
+    ) -> Result<(), ProveIrError> {
+        let Some(ann) = type_ann else {
+            return Ok(());
+        };
+        let Some(expected) = ann.array_len() else {
+            return Err(ProveIrError::TypeMismatch {
+                expected: format!("{ann}[{len}]"),
+                got: ann.to_string(),
+                span: to_span(span),
+            });
+        };
+        if expected != len {
+            return Err(ProveIrError::ArrayLengthMismatch {
+                expected,
+                got: len,
+                span: to_span(span),
+            });
+        }
+        annotation_to_ir_type(ann, span).map(|_| ())
     }
 
     /// Try to compile a function call that returns an array.
     ///
-    /// Returns `Some(array_name_in_env)` if the call was handled as an
+    /// Returns `Some(elements)` — the returned array's element
+    /// expressions and types, already checked against the function's
+    /// declared return type — if the call was handled as an
     /// array-returning function, or `None` if it should be compiled as a
     /// normal scalar expression.
+    ///
+    /// The elements are resolved *inside* the function's lexical scope
+    /// and handed back by value, so no function-local name reaches the
+    /// caller's environment.
     pub(in crate::ast_lower) fn try_compile_array_fn_call(
         &mut self,
-        _let_name: &str,
         type_ann: Option<&TypeAnnotation>,
         value: &Expr,
         span: &Span,
-    ) -> Result<Option<String>, ProveIrError> {
+    ) -> Result<Option<Vec<TypedExpr>>, ProveIrError> {
         // Only handle direct named calls
         let (callee_name, args) = match value {
             Expr::Call { callee, args, .. } => {
@@ -212,11 +245,6 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         let pending_bindings =
             self.prepare_fn_args(callee_name, invoke_id, &fn_def.params, &args, span)?;
 
-        let saved = self.save_fn_param_env(&fn_def.params);
-        for (key, val) in pending_bindings {
-            self.env.insert(key, val);
-        }
-
         let module_pushed = fn_def
             .owner_module
             .map(|module| {
@@ -227,20 +255,39 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         self.call_stack.insert(callee_name.to_string());
 
-        // Compile the function body — all statements except the last one
-        // (which is the array return expression, not a real statement) —
-        // then always restore env, module stack, and call stack on error too.
-        let result = (|| {
+        // Bind the parameters and compile the function body — all
+        // statements except the last one (which is the array return
+        // expression, not a real statement) — in the function's own
+        // lexical scope. The returned array is resolved to element
+        // expressions before that scope is popped; scope, module stack,
+        // and call stack are restored on error too.
+        let result = self.scoped_fn(|this| {
+            for (key, val) in pending_bindings {
+                this.declare(&key, val);
+            }
             let stmts = &fn_def.body.stmts;
-            if !stmts.is_empty() {
-                for stmt in &stmts[..stmts.len() - 1] {
-                    self.compile_stmt(stmt)?;
+            if let Some((_, init)) = stmts.split_last() {
+                for stmt in init {
+                    this.compile_stmt(stmt)?;
                 }
             }
-            self.find_array_result(stmts, span)
-        })();
+            let elem_names = this.find_array_result(stmts, span)?;
+            let elements: Vec<TypedExpr> = elem_names
+                .iter()
+                .map(|e| {
+                    let expr = this.resolve_array_element(e);
+                    let ty = this.infer_expr_type(&expr);
+                    (expr, ty)
+                })
+                .collect();
+            this.enforce_signature_array_annotation(
+                &format!("{callee_name}() return"),
+                fn_def.return_type.as_ref(),
+                elements,
+                span,
+            )
+        });
 
-        self.restore_fn_param_env(saved);
         if module_pushed {
             self.resolver_module_stack.pop();
         }
@@ -248,8 +295,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         result.map(Some)
     }
 
-    /// Find the array name returned by the last statement/expression in a
-    /// function body. The last statement should be either:
+    /// Find the array returned by the last statement/expression in a
+    /// function body and return its element names. The last statement should be either:
     /// - A bare `Expr::Ident` referencing an array
     /// - A `Stmt::Return` with an `Expr::Ident` referencing an array
     /// - Any other statement (compiled normally) followed by checking env
@@ -257,7 +304,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         &mut self,
         stmts: &[Stmt],
         span: &Span,
-    ) -> Result<String, ProveIrError> {
+    ) -> Result<Vec<String>, ProveIrError> {
         let last = stmts
             .last()
             .ok_or_else(|| ProveIrError::UnsupportedOperation {
@@ -286,7 +333,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         };
 
         match self.env.get(ident.as_str()) {
-            Some(CompEnvValue::Array(_)) => Ok(ident),
+            Some(CompEnvValue::Array(elems)) => Ok(elems.clone()),
             _ => Err(ProveIrError::TypeMismatch {
                 expected: "array".into(),
                 got: "scalar".into(),

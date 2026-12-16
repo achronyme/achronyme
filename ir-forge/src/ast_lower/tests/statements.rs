@@ -41,6 +41,7 @@ fn annotation_to_ir_type_rejects_int_directly() {
         visibility: None,
         base: BaseType::Int,
         array_size: None,
+        base_explicit: true,
     };
     let span = Span {
         byte_start: 0,
@@ -65,6 +66,7 @@ fn annotation_to_ir_type_rejects_string_directly() {
         visibility: None,
         base: BaseType::String,
         array_size: None,
+        base_explicit: true,
     };
     let span = Span {
         byte_start: 0,

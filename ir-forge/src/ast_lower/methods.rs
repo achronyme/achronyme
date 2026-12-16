@@ -215,11 +215,11 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     // Mark element names as captured (only if they ARE captures
                     // from the outer scope, not declared inputs within the circuit).
                     for elem in elems.clone() {
-                        if matches!(self.env.get(&elem), Some(CompEnvValue::Capture(_))) {
+                        if self.capture_elements.contains(&elem) {
                             self.captured_names.insert(elem);
                         }
                     }
-                    return Ok(name.clone());
+                    return Ok(self.array_ssa_name(name));
                 }
                 Some(CompEnvValue::Capture(_)) => {
                     return Ok(name.clone());
@@ -244,7 +244,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 self.env.get(name.as_str()),
                 Some(CompEnvValue::Array(_)) | Some(CompEnvValue::Capture(_))
             ) {
-                return Ok(CircuitExpr::ArrayLen(name.clone()));
+                return Ok(CircuitExpr::ArrayLen(self.array_ssa_name(name)));
             }
         }
         Err(ProveIrError::UnsupportedOperation {

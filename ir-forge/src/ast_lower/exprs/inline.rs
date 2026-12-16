@@ -3,20 +3,23 @@
 //! Two methods that lower an `Expr::Call` of a user-declared function
 //! by pasting its body into the current circuit context:
 //!
-//! - `compile_user_fn_call` — arity check, recursion guard, env
-//!   shadowing, parameter binding, body inlining, env restore.
-//! - `prepare_fn_args` / `save_fn_param_env` / `restore_fn_param_env` —
-//!   caller-context argument evaluation and deferred env binding (shared
-//!   with array-returning calls in `stmts::lets`).
+//! - `compile_user_fn_call` — arity check, recursion guard, parameter
+//!   binding in a fresh lexical scope, body inlining, return-type
+//!   enforcement.
+//! - `prepare_fn_args` — caller-context argument evaluation, parameter
+//!   annotation enforcement, and deferred env binding (shared with
+//!   array-returning calls in `stmts::lets`).
 
 use achronyme_parser::ast::*;
 use diagnostics::SpanRange;
 use memory::FieldBackend;
 
 use super::super::helpers::to_span;
+use super::super::typing::{param_type, TypedExpr};
 use super::super::{CompEnvValue, ProveIrCompiler};
 use crate::error::ProveIrError;
 use crate::types::*;
+use ir_core::IrType;
 
 impl<F: FieldBackend> ProveIrCompiler<F> {
     pub(in crate::ast_lower) fn compile_user_fn_call(
@@ -75,13 +78,6 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         //   3. `f(f(x))` is compiled as two sequential inlinings, not recursion.
         let pending_bindings = self.prepare_fn_args(name, invoke_id, &fn_def.params, args, span)?;
 
-        // Save caller bindings for every parameter name (plus declared array
-        // element names) so they are restored after inlining, even on error.
-        let saved = self.save_fn_param_env(&fn_def.params);
-        for (key, val) in pending_bindings {
-            self.env.insert(key, val);
-        }
-
         // Push the definer's module onto the resolver module stack now that
         // all arguments have been compiled in the caller's module, so bare
         // identifiers inside the inlined body resolve against the definer's
@@ -97,25 +93,43 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         self.call_stack.insert(name.to_string());
 
-        // Compile the function body, then always restore env, module stack,
-        // and call stack even if body compilation returns an error.
-        let result = self.compile_block_as_expr(&fn_def.body);
+        // Bind the parameters and compile the body inside a lexical scope
+        // of its own: parameters and function-local declarations never
+        // reach the caller, and the scope, module stack, and call stack
+        // are restored even if body compilation returns an error.
+        let result = self.scoped_fn(|this| {
+            for (key, val) in pending_bindings {
+                this.declare(&key, val);
+            }
+            let (value, ty) = this.compile_block_as_expr(&fn_def.body)?;
+            this.enforce_signature_scalar_annotation(
+                &format!("{name}() return"),
+                fn_def.return_type.as_ref(),
+                value,
+                ty,
+                span,
+            )
+        });
 
-        self.restore_fn_param_env(saved);
         if module_pushed {
             self.resolver_module_stack.pop();
         }
         self.call_stack.remove(name);
-        result
+
+        let (value, ty) = result?;
+        self.result_type_override = Some(ty);
+        Ok(value)
     }
 
     /// Compile/resolve all call arguments left-to-right in the caller's
     /// environment and module context, emitting their `Let`/`LetArray` nodes
     /// under fresh `__{fn_name}${invoke_id}_{param}` names without inserting
-    /// any parameter name into `self.env` yet.
+    /// any parameter name into `self.env` yet. Each argument is checked
+    /// against its parameter's type annotation here, in the caller's
+    /// context.
     ///
-    /// Callers must install the returned `(name, value)` bindings only after
-    /// saving the caller's `self.env` via [`Self::save_fn_param_env`].
+    /// Callers must install the returned `(name, value)` bindings with
+    /// [`Self::declare`] inside the function's own lexical scope.
     pub(in crate::ast_lower) fn prepare_fn_args(
         &mut self,
         fn_name: &str,
@@ -126,83 +140,48 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     ) -> Result<Vec<(String, CompEnvValue)>, ProveIrError> {
         let mut pending = Vec::with_capacity(params.len());
         for (param, arg) in params.iter().zip(args.iter()) {
-            let is_array_param = param
-                .type_ann
-                .as_ref()
-                .and_then(|ta| ta.array_size)
-                .is_some();
-
-            if is_array_param {
-                self.prepare_array_fn_param(
-                    fn_name,
-                    invoke_id,
+            let param_ssa = format!("__{fn_name}${invoke_id}_{}", param.name);
+            match param.type_ann.as_ref().filter(|ta| ta.is_array()) {
+                Some(array_ann) => self.prepare_array_fn_param(
+                    &param_ssa,
                     &param.name,
+                    array_ann,
                     arg,
                     span,
                     &mut pending,
-                )?;
-            } else {
-                let compiled = self.compile_expr(arg)?;
-                let param_ssa = format!("__{fn_name}${invoke_id}_{}", param.name);
-                self.body.push(CircuitNode::Let {
-                    name: param_ssa.clone(),
-                    value: compiled,
-                    span: Some(SpanRange::from(span)),
-                });
-                pending.push((param.name.clone(), CompEnvValue::Scalar(param_ssa)));
+                )?,
+                None => {
+                    let (compiled, inferred) = self.compile_expr_typed(arg)?;
+                    let (compiled, ty) = self.enforce_signature_scalar_annotation(
+                        &param.name,
+                        param.type_ann.as_ref(),
+                        compiled,
+                        inferred,
+                        span,
+                    )?;
+                    let ty = param_type(inferred, ty);
+                    self.body.push(CircuitNode::Let {
+                        name: param_ssa.clone(),
+                        value: compiled,
+                        span: Some(SpanRange::from(span)),
+                    });
+                    self.set_var_type(&param_ssa, ty);
+                    pending.push((param.name.clone(), CompEnvValue::Scalar(param_ssa)));
+                }
             }
         }
         Ok(pending)
     }
 
-    /// Snapshot caller `self.env` entries that will be shadowed by `params`
-    /// (and their declared element names `param_0 .. param_{N-1}`).
-    pub(in crate::ast_lower) fn save_fn_param_env(
-        &self,
-        params: &[TypedParam],
-    ) -> Vec<(String, Option<CompEnvValue>)> {
-        let mut all_shadow_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-        for param in params {
-            if let Some(size) = param.type_ann.as_ref().and_then(|ta| ta.array_size) {
-                for j in 0..size {
-                    all_shadow_names.push(format!("{}_{j}", param.name));
-                }
-            }
-        }
-        all_shadow_names
-            .into_iter()
-            .map(|p| {
-                let prev = self.env.get(&p).cloned();
-                (p, prev)
-            })
-            .collect()
-    }
-
-    /// Restore `self.env` entries previously captured by [`Self::save_fn_param_env`].
-    pub(in crate::ast_lower) fn restore_fn_param_env(
-        &mut self,
-        saved: Vec<(String, Option<CompEnvValue>)>,
-    ) {
-        for (p, old_val) in saved {
-            match old_val {
-                Some(v) => {
-                    self.env.insert(p, v);
-                }
-                None => {
-                    self.env.remove(&p);
-                }
-            }
-        }
-    }
-
     /// Resolve an array argument in the caller's environment, emit its
-    /// SSA-renamed `LetArray` node, and append the pending element and array
-    /// bindings to `pending` without mutating `self.env`.
+    /// SSA-renamed `LetArray` node (validated against the parameter's array
+    /// annotation), and append the pending element and array bindings to
+    /// `pending` without mutating `self.env`.
     fn prepare_array_fn_param(
         &mut self,
-        fn_name: &str,
-        invoke_id: u32,
+        base_ssa: &str,
         param_name: &str,
+        array_ann: &TypeAnnotation,
         arg: &Expr,
         span: &Span,
         pending: &mut Vec<(String, CompEnvValue)>,
@@ -243,27 +222,34 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         };
 
-        let base_ssa = format!("__{fn_name}${invoke_id}_{param_name}");
-        let new_elem_names: Vec<String> = (0..src_elems.len())
-            .map(|j| format!("{base_ssa}_{j}"))
-            .collect();
-
-        // Emit LetArray node with references to the source elements.
-        let elem_exprs: Vec<CircuitExpr> = src_elems
+        // Resolve each source element, then check length and element
+        // types against the parameter annotation.
+        let elements: Vec<TypedExpr> = src_elems
             .iter()
-            .map(|e| match self.env.get(e) {
-                Some(CompEnvValue::Scalar(s)) => CircuitExpr::Var(s.clone()),
-                Some(CompEnvValue::Capture(c)) => {
-                    self.captured_names.insert(c.clone());
-                    CircuitExpr::Capture(c.clone())
-                }
-                _ => CircuitExpr::Var(e.clone()),
+            .map(|e| {
+                let expr = self.resolve_array_element(e);
+                let ty = self.infer_expr_type(&expr);
+                (expr, ty)
             })
             .collect();
+        let inferred: Vec<Option<IrType>> = elements.iter().map(|(_, ty)| *ty).collect();
+        let elements: Vec<TypedExpr> = self
+            .enforce_signature_array_annotation(param_name, Some(array_ann), elements, span)?
+            .into_iter()
+            .zip(inferred)
+            .map(|((expr, ty), inferred)| (expr, param_type(inferred, ty)))
+            .collect();
+
+        let new_elem_names: Vec<String> = (0..elements.len())
+            .map(|j| format!("{base_ssa}_{j}"))
+            .collect();
+        for (ename, (_, ty)) in new_elem_names.iter().zip(&elements) {
+            self.set_var_type(ename, *ty);
+        }
 
         self.body.push(CircuitNode::LetArray {
-            name: base_ssa.clone(),
-            elements: elem_exprs,
+            name: base_ssa.to_string(),
+            elements: elements.into_iter().map(|(expr, _)| expr).collect(),
             span: Some(SpanRange::from(span)),
         });
 
@@ -275,5 +261,17 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         pending.push((param_name.to_string(), CompEnvValue::Array(new_elem_names)));
 
         Ok(())
+    }
+
+    /// Expression reading one array element by its element name:
+    /// captured elements read the capture, everything else its emitted
+    /// SSA name.
+    pub(in crate::ast_lower) fn resolve_array_element(&mut self, elem_name: &str) -> CircuitExpr {
+        if self.capture_elements.contains(elem_name) {
+            self.captured_names.insert(elem_name.to_string());
+            CircuitExpr::Capture(elem_name.to_string())
+        } else {
+            CircuitExpr::Var(elem_name.to_string())
+        }
     }
 }

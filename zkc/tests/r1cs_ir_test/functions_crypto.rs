@@ -112,7 +112,6 @@ fn ir_fn_with_builtins() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: function-local `let` bindings leak into the caller scope (the removed legacy lowering isolated them)"]
 fn ir_fn_scope_isolation() {
     // Inner let doesn't leak to caller
     let result = lower_circuit::<Bn254Fr>(

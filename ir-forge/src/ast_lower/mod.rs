@@ -37,8 +37,10 @@ mod calls;
 mod exprs;
 mod helpers;
 mod methods;
+mod scope;
 mod state;
 mod stmts;
+mod typing;
 
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -171,7 +173,6 @@ pub struct OuterResolverState {
 struct FnDef {
     params: Vec<TypedParam>,
     body: Block,
-    #[allow(dead_code)]
     return_type: Option<TypeAnnotation>,
     /// Owning module id — used for resolver module stack push in
     /// `compile_user_fn_call` so bare identifiers inside the inlined
@@ -226,8 +227,37 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     /// Mutable variable SSA versioning: original_name → current version number.
     /// A name in this map means it was declared with `mut`.
     ssa_versions: HashMap<String, u32>,
+    /// Declared annotation type of each live `mut` binding (source name →
+    /// scalar / element type). Reassignments are checked against it so a
+    /// `mut flag: Bool` stays boolean for its whole lifetime. Scoped
+    /// together with `env` / `ssa_versions`.
+    mut_declared_types: HashMap<String, ir_core::IrType>,
+    /// Stack of open lexical scopes (blocks, branches, loop bodies,
+    /// inlined function bodies). See [`scope`].
+    scopes: Vec<scope::ScopeFrame>,
+    /// Every binding name already emitted into the ProveIR (inputs,
+    /// captures, `Let` / `LetArray` / `Decompose` names and their
+    /// `{name}_{i}` elements). The instantiator binds by name in a flat
+    /// map, so a name is never emitted twice — see
+    /// [`ProveIrCompiler::fresh_ssa_name`].
+    emitted_names: HashSet<String>,
+    /// Counter for mangled SSA names (`{name}${id}`).
+    fresh_name_counter: u32,
+    /// Compile-time types keyed by emitted SSA name. Absent = untyped
+    /// (gradual typing). Never serialized — `ProveInputDecl` keeps its
+    /// own `ir_type`.
+    var_types: HashMap<String, ir_core::IrType>,
+    /// Result type handed from a callee that knows it better than
+    /// structural inference (inlined user fn, `mux`) to the enclosing
+    /// [`ProveIrCompiler::compile_expr_typed`].
+    result_type_override: Option<Option<ir_core::IrType>>,
     /// Tracks which names are captured from the outer scope.
     captured_names: HashSet<String>,
+    /// All outer-scope capture names (scalars and expanded array elements)
+    /// registered at compile start. Consulted when resolving internal array
+    /// element names so a user scalar like `let arr_0 = 999` shadowing
+    /// `self.env["arr_0"]` cannot corrupt an array value or hide its capture.
+    capture_elements: HashSet<String>,
     /// Functions available for inlining.
     fn_table: HashMap<String, FnDef>,
     /// Recursion guard: functions currently being inlined.

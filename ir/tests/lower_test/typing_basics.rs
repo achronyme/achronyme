@@ -54,7 +54,6 @@ fn typed_let_bool_compiles() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn typed_let_bool_from_field_arithmetic_fails() {
     // let bad: Bool = x + y — x + y produces Field, cannot be annotated as Bool
     let result = lower_self_contained::<memory::Bn254Fr>(
@@ -89,7 +88,6 @@ assert_eq(h, h)
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn typed_fn_param_mismatch_fails() {
     // Pass a Field value where Bool is expected
     let source = r#"
@@ -148,7 +146,6 @@ fn comparison_result_is_bool() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn not_rejects_field_operand() {
     // !x where x: Field should fail
     let result = lower_self_contained::<memory::Bn254Fr>(

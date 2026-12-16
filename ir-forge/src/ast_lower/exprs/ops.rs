@@ -18,6 +18,7 @@ use super::super::helpers::to_span;
 use super::super::ProveIrCompiler;
 use crate::error::ProveIrError;
 use crate::types::*;
+use ir_core::IrType;
 
 impl<F: FieldBackend> ProveIrCompiler<F> {
     pub(super) fn compile_binop(
@@ -149,7 +150,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         &mut self,
         op: &UnaryOp,
         operand: &Expr,
-        _span: &Span,
+        span: &Span,
     ) -> Result<CircuitExpr, ProveIrError> {
         // Double negation cancellation: --x → x.
         // Do NOT cancel !!x → x: `!x` constrains x ∈ {0, 1} in circuits,
@@ -167,10 +168,27 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         }
 
-        let inner = self.compile_expr(operand)?;
+        let (inner, inner_ty) = self.compile_expr_typed(operand)?;
         let circuit_op = match op {
             UnaryOp::Neg => CircuitUnaryOp::Neg,
-            UnaryOp::Not => CircuitUnaryOp::Not,
+            UnaryOp::Not => {
+                // `!` is only defined on booleans. An untyped operand is
+                // accepted (the instantiator constrains it); an operand
+                // explicitly typed Field is a type error. A literal is
+                // exempt: its value is known, so the instantiator accepts
+                // or rejects it exactly (`!1` is fine, `!2` is
+                // unsatisfiable).
+                let is_literal = matches!(operand, Expr::Number { .. } | Expr::FieldLit { .. });
+                if inner_ty == Some(IrType::Field) && !is_literal {
+                    return Err(ProveIrError::AnnotationMismatch {
+                        name: "!operand".into(),
+                        declared: IrType::Bool.to_string(),
+                        inferred: IrType::Field.to_string(),
+                        span: to_span(span),
+                    });
+                }
+                CircuitUnaryOp::Not
+            }
         };
         Ok(CircuitExpr::UnaryOp {
             op: circuit_op,

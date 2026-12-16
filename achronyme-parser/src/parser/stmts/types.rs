@@ -66,6 +66,7 @@ impl Parser {
 
         // Parse base type. If visibility was given, base type is optional
         // (Public alone = Public Field).
+        let mut base_explicit = true;
         let base = if visibility.is_some() {
             let next = self.peek().clone();
             if next.kind == TokenKind::Ident {
@@ -93,9 +94,14 @@ impl Parser {
                             next.span.col_start,
                         ));
                     }
-                    _ => BaseType::Field, // Visibility alone defaults to Field
+                    _ => {
+                        // Visibility alone defaults to Field
+                        base_explicit = false;
+                        BaseType::Field
+                    }
                 }
             } else {
+                base_explicit = false;
                 BaseType::Field
             }
         } else {
@@ -142,6 +148,11 @@ impl Parser {
             None
         };
 
-        Ok(TypeAnnotation::new(visibility, base, array_size))
+        Ok(TypeAnnotation {
+            visibility,
+            base,
+            array_size,
+            base_explicit,
+        })
     }
 }
