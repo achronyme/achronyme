@@ -40,6 +40,7 @@ pub use stub_sink::StubSink;
 
 mod dispatch;
 mod loops;
+#[cfg(debug_assertions)]
 mod profile;
 mod runtime;
 mod step;
@@ -58,6 +59,7 @@ use crate::program::Program;
 
 use dispatch::dispatch;
 use loops::advance_loops;
+#[cfg(debug_assertions)]
 use profile::LysisExecProfile;
 use runtime::pop_frame;
 use step::Step;
@@ -134,6 +136,7 @@ pub fn execute<F: FieldBackend, S: IrSink<F>>(
     let mut heap: Vec<Option<NodeId>> = vec![None; program.header.heap_size_hint as usize];
 
     let mut instructions_executed: u64 = 0;
+    #[cfg(debug_assertions)]
     let mut exec_profile = LysisExecProfile::from_env(program);
 
     loop {
@@ -163,15 +166,9 @@ pub fn execute<F: FieldBackend, S: IrSink<F>>(
         }
 
         let instr = &program.body[frame.pc];
+        #[cfg(debug_assertions)]
         if let Some(profile) = exec_profile.as_mut() {
             profile.record(instr, frame.template_id, instructions_executed);
-            if profile.should_abort(instructions_executed) {
-                profile.print(instructions_executed);
-                return Err(LysisError::BudgetExhausted {
-                    ran: instructions_executed,
-                    budget: profile.abort_after.unwrap_or(instructions_executed),
-                });
-            }
         }
         let advance = dispatch(
             instr,
@@ -219,6 +216,7 @@ pub fn execute<F: FieldBackend, S: IrSink<F>>(
                 pop_frame(&mut frames)?;
             }
             Step::Halt => {
+                #[cfg(debug_assertions)]
                 if let Some(profile) = exec_profile.as_ref() {
                     profile.print(instructions_executed);
                 }

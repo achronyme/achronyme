@@ -14,7 +14,6 @@ use crate::prove_handler::{DefaultProveHandler, ProveBackend, SharedProveHandler
 pub fn run_file(
     path: &str,
     stress_gc: bool,
-    ptau: Option<&str>,
     prove_backend: &str,
     prime_id: memory::field::PrimeId,
     max_heap: Option<&str>,
@@ -26,7 +25,6 @@ pub fn run_file(
     run_file_with_key_source(
         path,
         stress_gc,
-        ptau,
         prove_backend,
         prime_id,
         max_heap,
@@ -42,7 +40,6 @@ pub fn run_file(
 pub fn run_file_with_key_source(
     path: &str,
     stress_gc: bool,
-    ptau: Option<&str>,
     prove_backend: &str,
     prime_id: memory::field::PrimeId,
     max_heap: Option<&str>,
@@ -55,7 +52,6 @@ pub fn run_file_with_key_source(
     run_file_with_engine_and_key_source(
         path,
         stress_gc,
-        ptau,
         prove_backend,
         prime_id,
         max_heap,
@@ -74,7 +70,6 @@ pub fn run_file_with_key_source(
 pub fn run_file_with_engine(
     path: &str,
     stress_gc: bool,
-    ptau: Option<&str>,
     prove_backend: &str,
     prime_id: memory::field::PrimeId,
     max_heap: Option<&str>,
@@ -89,7 +84,6 @@ pub fn run_file_with_engine(
     run_file_with_engine_and_key_source(
         path,
         stress_gc,
-        ptau,
         prove_backend,
         prime_id,
         max_heap,
@@ -108,7 +102,6 @@ pub fn run_file_with_engine(
 pub fn run_file_with_engine_and_key_source(
     path: &str,
     stress_gc: bool,
-    ptau: Option<&str>,
     prove_backend: &str,
     prime_id: memory::field::PrimeId,
     max_heap: Option<&str>,
@@ -121,12 +114,6 @@ pub fn run_file_with_engine_and_key_source(
     runtime_security: &RuntimeSecurity,
     key_source: &proving::groth16::ProvingKeySource,
 ) -> Result<()> {
-    if ptau.is_some() {
-        eprintln!(
-            "Warning: --ptau is deprecated and ignored (native Groth16 backend does not use ptau files)"
-        );
-    }
-
     let backend = match prove_backend {
         "plonkish" => ProveBackend::Plonkish,
         _ => ProveBackend::R1cs,

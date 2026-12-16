@@ -1,15 +1,23 @@
 use super::*;
 
 /// `true` unless `R1PP_ENABLED=0` (or `false`) is set in the process
-/// environment. The memoized unroll path is the default; set
-/// `R1PP_ENABLED=0` to force the direct unroll path. The two
+/// environment of a debug build. The memoized unroll path is the
+/// default; in debug builds set `R1PP_ENABLED=0` to force the direct
+/// unroll path. Release builds (`not(debug_assertions)`) always
+/// memoize and never read the environment. The two
 /// modes are byte-identical on every benchmark template and pinned
 /// across modes by the adversarial cross-mode tests in
 /// `circom/tests/adversarial.rs`.
+#[cfg(debug_assertions)]
 pub(super) fn r1pp_enabled() -> bool {
     std::env::var("R1PP_ENABLED")
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true)
+}
+
+#[cfg(not(debug_assertions))]
+pub(super) fn r1pp_enabled() -> bool {
+    true
 }
 
 /// A go-ahead from the memoization classifier.

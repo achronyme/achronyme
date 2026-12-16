@@ -57,7 +57,6 @@ fn run(fixture: &CircomFixture) -> anyhow::Result<()> {
     cli::commands::run::run_file(
         fixture.ach_path.to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,
@@ -308,7 +307,6 @@ assert(h == 0p{expected_hex})
     cli::commands::run::run_file(
         ach_path.to_str().unwrap(),
         false,
-        None,
         "r1cs",
         PrimeId::Bn254,
         None,

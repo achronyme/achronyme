@@ -11,7 +11,6 @@ pub(super) struct LysisExecProfile {
     root_dyn_ops: u64,
     interval: u64,
     next_print: u64,
-    pub(super) abort_after: Option<u64>,
 }
 
 impl LysisExecProfile {
@@ -30,10 +29,6 @@ impl LysisExecProfile {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(10_000_000);
-        let abort_after = std::env::var("ACH_LYSIS_EXEC_ABORT_AFTER_STEPS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0);
         let mut template_body_bytes = vec![0; max_template_id + 1];
         for template in &program.templates {
             template_body_bytes[template.id as usize] = template.body_len;
@@ -46,7 +41,6 @@ impl LysisExecProfile {
             root_dyn_ops: 0,
             interval,
             next_print: interval,
-            abort_after,
         })
     }
 
@@ -73,12 +67,6 @@ impl LysisExecProfile {
             self.print(ran);
             self.next_print = self.next_print.saturating_add(self.interval);
         }
-    }
-
-    pub(super) fn should_abort(&self, ran: u64) -> bool {
-        self.abort_after
-            .map(|abort_after| ran >= abort_after)
-            .unwrap_or(false)
     }
 
     pub(super) fn print(&self, ran: u64) {

@@ -64,41 +64,37 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
     let walker = Walker::<F>::new(expected_family::<F>());
     let bytecode = walker.lower(body).map_err(RoundTripError::Walk)?;
 
-    // `LYSIS_SKIP_ROUNDTRIP=1` opts out of the wire-format encode →
-    // decode round-trip on the trusted internal-replay path. The
-    // round-trip is a serialization-correctness probe (validator is
-    // already `cfg!(debug_assertions)`-gated; encode/decode is not),
+    // The wire-format encode → decode round-trip is a serialization-
+    // correctness probe on the trusted internal-replay path,
     // structurally an identity on the walker's `Program<F>` output.
     // Skipping it releases the encoded `Vec<u8>` and the re-parsed
     // `Program<F>` — both alive alongside the walker output until
     // execute begins.
-    // On release builds (`!cfg!(debug_assertions)`), skip the redundant
-    // encode → decode round-trip on the trusted internal-replay path (the
-    // bytecode validator is already `cfg!(debug_assertions)`-gated, and
-    // encode/decode is a structural identity on the walker's `Program<F>`).
-    // Debug/test builds keep the round-trip probe active unless
+    // Release builds (`not(debug_assertions)`) always skip the
+    // round-trip and the bytecode validator and never read the
+    // environment. Debug/test builds keep the probe active unless
     // `LYSIS_SKIP_ROUNDTRIP=1` is set.
-    let skip_roundtrip =
-        !cfg!(debug_assertions) || std::env::var("LYSIS_SKIP_ROUNDTRIP").as_deref() == Ok("1");
-    let decoded = if skip_roundtrip {
+    #[cfg(debug_assertions)]
+    let decoded = if std::env::var("LYSIS_SKIP_ROUNDTRIP").as_deref() == Ok("1") {
         bytecode
     } else {
         let bytes = lysis::encode(&bytecode);
         let decoded = lysis::decode::<F>(&bytes).map_err(RoundTripError::Lysis)?;
-        if cfg!(debug_assertions) {
-            lysis::bytecode::validate(&decoded, &LysisConfig::default())
-                .map_err(RoundTripError::Lysis)?;
-        }
+        lysis::bytecode::validate(&decoded, &LysisConfig::default())
+            .map_err(RoundTripError::Lysis)?;
         decoded
     };
+    #[cfg(not(debug_assertions))]
+    let decoded = bytecode;
 
     // The materialized stream's only consumer here is
     // `materialize_interning_sink`, which discards the interner's
     // span channels — span accumulation is skipped to avoid one
     // `SpanList` per interned node on fully-unrolled circuits.
     //
-    // `LYSIS_STREAMING_WINDOW` selects between two storage strategies
-    // for the interner. Unset (or "0") uses the eager strategy: the
+    // In debug builds, `LYSIS_STREAMING_WINDOW` selects between two
+    // storage strategies for the interner (release builds always use
+    // the eager strategy and never read the environment). Unset (or "0") uses the eager strategy: the
     // pure-node table grows unbounded, full hash-consing applies, and
     // `materialize` replays an emission timeline at end. Set to a
     // positive integer N (e.g. 131072), the interner caps the pure
@@ -112,6 +108,7 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
     // preserved exactly because `optimize` collapses the duplicate
     // instructions back to canonical form. Document new values
     // alongside `R1PP_ENABLED` in the workspace `CLAUDE.md`.
+    #[cfg(debug_assertions)]
     let mut sink = match std::env::var("LYSIS_STREAMING_WINDOW")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -131,6 +128,8 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         }
         None => InterningSink::<F>::without_span_tracking(),
     };
+    #[cfg(not(debug_assertions))]
+    let mut sink = InterningSink::<F>::without_span_tracking();
     execute(
         &decoded,
         &[],

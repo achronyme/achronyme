@@ -78,6 +78,9 @@ fn aot_builds_and_executes_native_artifact() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "Exit Status: 42\n");
 
+    // `AKRON_AOT_REPEAT` is compiled in only for debug builds of
+    // `libakron_aot_runtime.a` (the default archive when
+    // `AKRON_AOT_RUNTIME_ARCHIVE` is unset).
     let repeated = Command::new(&executable)
         .env("AKRON_AOT_REPEAT", "3")
         .env("AKRON_ENGINE_TRACE", "1")

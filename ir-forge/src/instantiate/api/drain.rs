@@ -1,8 +1,6 @@
 use std::time::Instant;
 
-use lysis::{
-    execute, expected_family, ChunkDrainingSink, InstructionKind, InterningSink, LysisConfig,
-};
+use lysis::{execute, expected_family, ChunkDrainingSink, InstructionKind, LysisConfig};
 use memory::FieldBackend;
 
 use crate::extended::ExtendedInstruction;
@@ -11,13 +9,12 @@ use crate::lysis_lift::Walker;
 use crate::lysis_roundtrip::RoundTripError;
 
 use super::bundles::LysisDrainBundle;
-use super::direct_plain::{direct_plain_drain_enabled, drain_plain_extended_chunks_interned};
 use super::errors::LysisInstantiateError;
+#[cfg(debug_assertions)]
 use super::profile::trace_lysis_program_profile;
-use super::trace::{
-    lysis_drain_trace, lysis_drain_trace_enabled, lysis_malloc_trim_enabled,
-    positive_usize_or_default, trim_process_allocator,
-};
+#[cfg(debug_assertions)]
+use super::trace::positive_usize_or_default;
+use super::trace::{lysis_drain_trace, lysis_drain_trace_enabled};
 
 /// Chunk-draining variant of [`lower_extended_to_sink`]. Walks
 /// `extended` through Walker → optional encode/decode → executor,
@@ -27,11 +24,11 @@ use super::trace::{
 /// (same rationale as the streaming sink path — the chunk consumer
 /// does not consume semantic metadata).
 ///
-/// The window/chunking selection bypasses the `LYSIS_STREAMING_WINDOW`
-/// and `LYSIS_CHUNKED_OUTPUT` environment toggles: the drain path is
-/// only meaningful under chunked streaming, so it always uses
-/// chunked mode with the default window of 131072 (the same value
-/// every chunked-streaming caller has picked in practice).
+/// The drain path is only meaningful under chunked streaming, so it
+/// ignores `LYSIS_CHUNKED_OUTPUT` and always uses chunked mode with a
+/// default window of 131072 and chunk capacity of 1_000_000 (overridable
+/// via `LYSIS_STREAMING_WINDOW` and `LYSIS_STREAMING_CHUNK_CAPACITY` in
+/// debug builds only).
 ///
 /// The wire-format encode/decode round-trip is **skipped** on this
 /// path. The walker's `Program<F>` is consumed directly by `execute`,
@@ -72,44 +69,26 @@ pub(crate) fn lower_extended_with_chunk_drain<F: FieldBackend>(
     drop(var_spans);
     drop(input_spans);
 
+    // Debug builds may override the window / chunk capacity through
+    // `LYSIS_STREAMING_WINDOW` / `LYSIS_STREAMING_CHUNK_CAPACITY`;
+    // release builds always use the fixed production values and never
+    // read the environment.
+    #[cfg(debug_assertions)]
     let window = positive_usize_or_default(
         std::env::var("LYSIS_STREAMING_WINDOW").ok().as_deref(),
         131_072,
     );
+    #[cfg(not(debug_assertions))]
+    let window = 131_072;
+    #[cfg(debug_assertions)]
     let chunk_capacity = positive_usize_or_default(
         std::env::var("LYSIS_STREAMING_CHUNK_CAPACITY")
             .ok()
             .as_deref(),
         1_000_000,
     );
-    if direct_plain_drain_enabled() {
-        if body
-            .iter()
-            .all(|inst| matches!(inst, ExtendedInstruction::Plain(_)))
-        {
-            let total_plain =
-                drain_plain_extended_chunks_interned(body, window, chunk_capacity, chunk_consumer)?;
-            if trace {
-                lysis_drain_trace(
-                    "direct_plain_drain",
-                    &format!("total_plain={total_plain} chunk_capacity={chunk_capacity}"),
-                );
-            }
-            return Ok(LysisDrainBundle {
-                residual_sink: InterningSink::with_streaming_window_chunked_capacity(
-                    window,
-                    chunk_capacity,
-                ),
-                next_var,
-            });
-        } else if trace {
-            lysis_drain_trace(
-                "direct_plain_drain_fallback",
-                "extended body contains non-plain instructions",
-            );
-        }
-    }
-
+    #[cfg(not(debug_assertions))]
+    let chunk_capacity = 1_000_000;
     let walker = Walker::<F>::new(expected_family::<F>());
     let lower_start = trace.then(Instant::now);
     let decoded = walker.lower(body).map_err(RoundTripError::Walk)?;
@@ -131,14 +110,9 @@ pub(crate) fn lower_extended_with_chunk_drain<F: FieldBackend>(
             ),
         );
     }
+    #[cfg(debug_assertions)]
     if std::env::var("ACH_LYSIS_PROFILE").as_deref() == Ok("1") {
         trace_lysis_program_profile(&decoded);
-    }
-    if lysis_malloc_trim_enabled() {
-        let trimmed = trim_process_allocator();
-        if trace {
-            lysis_drain_trace("after_malloc_trim", &format!("trimmed={trimmed}"));
-        }
     }
     if cfg!(debug_assertions) {
         lysis::bytecode::validate(&decoded, &LysisConfig::default())

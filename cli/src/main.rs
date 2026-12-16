@@ -148,7 +148,6 @@ fn main() -> Result<()> {
         }
 
         Commands::Run {
-            ptau,
             engine,
             max_instructions,
             ..
@@ -175,7 +174,6 @@ fn main() -> Result<()> {
             cli::commands::run::run_file_with_engine_and_key_source(
                 path,
                 cfg.stress_gc,
-                ptau.as_deref(),
                 &cfg.prove_backend,
                 prime_id,
                 cfg.max_heap.as_deref(),
