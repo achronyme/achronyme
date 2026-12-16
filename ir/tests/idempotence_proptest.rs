@@ -149,7 +149,6 @@ fn clone_program(p: &IrProgram) -> IrProgram {
         var_names: p.var_names.clone(),
         var_types: p.var_types.clone(),
         input_spans: p.input_spans.clone(),
-        var_spans: p.var_spans.clone(),
     }
 }
 

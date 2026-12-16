@@ -23,7 +23,7 @@
 //! - `error` — `IrError`, `OptSpan`, `span_box`.
 //!
 //! Everything else (passes, lowering, evaluator, module loader,
-//! inspector, stats) stays in `ir`; the ProveIR layer moves to
+//! stats) stays in `ir`; the ProveIR layer moves to
 //! `ir-forge`.
 
 pub mod error;

@@ -48,7 +48,6 @@ pub struct R1CSRetainedStats {
     pub lc_single_term_entries: usize,
     pub lc_multi_term_entries: usize,
     pub lc_stored_terms: usize,
-    pub used_ssa_words: usize,
     pub proven_boolean_len: usize,
     pub bool_enforced_len: usize,
     pub range_bounds_len: usize,
@@ -170,10 +169,6 @@ impl<F: FieldBackend> LcMapSegment<F> {
 pub(super) struct LcMap<F: FieldBackend> {
     pub(super) segments: Vec<Option<LcMapSegment<F>>>,
     pub(super) segment_len: usize,
-    keep_last_vars: Option<usize>,
-    keep_prefix_vars: usize,
-    min_retained_idx: usize,
-    pruned_segment_count: usize,
 }
 
 impl<F: FieldBackend> LcMap<F> {
@@ -188,19 +183,7 @@ impl<F: FieldBackend> LcMap<F> {
         Self {
             segments: Vec::new(),
             segment_len,
-            keep_last_vars: None,
-            keep_prefix_vars: 0,
-            min_retained_idx: 0,
-            pruned_segment_count: 0,
         }
-    }
-
-    pub(super) fn set_keep_last_vars(&mut self, keep_last_vars: Option<usize>) {
-        self.keep_last_vars = keep_last_vars;
-    }
-
-    pub(super) fn set_keep_prefix_vars(&mut self, keep_prefix_vars: usize) {
-        self.keep_prefix_vars = keep_prefix_vars;
     }
 
     pub(super) fn insert(&mut self, var: SsaVar, lc: LinearCombination<F>) {
@@ -217,14 +200,10 @@ impl<F: FieldBackend> LcMap<F> {
         let segment =
             self.segments[segment_idx].get_or_insert_with(|| LcMapSegment::new(self.segment_len));
         segment.insert(offset, lc);
-        self.prune_old_segments(idx);
     }
 
     pub(super) fn get(&self, var: &SsaVar) -> Option<LinearCombination<F>> {
         let idx = var.0 as usize;
-        if idx >= self.keep_prefix_vars && idx < self.min_retained_idx {
-            return None;
-        }
         let segment_idx = idx / self.segment_len;
         let offset = idx % self.segment_len;
         self.segments
@@ -237,9 +216,6 @@ impl<F: FieldBackend> LcMap<F> {
     #[cfg(test)]
     pub(super) fn get_entry(&self, var: &SsaVar) -> Option<LcMapEntry<F>> {
         let idx = var.0 as usize;
-        if idx >= self.keep_prefix_vars && idx < self.min_retained_idx {
-            return None;
-        }
         let segment_idx = idx / self.segment_len;
         let offset = idx % self.segment_len;
         self.segments
@@ -250,8 +226,6 @@ impl<F: FieldBackend> LcMap<F> {
 
     pub(super) fn clear(&mut self) {
         self.segments.clear();
-        self.min_retained_idx = 0;
-        self.pruned_segment_count = 0;
     }
 
     pub(super) fn shape_counts(&self) -> LcMapShapeCounts {
@@ -277,157 +251,5 @@ impl<F: FieldBackend> LcMap<F> {
             .iter()
             .filter(|segment| segment.is_some())
             .count()
-    }
-
-    fn prune_old_segments(&mut self, newest_idx: usize) {
-        let Some(keep_last_vars) = self.keep_last_vars else {
-            return;
-        };
-        let min_retained_idx = newest_idx
-            .saturating_add(1)
-            .saturating_sub(keep_last_vars)
-            .max(self.keep_prefix_vars);
-        if min_retained_idx <= self.min_retained_idx {
-            return;
-        }
-        self.min_retained_idx = min_retained_idx;
-
-        let drop_before_segment = min_retained_idx / self.segment_len;
-        let protected_segment_count = self.keep_prefix_vars.div_ceil(self.segment_len);
-        let first_segment_to_drop = self.pruned_segment_count.max(protected_segment_count);
-        if drop_before_segment <= first_segment_to_drop {
-            return;
-        }
-        for segment in self
-            .segments
-            .iter_mut()
-            .take(drop_before_segment)
-            .skip(first_segment_to_drop)
-        {
-            *segment = None;
-        }
-        self.pruned_segment_count = drop_before_segment;
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct UsedSsaSet {
-    segments: Vec<Option<Vec<usize>>>,
-    segment_bits: usize,
-    keep_last_vars: Option<usize>,
-    keep_prefix_vars: usize,
-    min_retained_idx: usize,
-    pruned_segment_count: usize,
-}
-
-impl UsedSsaSet {
-    const DEFAULT_SEGMENT_BITS: usize = 1 << 20;
-
-    pub(super) fn new() -> Self {
-        Self::with_segment_bits(Self::DEFAULT_SEGMENT_BITS)
-    }
-
-    pub(super) fn with_segment_bits(segment_bits: usize) -> Self {
-        assert!(segment_bits > 0, "used SSA segment bits must be positive");
-        assert!(
-            segment_bits.is_multiple_of(usize::BITS as usize),
-            "used SSA segment bits must align to word size"
-        );
-        Self {
-            segments: Vec::new(),
-            segment_bits,
-            keep_last_vars: None,
-            keep_prefix_vars: 0,
-            min_retained_idx: 0,
-            pruned_segment_count: 0,
-        }
-    }
-
-    pub(super) fn set_keep_last_vars(&mut self, keep_last_vars: Option<usize>) {
-        self.keep_last_vars = keep_last_vars;
-    }
-
-    pub(super) fn set_keep_prefix_vars(&mut self, keep_prefix_vars: usize) {
-        self.keep_prefix_vars = keep_prefix_vars;
-    }
-
-    pub(super) fn mark(&mut self, var: SsaVar) {
-        let idx = var.0 as usize;
-        let segment_idx = idx / self.segment_bits;
-        let offset = idx % self.segment_bits;
-        let word = offset / usize::BITS as usize;
-        let bit = offset % usize::BITS as usize;
-        while segment_idx >= self.segments.len() {
-            self.segments.push(None);
-        }
-        let words_per_segment = self.segment_bits / usize::BITS as usize;
-        let segment = self.segments[segment_idx].get_or_insert_with(|| vec![0; words_per_segment]);
-        segment[word] |= 1usize << bit;
-        self.prune_old_segments(idx);
-    }
-
-    pub(super) fn contains(&self, var: SsaVar) -> bool {
-        let idx = var.0 as usize;
-        if idx >= self.keep_prefix_vars && idx < self.min_retained_idx {
-            // Once a segment is evicted from the sliding window, we no longer know
-            // whether `var` was consumed before eviction. Returning `true`
-            // conservatively bars `forward_assert_eq_collapse` from unsoundly
-            // substituting a wire that may already appear in earlier constraints.
-            return true;
-        }
-        let segment_idx = idx / self.segment_bits;
-        let offset = idx % self.segment_bits;
-        let word = offset / usize::BITS as usize;
-        let bit = offset % usize::BITS as usize;
-        self.segments
-            .get(segment_idx)
-            .and_then(Option::as_ref)
-            .and_then(|segment| segment.get(word))
-            .map(|bits| (bits & (1usize << bit)) != 0)
-            .unwrap_or(false)
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.segments.clear();
-        self.min_retained_idx = 0;
-        self.pruned_segment_count = 0;
-    }
-
-    pub(super) fn word_count(&self) -> usize {
-        self.segments
-            .iter()
-            .filter_map(Option::as_ref)
-            .map(Vec::len)
-            .sum()
-    }
-
-    fn prune_old_segments(&mut self, newest_idx: usize) {
-        let Some(keep_last) = self.keep_last_vars else {
-            return;
-        };
-        if newest_idx < keep_last {
-            return;
-        }
-        let min_retained_idx = (newest_idx + 1 - keep_last).max(self.keep_prefix_vars);
-        if min_retained_idx <= self.min_retained_idx {
-            return;
-        }
-        self.min_retained_idx = min_retained_idx;
-
-        let drop_before_segment = min_retained_idx / self.segment_bits;
-        let protected_segment_count = self.keep_prefix_vars.div_ceil(self.segment_bits);
-        let first_segment_to_drop = self.pruned_segment_count.max(protected_segment_count);
-        if drop_before_segment <= first_segment_to_drop {
-            return;
-        }
-        for segment in self
-            .segments
-            .iter_mut()
-            .take(drop_before_segment)
-            .skip(first_segment_to_drop)
-        {
-            *segment = None;
-        }
-        self.pruned_segment_count = drop_before_segment;
     }
 }

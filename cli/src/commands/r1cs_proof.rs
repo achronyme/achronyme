@@ -3,6 +3,44 @@ use std::path::Path;
 use constraints::r1cs::ConstraintSystem;
 use memory::{FieldBackend, FieldElement};
 
+/// Format a `cs.verify` failure as `witness verification failed: <error>`.
+///
+/// With `--no-optimize` the emitted rows are still retained with their
+/// original wire numbering, so an unsatisfied constraint also lists the
+/// wires it touches.
+pub(crate) fn witness_verification_failure<F: FieldBackend>(
+    cs: &ConstraintSystem<F>,
+    error: &constraints::r1cs::ConstraintError,
+    no_optimize: bool,
+) -> String {
+    const MAX_WIRES: usize = 8;
+    let mut msg = format!("witness verification failed: {error}");
+    let constraints::r1cs::ConstraintError::ConstraintUnsatisfied(idx) = error else {
+        return msg;
+    };
+    if !no_optimize {
+        return msg;
+    }
+    let Some(row) = cs.constraints().get(*idx) else {
+        return msg;
+    };
+    let wires: std::collections::BTreeSet<usize> = [&row.a, &row.b, &row.c]
+        .into_iter()
+        .flat_map(|lc| lc.terms().iter().map(|(var, _)| var.index()))
+        .filter(|index| *index != 0)
+        .collect();
+    if wires.is_empty() {
+        return msg;
+    }
+    let shown: Vec<String> = wires.iter().take(MAX_WIRES).map(usize::to_string).collect();
+    msg.push_str(&format!(" (wires: {}", shown.join(", ")));
+    if wires.len() > MAX_WIRES {
+        msg.push_str(&format!(", … {} more", wires.len() - MAX_WIRES));
+    }
+    msg.push(')');
+    msg
+}
+
 pub(crate) enum PreparedGroth16Key {
     Bn254(proving::trusted_setup::LoadedTrustedKey),
 }

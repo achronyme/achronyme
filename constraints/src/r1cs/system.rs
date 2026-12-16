@@ -74,22 +74,9 @@ pub struct ConstraintSystem<F: FieldBackend = Bn254Fr> {
     /// instead of `constraints: Vec<Constraint<F>>`, eliminating millions of
     /// per-LC heap allocations and Vec doubling spikes.
     pub(crate) pool: Option<SplitPool<F>>,
-    /// Logical number of emitted constraints. Normally this matches
-    /// `constraints.len()`. In compile-only count mode, rows are not retained
-    /// but this counter keeps progress and size reporting exact.
+    /// Logical number of emitted constraints: `constraints.len()`, or the
+    /// compact pool's row count when `pool` is active.
     constraint_count: usize,
-    /// Whether emitted rows are retained in `constraints`.
-    retain_constraints: bool,
-    /// Incremental linear-collapse state. `None` (default) means
-    /// constraints are stored verbatim. `Some` routes every [`enforce`]
-    /// through the collapser, which folds linear constraints into a
-    /// substitution map at emission time so `constraints` holds only the
-    /// post-elimination survivors. Opt-in via
-    /// [`enable_incremental_collapse`]; the default path is unchanged.
-    ///
-    /// [`enforce`]: ConstraintSystem::enforce
-    /// [`enable_incremental_collapse`]: ConstraintSystem::enable_incremental_collapse
-    collapse: Option<crate::r1cs_optimize::IncrementalCollapse<F>>,
 }
 
 impl<F: FieldBackend> Default for ConstraintSystem<F> {
@@ -107,8 +94,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             constraints: Vec::new(),
             pool: None,
             constraint_count: 0,
-            retain_constraints: true,
-            collapse: None,
         }
     }
 
@@ -194,8 +179,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
             constraint_count: constraints.len(),
             constraints,
             pool: None,
-            retain_constraints: true,
-            collapse: None,
         }
     }
 
@@ -209,104 +192,12 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         )
     }
 
-    /// Enable incremental linear collapse: subsequent [`enforce`] calls fold
-    /// linear constraints into a substitution map at emission time instead of
-    /// storing them, so `constraints` only ever holds post-elimination
-    /// survivors. Off by default. Must be enabled BEFORE emission begins and
-    /// AFTER public inputs are allocated (the protected set snapshots
-    /// `num_pub_inputs`). Eliminated wires are recovered from the
-    /// substitution map at witness time - see
-    /// [`take_collapse_substitution_map`].
-    ///
-    /// [`enforce`]: ConstraintSystem::enforce
-    /// [`take_collapse_substitution_map`]: ConstraintSystem::take_collapse_substitution_map
-    pub fn enable_incremental_collapse(&mut self) {
-        self.collapse = Some(crate::r1cs_optimize::IncrementalCollapse::new(
-            self.num_pub_inputs,
-        ));
-    }
-
-    /// Enable count-only incremental linear collapse.
-    ///
-    /// This folds eligible linear rows during emission but intentionally
-    /// discards the substitution map. It is only valid after row retention is
-    /// disabled for compile-only sizing/counting; callers cannot serialize,
-    /// optimize, prove, verify, or reconstruct eliminated witnesses.
-    pub fn enable_incremental_collapse_count_only(&mut self) {
-        assert!(
-            !self.retain_constraints,
-            "count-only collapse requires disabled constraint retention"
-        );
-        self.collapse = Some(crate::r1cs_optimize::IncrementalCollapse::new_count_only(
-            self.num_pub_inputs,
-        ));
-    }
-
-    /// Whether incremental collapse is active.
-    pub fn incremental_collapse_enabled(&self) -> bool {
-        self.collapse.is_some()
-    }
-
-    /// Take the substitution map accumulated by incremental collapse,
-    /// disabling further collapse. Returns `None` if collapse was never
-    /// enabled. The map (eliminated `Variable.index()` -> replacement
-    /// `LinearCombination`) is consumed by witness generation to reconstruct
-    /// eliminated wires, exactly as the batch optimizer's map is.
-    pub fn take_collapse_substitution_map(
-        &mut self,
-    ) -> Option<crate::r1cs_optimize::SubstitutionMap<F>> {
-        self.collapse.take().map(|c| c.into_substitution_map())
-    }
-
-    /// Disable row retention while preserving the emitted constraint count.
-    ///
-    /// This is intended for compile-only passes that need exact sizing and
-    /// allocator behavior for wires but do not serialize, optimize, verify, or
-    /// prove against the in-memory rows.
-    pub fn disable_constraint_retention(&mut self) {
-        self.retain_constraints = false;
-        self.constraints.clear();
-    }
-
-    /// Whether emitted rows are retained for serialization, optimization,
-    /// verification, and proving.
-    pub fn constraint_retention_enabled(&self) -> bool {
-        self.retain_constraints
-    }
-
-    /// Count a known non-linear multiplication row in compile-only,
-    /// count-only-collapse mode without allocating a transient
-    /// [`Constraint`]. Returns `None` outside that exact mode.
-    ///
-    /// This is valid only when the caller has already established that
-    /// both multiplicands are non-constant, so the row cannot be
-    /// absorbed by linear collapse and would be retained only as a
-    /// counted survivor.
-    pub fn try_count_only_non_linear_mul(&mut self) -> Option<Variable> {
-        if self.retain_constraints
-            || !self
-                .collapse
-                .as_ref()
-                .is_some_and(|collapse| collapse.is_count_only())
-        {
-            return None;
-        }
-        let out = self.alloc_witness();
-        self.constraint_count += 1;
-        Some(out)
-    }
-
     /// Allocate a public input variable.
     /// Public inputs must be allocated before any private/auxiliary variables.
     pub fn alloc_input(&mut self) -> Variable {
         let idx = self.num_variables;
         self.num_variables += 1;
         self.num_pub_inputs += 1;
-        // Keep the collapser's protected set tracking the full public range
-        // even when inputs are allocated after collapse is enabled.
-        if let Some(collapse) = self.collapse.as_mut() {
-            collapse.protect(idx);
-        }
         Variable(idx)
     }
 
@@ -324,62 +215,24 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         b: LinearCombination<F>,
         c: LinearCombination<F>,
     ) {
-        if self.collapse.is_none() {
-            if let Some(ref mut pool) = self.pool {
-                self.constraint_count += 1;
-                if self.retain_constraints {
-                    if a.is_constant() || b.is_constant() {
-                        pool.linear.push_constraint(&a, &b, &c);
-                    } else {
-                        pool.nonlinear.push_constraint(&a, &b, &c);
-                    }
-                }
-                return;
-            }
-        }
-        let constraint = Constraint { a, b, c };
-        match self.collapse.take() {
-            // Default path: store verbatim, byte-identical to before.
-            None => self.record_constraint(constraint),
-            // Collapse path: fold the constraint, store only survivors.
-            // Take/restore avoids borrowing `collapse` and `constraints`
-            // simultaneously.
-            Some(mut collapse) => {
-                if let Some(survivor) = collapse.fold(constraint) {
-                    self.record_constraint(survivor);
-                }
-                self.collapse = Some(collapse);
-            }
-        }
-    }
-
-    fn record_constraint(&mut self, constraint: Constraint<F>) {
         self.constraint_count += 1;
-        if self.retain_constraints {
-            if let Some(ref mut pool) = self.pool {
-                if constraint.a.is_constant() || constraint.b.is_constant() {
-                    pool.linear
-                        .push_constraint(&constraint.a, &constraint.b, &constraint.c);
-                } else {
-                    pool.nonlinear
-                        .push_constraint(&constraint.a, &constraint.b, &constraint.c);
-                }
+        if let Some(ref mut pool) = self.pool {
+            if a.is_constant() || b.is_constant() {
+                pool.linear.push_constraint(&a, &b, &c);
             } else {
-                self.constraints.push(constraint);
+                pool.nonlinear.push_constraint(&a, &b, &c);
             }
+        } else {
+            self.constraints.push(Constraint { a, b, c });
         }
     }
 
     /// Convenience: constrain x = y via x * 1 = y.
     pub fn enforce_equal(&mut self, x: LinearCombination<F>, y: LinearCombination<F>) {
-        if self.collapse.is_none() {
-            if let Some(ref mut pool) = self.pool {
-                self.constraint_count += 1;
-                if self.retain_constraints {
-                    pool.linear.push_equal(&x, &y);
-                }
-                return;
-            }
+        if let Some(ref mut pool) = self.pool {
+            self.constraint_count += 1;
+            pool.linear.push_equal(&x, &y);
+            return;
         }
         self.enforce(x, LinearCombination::from_variable(Variable::ONE), y);
     }
@@ -400,9 +253,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     }
 
     /// Access constraints for serialization or verification.
-    ///
-    /// In compile-only count mode this slice is empty even though
-    /// [`Self::num_constraints`] keeps reporting the logical emitted count.
     pub fn constraints(&self) -> &[Constraint<F>] {
         &self.constraints
     }
@@ -421,10 +271,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         crate::r1cs_optimize::SubstitutionMap<F>,
         crate::r1cs_optimize::R1CSOptimizeResult,
     ) {
-        assert!(
-            self.retain_constraints,
-            "cannot optimize constraints after row retention has been disabled"
-        );
         self.materialize_pool_if_active();
         let result =
             crate::r1cs_optimize::optimize_linear(&mut self.constraints, self.num_pub_inputs);
@@ -453,10 +299,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     pub fn optimize_linear_and_compact_in_place(
         &mut self,
     ) -> (Vec<usize>, crate::r1cs_optimize::R1CSOptimizeResult) {
-        assert!(
-            self.retain_constraints,
-            "cannot optimize constraints after row retention has been disabled"
-        );
         if let Some(ref mut pool) = self.pool {
             let stats = crate::r1cs_optimize::optimize_linear_pool_drop_subs(
                 &mut pool.nonlinear,
@@ -493,10 +335,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         crate::r1cs_optimize::SubstitutionMap<F>,
         crate::r1cs_optimize::R1CSOptimizeResult,
     ) {
-        assert!(
-            self.retain_constraints,
-            "cannot optimize constraints after row retention has been disabled"
-        );
         self.materialize_pool_if_active();
         let result = crate::r1cs_optimize::optimize_o2(&mut self.constraints, self.num_pub_inputs);
         self.constraint_count = self.constraints.len();
@@ -516,10 +354,6 @@ impl<F: FieldBackend> ConstraintSystem<F> {
         crate::r1cs_optimize::SubstitutionMap<F>,
         crate::r1cs_optimize::R1CSOptimizeResult,
     ) {
-        assert!(
-            self.retain_constraints,
-            "cannot optimize constraints after row retention has been disabled"
-        );
         self.materialize_pool_if_active();
         let result =
             crate::r1cs_optimize::optimize_o2_sparse(&mut self.constraints, self.num_pub_inputs);
@@ -630,22 +464,18 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     /// ```
     pub fn mul_lc(&mut self, a: &LinearCombination<F>, b: &LinearCombination<F>) -> Variable {
         let out = self.alloc_witness();
-        if self.collapse.is_none() {
-            if let Some(ref mut pool) = self.pool {
-                self.constraint_count += 1;
-                if self.retain_constraints {
-                    let target = if a.is_constant() || b.is_constant() {
-                        &mut pool.linear
-                    } else {
-                        &mut pool.nonlinear
-                    };
-                    let ra = target.push_lc(a);
-                    let rb = target.push_lc(b);
-                    let rc = ArmRef::unit_var(u32::try_from(out.index()).expect("var > u32"));
-                    target.push_constraint_arms(ra, rb, rc);
-                }
-                return out;
-            }
+        if let Some(ref mut pool) = self.pool {
+            self.constraint_count += 1;
+            let target = if a.is_constant() || b.is_constant() {
+                &mut pool.linear
+            } else {
+                &mut pool.nonlinear
+            };
+            let ra = target.push_lc(a);
+            let rb = target.push_lc(b);
+            let rc = ArmRef::unit_var(u32::try_from(out.index()).expect("var > u32"));
+            target.push_constraint_arms(ra, rb, rc);
+            return out;
         }
         self.enforce(a.clone(), b.clone(), LinearCombination::from_variable(out));
         out

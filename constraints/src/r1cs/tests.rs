@@ -151,46 +151,6 @@ fn test_enforce_equal() {
 }
 
 #[test]
-fn count_mode_reports_constraints_without_retaining_rows() {
-    let mut cs: ConstraintSystem = ConstraintSystem::new();
-    let x = cs.alloc_witness();
-    let y = cs.alloc_witness();
-    let z = cs.alloc_witness();
-    cs.disable_constraint_retention();
-
-    cs.enforce(
-        LinearCombination::from_variable(x),
-        LinearCombination::from_variable(y),
-        LinearCombination::from_variable(z),
-    );
-    cs.enforce_equal(
-        LinearCombination::from_variable(x),
-        LinearCombination::from_variable(z),
-    );
-
-    assert_eq!(cs.num_constraints(), 2);
-    assert!(cs.constraints().is_empty());
-    assert!(!cs.constraint_retention_enabled());
-    assert_eq!(cs.num_variables(), 4);
-}
-
-#[test]
-fn count_only_non_linear_mul_fast_path_counts_one_row() {
-    let mut cs: ConstraintSystem = ConstraintSystem::new();
-    cs.disable_constraint_retention();
-    cs.enable_incremental_collapse_count_only();
-
-    let out = cs
-        .try_count_only_non_linear_mul()
-        .expect("count-only non-linear fast path active");
-
-    assert_eq!(out, Variable(1));
-    assert_eq!(cs.num_variables(), 2);
-    assert_eq!(cs.num_constraints(), 1);
-    assert!(cs.constraints().is_empty());
-}
-
-#[test]
 fn test_quadratic_expression() {
     // Circuit: prove knowledge of x such that x^2 + x + 5 = 35 (public)
     // x = 5 is the solution

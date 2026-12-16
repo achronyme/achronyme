@@ -14,7 +14,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Drop the emission-only lookup state once constraint emission is
     /// complete.
     ///
-    /// Frees the SSA -> LC cache, the SSA use-tracking bitset, the proven
+    /// Frees the SSA -> LC cache, the proven
     /// range bounds, the divmod gadget cache, and the boolean-knowledge sets
     /// (proven + already-enforced). None of these are read by
     /// `fill_witness`, `optimize_r1cs*`, `cs.verify`, or proof generation —
@@ -32,8 +32,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.flush_pending_mul();
         self.const_witness_wires = HashMap::new();
         self.lc_map.clear();
-        self.used_ssa.clear();
-        self.fresh_unconstrained_ssa = DenseVarSet::new();
         self.range_bounds = HashMap::new();
         self.divmod_cache = HashMap::new();
         self.bool_enforced = DenseVarSet::new();

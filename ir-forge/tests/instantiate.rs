@@ -18,5 +18,3 @@ mod indexed;
 mod integration;
 #[path = "instantiate/operators.rs"]
 mod operators;
-#[path = "instantiate/spans.rs"]
-mod spans;

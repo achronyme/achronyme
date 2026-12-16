@@ -2,8 +2,9 @@ use super::*;
 
 /// L1 incremental-collapse production validation (Poseidon).
 ///
-/// Drives `R1CSCompiler::new_incremental()` — the production
-/// `ConstraintSystem::enforce` collapse hook — and asserts the collapsed
+/// Drives `constraints::r1cs_optimize::IncrementalCollapse` directly over
+/// the rows `R1CSCompiler::new()` emits, in emission order
+/// (`zkc::test_support::incremental_collapse`), and asserts the collapsed
 /// system is sound and correctly optimized vs the reference O1:
 ///   - survivor count <= reference O1 (forward collapse is at least as
 ///     aggressive — it may eliminate residuals the clustered optimizer
@@ -67,15 +68,14 @@ fn l1_incremental_collapse_correct() {
     rc_o1.optimize_r1cs();
     let ref_post = rc_o1.cs.num_constraints();
 
-    // Incremental collapse (production path).
-    let mut rc_inc = R1CSCompiler::<Bn254Fr>::new_incremental();
-    rc_inc.compile_ir(&program).expect("incremental compile");
-    let inc_count = rc_inc.cs.num_constraints();
-    let survivors: Vec<constraints::r1cs::Constraint<Bn254Fr>> = rc_inc.cs.constraints().to_vec();
-    let subs = rc_inc
-        .cs
-        .take_collapse_substitution_map()
-        .expect("collapse must have produced a substitution map");
+    // Incremental collapse over the emitted (un-optimized) rows.
+    let (survivor_cs, subs) = zkc::test_support::incremental_collapse(&rc_ref.cs);
+    let inc_count = survivor_cs.num_constraints();
+    let survivors: Vec<constraints::r1cs::Constraint<Bn254Fr>> = survivor_cs.constraints().to_vec();
+    assert!(
+        !subs.is_empty(),
+        "collapse must have produced a substitution map"
+    );
 
     let eval = |lc: &constraints::r1cs::LinearCombination<Bn254Fr>,
                 w: &[FieldElement<Bn254Fr>]|
@@ -175,8 +175,15 @@ fn l1_incremental_collapse_correct() {
     // as batch-O1-on-original. The emission-time win is `inc_count`
     // (resident set bounded to ~2x optimized, never the unoptimized total);
     // the finalize delivers exact count parity.
-    rc_inc.optimize_r1cs();
-    let inc_final = rc_inc.cs.num_constraints();
+    let (finalized, composed) = zkc::test_support::collapse_and_finalize(&rc_ref.cs);
+    let inc_final = finalized.num_constraints();
+    // The composed collapse∘finalize map reconstructs a witness the
+    // finalized system accepts.
+    let mut w_final = witness.clone();
+    zkc::test_support::apply_substitution_map(&composed, &mut w_final);
+    finalized
+        .verify(&w_final)
+        .expect("collapse + finalize accepts the reconstructed witness");
     assert!(
         inc_final <= ref_post,
         "collapse + finalize ({inc_final}) exceeds batch O1 ({ref_post})"
@@ -222,11 +229,13 @@ fn l1_collapse_no_dangling_eliminated_refs() {
             .unwrap_or_else(|e| panic!("{fx} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 
-        let mut rc = R1CSCompiler::<Bn254Fr>::new_incremental();
+        let mut rc = R1CSCompiler::<Bn254Fr>::new();
         rc.compile_ir(&program)
             .unwrap_or_else(|e| panic!("{fx} compile_ir: {e}"));
-        let survivors: Vec<constraints::r1cs::Constraint<Bn254Fr>> = rc.cs.constraints().to_vec();
-        let subs = rc.cs.take_collapse_substitution_map().expect("sub-map");
+        let (survivor_cs, subs) = zkc::test_support::incremental_collapse(&rc.cs);
+        let survivors: Vec<constraints::r1cs::Constraint<Bn254Fr>> =
+            survivor_cs.constraints().to_vec();
+        assert!(!subs.is_empty(), "{fx}: collapse produced no sub-map");
 
         let dangling = survivors
             .iter()
@@ -248,14 +257,10 @@ fn l1_collapse_no_dangling_eliminated_refs() {
         // Finalize parity: collapse + batch finalize must match
         // batch-O1-on-original, including on the curve circuit where
         // safe-pivot collapse alone under-eliminates (use-then-eliminate).
+        let (finalized, _) = zkc::test_support::collapse_and_finalize(&rc.cs);
+        let inc_final = finalized.num_constraints();
         rc.optimize_r1cs();
-        let inc_final = rc.cs.num_constraints();
-        let mut rc_ref = R1CSCompiler::<Bn254Fr>::new();
-        rc_ref
-            .compile_ir(&program)
-            .unwrap_or_else(|e| panic!("{fx} ref compile_ir: {e}"));
-        rc_ref.optimize_r1cs();
-        let ref_post = rc_ref.cs.num_constraints();
+        let ref_post = rc.cs.num_constraints();
         // collapse + finalize composes two sound passes (safe-pivot collapse,
         // verified dangling-free above, then the validated batch optimizer),
         // so it is at least as optimized as batch-O1-on-original. It may be
@@ -282,12 +287,10 @@ fn l1_collapse_no_dangling_eliminated_refs() {
 
 /// Compose coverage on real circuits.
 ///
-/// The two tests above take the collapse map *before* `optimize_r1cs`, so
-/// the finalize pass composes nothing — it only ever sees the empty
-/// branch. This drives the real composition path: `new_incremental →
-/// compile_ir → optimize_r1cs` with no manual take, so
-/// `install_finalize_substitutions` folds the collapse map into the
-/// finalize map and stores the composed result. Asserts that result is
+/// Drives the real composition path: `IncrementalCollapse` over the
+/// emitted rows, a batch `optimize_linear` finalize over the survivors,
+/// and `compose_substitution_maps` folding the collapse map into the
+/// finalize map. Asserts that result is
 /// non-empty and canonical (no replacement references a wire the map
 /// itself eliminates) on Poseidon and secp256k1 — the latter is the only
 /// divmod fixture, so it is the sole coverage of a `materialize_lc`
@@ -314,16 +317,11 @@ fn l1_compose_map_canonical_on_real_fixtures() {
             .unwrap_or_else(|e| panic!("{fx} instantiate: {e}"));
         ir::passes::optimize(&mut program);
 
-        let mut rc = R1CSCompiler::<Bn254Fr>::new_incremental();
+        let mut rc = R1CSCompiler::<Bn254Fr>::new();
         rc.compile_ir(&program)
             .unwrap_or_else(|e| panic!("{fx} compile_ir: {e}"));
-        // Crucially: do NOT take the collapse map here. Let optimize_r1cs
-        // compose the collapse map with the finalize map.
-        rc.optimize_r1cs();
-
-        let subs = rc.substitution_map.as_ref().unwrap_or_else(|| {
-            panic!("{fx}: optimize_r1cs must install a composed substitution map")
-        });
+        let (_finalized, composed) = zkc::test_support::collapse_and_finalize(&rc.cs);
+        let subs = &composed;
         assert!(!subs.is_empty(), "{fx}: composed substitution map is empty");
 
         let dangling = subs

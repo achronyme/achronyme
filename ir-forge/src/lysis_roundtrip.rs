@@ -16,7 +16,7 @@
 //!   probe in `circom/tests/e2e.rs::sha256_64_r1cs_probe` would hang
 //!   under this round-trip path. The `ExtendedSink` integration is
 //!   what emits real `LoopUnroll` nodes and unlocks the gate.
-//! - **Metadata is dropped.** `var_names`, `var_types`, `var_spans`,
+//! - **Metadata is dropped.** `var_names`, `var_types`,
 //!   and `input_spans` are not reattached to the materialized
 //!   program: SSA renumbering through the interner makes the
 //!   `old_var → new_var` mapping ambiguous (the interner emits in
@@ -261,7 +261,6 @@ mod tests {
             lysis.var_types
         );
         assert!(lysis.var_names.is_empty());
-        assert!(lysis.var_spans.is_empty());
         assert!(lysis.input_spans.is_empty());
     }
 

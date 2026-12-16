@@ -8,6 +8,14 @@ impl<F: FieldBackend> Default for R1CSCompiler<F> {
 
 impl<F: FieldBackend> R1CSCompiler<F> {
     /// Create an empty R1CS compiler with a fresh constraint system.
+    ///
+    /// Tracks named input metadata (`bindings` / `public_inputs` /
+    /// `witnesses`, or the compact arena once
+    /// [`enable_compact_input_bindings`](Self::enable_compact_input_bindings)
+    /// is called) and records witness ops. Emission always applies the
+    /// Lean-verified zero-fill-in `Mul + AssertEq` peephole, deduplicates
+    /// constant witness wires in `materialize_lc`, and skips trivial
+    /// `c == c` constant tautologies.
     pub fn new() -> Self {
         Self {
             cs: ConstraintSystem::new(),
@@ -26,21 +34,11 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             witness_ops: SegmentedVec::new(),
             proven_boolean: DenseVarSet::new(),
             bool_enforced: DenseVarSet::new(),
-            constraint_origins: Vec::new(),
-            track_constraint_origins: true,
-            track_input_metadata: true,
-            forward_assert_eq_collapse: false,
-            direct_linear_mul: false,
-            peephole_mul_assert_eq: false,
             pending_mul: None,
             const_witness_wires: HashMap::new(),
-            record_witness_ops: true,
             skip_eval_validation: false,
             substitution_map: None,
             lc_map: LcMap::new(),
-            lc_cache_term_limit: None,
-            used_ssa: UsedSsaSet::new(),
-            fresh_unconstrained_ssa: DenseVarSet::new(),
             range_bounds: HashMap::new(),
             divmod_cache: HashMap::new(),
             artik_program_intern: Vec::new(),
@@ -72,40 +70,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.skip_eval_validation = skip;
     }
 
-    /// Create an R1CS compiler that skips per-constraint origin tracking.
-    ///
-    /// `constraint_origins` is left empty across the full emission. Callers
-    /// that don't need IR-instruction provenance (high-volume circuits that
-    /// only run prove/verify, never inspect) save ~16 B per emitted
-    /// constraint plus the parallel Vec's capacity-tail. On boss-fight-class
-    /// circuits emitting ~10M constraints this is hundreds of MB of peak
-    /// RSS.
-    ///
-    /// Note that `optimize_r1cs*` already clears `constraint_origins` after
-    /// linear substitution rebuilds the constraint vec, so downstream
-    /// readers must already tolerate an empty origins vec — `new_lean`
-    /// extends that tolerance window to before the optimize step too.
-    pub fn new_lean() -> Self {
-        let mut c = Self::new();
-        c.track_constraint_origins = false;
-        c.track_input_metadata = false;
-        c.forward_assert_eq_collapse = true;
-        c
-    }
-
-    /// Create an R1CS compiler for proving paths that need named input
-    /// metadata and witness ops, but do not need inspector provenance.
-    ///
-    /// Enables the Lean-verified zero-fill-in `Mul + AssertEq(deg1)` peephole
-    /// and constant-wire deduplication while preserving tracked input metadata
-    /// and witness generation.
-    pub fn new_prover() -> Self {
-        let mut c = Self::new();
-        c.track_constraint_origins = false;
-        c.peephole_mul_assert_eq = true;
-        c
-    }
-
     /// Store declared input `(name, wire)` bindings in a contiguous UTF-8 byte
     /// arena instead of duplicating every `String` across `bindings: HashMap`
     /// and `public_inputs`/`witnesses: Vec<String>`.
@@ -132,77 +96,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         }
     }
 
-    /// Create a compiler that folds linear-constraint elimination into
-    /// emission (incremental collapse). The underlying constraint system
-    /// never materializes the unoptimized set: each linear constraint is
-    /// absorbed into a substitution map at `enforce` time, so
-    /// `cs.num_constraints()` tracks the post-elimination survivor count
-    /// rather than the pre-optimization total. Builds on `new_lean` for
-    /// origin tracking and fresh-private assert collapse, but restores input
-    /// metadata so normal witness generation by declared names keeps working.
-    /// After compilation, recover the substitution map for witness fixup via
-    /// `cs.take_collapse_substitution_map()`.
-    pub fn new_incremental() -> Self {
-        let mut c = Self::new_lean();
-        c.track_input_metadata = true;
-        c.cs.enable_incremental_collapse();
-        c
-    }
-
-    /// Create a lean compiler that emits multi-term LC products directly.
-    ///
-    /// This avoids building the linear materialization constraints that O1
-    /// would later eliminate, so the resident constraint set tracks a shape
-    /// closer to post-O1 during emission.
-    pub fn new_direct_linear_mul() -> Self {
-        let mut c = Self::new_lean();
-        c.direct_linear_mul = true;
-        c
-    }
-
-    /// Create a lean compile-only compiler that skips witness-op and
-    /// constraint-row retention.
-    ///
-    /// Constraint and wire counts remain exact, but callers cannot serialize,
-    /// optimize, prove, or verify from the returned in-memory rows. This mode
-    /// is for sizing and compile-through probes that only need to exercise the
-    /// emitter.
-    pub fn new_compile_only_direct_linear_mul() -> Self {
-        let mut c = Self::new_direct_linear_mul();
-        c.record_witness_ops = false;
-        c.cs.disable_constraint_retention();
-        match std::env::var("ACH_R1CS_COMPILE_ONLY_COLLAPSE").as_deref() {
-            Ok("1") | Ok("true") | Ok("full") => c.cs.enable_incremental_collapse(),
-            Ok("count") | Ok("count-only") | Ok("discard") => {
-                c.cs.enable_incremental_collapse_count_only();
-            }
-            _ => {}
-        }
-        if let Some(limit) = std::env::var("ACH_R1CS_LC_CACHE_TERM_LIMIT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            c.lc_cache_term_limit = Some(limit);
-        }
-        if let Some(keep_last) = std::env::var("ACH_R1CS_LC_MAP_KEEP_LAST")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-        {
-            c.lc_map.set_keep_last_vars(Some(keep_last));
-            c.used_ssa.set_keep_last_vars(Some(keep_last));
-        }
-        if let Some(keep_prefix) = std::env::var("ACH_R1CS_LC_MAP_KEEP_PREFIX")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-        {
-            c.lc_map.set_keep_prefix_vars(keep_prefix);
-            c.used_ssa.set_keep_prefix_vars(keep_prefix);
-        }
-        c
-    }
-
     pub fn lc_map_shape_counts(&self) -> LcMapShapeCounts {
         self.lc_map.shape_counts()
     }
@@ -216,7 +109,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             lc_single_term_entries: shapes.single_term_entries,
             lc_multi_term_entries: shapes.multi_term_entries,
             lc_stored_terms: shapes.stored_terms,
-            used_ssa_words: self.used_ssa.word_count(),
             proven_boolean_len: self.proven_boolean.len(),
             bool_enforced_len: self.bool_enforced.len(),
             range_bounds_len: self.range_bounds.len(),
@@ -226,27 +118,11 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     }
 
     pub(crate) fn cache_lc(&mut self, result: SsaVar, lc: LinearCombination<F>) {
-        // Any definition or rewrite clears fresh-unconstrained eligibility;
-        // unconstrained private wire producers (`Input(Witness)` / `WitnessCall`)
-        // opt in explicitly immediately after `cache_lc`.
-        self.fresh_unconstrained_ssa.remove(result);
-        let lc = match self.lc_cache_term_limit {
-            Some(limit)
-                if lc.terms().len() > limit
-                    && lc.as_single_variable().is_none()
-                    && lc.constant_value().is_none() =>
-            {
-                LinearCombination::from_variable(self.materialize_lc(&lc))
-            }
-            _ => lc,
-        };
         self.lc_map.insert(result, lc);
     }
 
     pub(crate) fn push_witness_op(&mut self, op: WitnessOp<F>) {
-        if self.record_witness_ops {
-            self.witness_ops.push(op);
-        }
+        self.witness_ops.push(op);
     }
 
     /// Intern an Artik bytecode payload. Returns an `Arc<[u8]>` shared
@@ -284,26 +160,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Look up the cached `LinearCombination` for `var`. Returns an error if
     /// the variable was referenced before it was defined — a structural
     /// invariant of SSA form that the walker relies on.
-    pub(super) fn lookup_lc(&mut self, var: &SsaVar) -> Result<LinearCombination<F>, R1CSError> {
-        self.mark_ssa_used(*var);
-        self.lookup_lc_untracked(var)
-    }
-
-    pub(super) fn lookup_lc_untracked(
-        &self,
-        var: &SsaVar,
-    ) -> Result<LinearCombination<F>, R1CSError> {
+    pub(super) fn lookup_lc(&self, var: &SsaVar) -> Result<LinearCombination<F>, R1CSError> {
         self.lc_map.get(var).ok_or_else(|| {
             R1CSError::UnsupportedOperation(format!("undefined SSA variable {:?}", var), None)
         })
-    }
-
-    pub(super) fn mark_ssa_used(&mut self, var: SsaVar) {
-        self.used_ssa.mark(var);
-    }
-
-    pub(super) fn is_ssa_used(&self, var: SsaVar) -> bool {
-        self.used_ssa.contains(var)
     }
 
     /// Set the proven-boolean set from bool_prop analysis.
@@ -331,8 +191,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// directly by index, including wires eliminated here as R1CS
     /// variables) and applies the stored substitution map as a final
     /// fixup — the same order the fused `compile_ir_with_witness` +
-    /// refill path uses. `constraint_origins` is cleared (its indices
-    /// no longer map to the optimized constraint vec).
+    /// refill path uses.
     ///
     /// The substitution map is stored for witness post-fixup.
     pub fn optimize_r1cs(&mut self) -> R1CSOptimizeResult {
@@ -345,30 +204,19 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// dropping the eliminated-wire `SubstitutionMap` BEFORE the flattening
     /// apply pass expands surviving constraints and BEFORE dedup / compaction.
     ///
-    /// Returns `(gather, stats)` and clears `constraint_origins` and
-    /// `substitution_map`. Callers use `gather` with
+    /// Returns `(gather, stats)` and clears `substitution_map`. Callers use `gather` with
     /// [`Self::fill_witness_seeded_and_compacted`] or
     /// [`crate::witness::WitnessGenerator::from_compiler_compacted`].
     pub fn optimize_r1cs_and_compact(&mut self) -> (Vec<usize>, R1CSOptimizeResult) {
-        let _ = self.cs.take_collapse_substitution_map();
         self.substitution_map = None;
-        self.constraint_origins.clear();
         self.cs.optimize_linear_and_compact_in_place()
     }
 
-    /// Install a finalize pass's substitution map: compose it with the
-    /// incremental-collapse map (when collapse was enabled during
-    /// emission) and store the result for witness reconstruction.
-    ///
-    /// When collapse is disabled (`take_collapse_substitution_map` →
-    /// `None`) this is exactly the legacy path: store `finalize_subs`
-    /// verbatim. When collapse ran, the finalize pass operated on the
-    /// collapse survivors, so its map alone reconstructs only the wires
-    /// *it* eliminated; the collapse map must be composed in (collapse
-    /// applied first, finalize second) so a single witness fixup
-    /// reconstructs every eliminated wire. Routing every finalize entry
-    /// through here closes the trap where collapse + an O2 finalize would
-    /// otherwise silently drop the collapse map.
+    /// Install a finalize pass's substitution map for witness
+    /// reconstruction, composing it after any map already stored by an
+    /// earlier pass (e.g. `optimize_r1cs()` followed by
+    /// `optimize_r1cs_o2()`) so a single witness fixup reconstructs every
+    /// eliminated wire.
     ///
     /// `witness_ops` is deliberately NOT pruned or rewritten against the
     /// map: ops such as `ArtikCall`, `IntDivMod`, and `PoseidonHash` read
@@ -376,27 +224,14 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// op present — eliminated or not — with the substitution fixup
     /// applied only after the full replay.
     fn install_finalize_substitutions(&mut self, finalize_subs: SubstitutionMap<F>) {
-        // Compose any incremental-collapse substitutions first, then any prior
-        // `self.substitution_map` (e.g., `optimize_r1cs()` followed by `optimize_r1cs_o2()`).
-        let subs = match self.cs.take_collapse_substitution_map() {
-            Some(collapse_subs) => {
-                constraints::r1cs_optimize::compose_substitution_maps(collapse_subs, &finalize_subs)
+        let subs = match self.substitution_map.take() {
+            Some(prev_subs) => {
+                constraints::r1cs_optimize::compose_substitution_maps(prev_subs, &finalize_subs)
             }
             None => finalize_subs,
         };
-        let subs = match self.substitution_map.take() {
-            Some(prev_subs) => {
-                constraints::r1cs_optimize::compose_substitution_maps(prev_subs, &subs)
-            }
-            None => subs,
-        };
 
         if !subs.is_empty() {
-            // optimize_linear replaces the constraint vec wholesale, so the
-            // old per-constraint origin indices no longer map to anything;
-            // clear them (the inspector degrades gracefully without origins).
-            self.constraint_origins.clear();
-
             self.substitution_map = Some(subs);
         }
     }
@@ -503,8 +338,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();
-        self.used_ssa.clear();
-        self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
         let res = <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program);
@@ -529,8 +362,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();
-        self.used_ssa.clear();
-        self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
         let res =
@@ -554,36 +385,29 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         let var = match visibility {
             IrVisibility::Public => {
                 let v = self.cs.alloc_input();
-                if self.track_input_metadata {
-                    let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
-                    assert!(
-                        raw_var & (1u32 << 31) == 0,
-                        "wire index exceeded 31-bit compact limit"
-                    );
-                    self.compact_slot_records
-                        .push((slot.0, raw_var | (1u32 << 31)));
-                    self.compact_pub_count += 1;
-                }
+                let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                assert!(
+                    raw_var & (1u32 << 31) == 0,
+                    "wire index exceeded 31-bit compact limit"
+                );
+                self.compact_slot_records
+                    .push((slot.0, raw_var | (1u32 << 31)));
+                self.compact_pub_count += 1;
                 v
             }
             IrVisibility::Witness => {
                 let v = self.cs.alloc_witness();
-                if self.track_input_metadata {
-                    let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
-                    assert!(
-                        raw_var & (1u32 << 31) == 0,
-                        "wire index exceeded 31-bit compact limit"
-                    );
-                    self.compact_slot_records.push((slot.0, raw_var));
-                    self.compact_wit_count += 1;
-                }
+                let raw_var = u32::try_from(v.index()).expect("wire index exceeded 2^31");
+                assert!(
+                    raw_var & (1u32 << 31) == 0,
+                    "wire index exceeded 31-bit compact limit"
+                );
+                self.compact_slot_records.push((slot.0, raw_var));
+                self.compact_wit_count += 1;
                 v
             }
         };
         self.cache_lc(result, LinearCombination::from_variable(var));
-        if visibility == IrVisibility::Witness && !self.track_input_metadata {
-            self.fresh_unconstrained_ssa.insert(result);
-        }
     }
 
     /// Consume a [`ir::passes::fused::FusedInstructionStream`] directly into
@@ -602,8 +426,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.pending_mul = None;
         self.const_witness_wires.clear();
         self.lc_map.clear();
-        self.used_ssa.clear();
-        self.fresh_unconstrained_ssa.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
         self.slot_catalog = slot_catalog;
@@ -654,11 +476,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// [`compile_ir`](Self::compile_ir) /
     /// [`compile_instructions`](Self::compile_instructions) entries
     /// keep the cache-clearing semantics for that case.
-    ///
-    /// `constraint_origins.ir_index` is the per-call iterator position
-    /// (starting at 0 in every batch), not a program-global index.
-    /// Consumers that depend on a program-global index must track batch
-    /// starts externally.
     pub fn compile_instructions_streaming<I>(&mut self, instructions: I) -> Result<(), R1CSError>
     where
         F: PoseidonParamsProvider,

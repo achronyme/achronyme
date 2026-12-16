@@ -78,7 +78,7 @@ crates `ir-core`, `ir-forge`, `zkc`, `resolve`, `lysis`, `lysis-types`).
 | `constraints` | `constraints/` | R1CS + Plonkish systems, Poseidon, binary export | `ConstraintSystem`, `Variable`, `LinearCombination`, `PlonkishSystem` |
 | `ir-core` | `ir-core/` | SSA primitives (leaf, breaks `ir`/`ir-forge` cycle) | `Instruction<F>`, `SsaVar`, `IrType` |
 | `ir-forge` | `ir-forge/` | ProveIR templates, AST→ProveIR compiler, Lysis lift walker | `ProveIR`, `CircuitExpr`, `CircuitNode`, `ProveIrCompiler`, `ExtendedInstruction` |
-| `ir` | `ir/` | IR passes (DCE/CSE/const-fold/taint), evaluator, module loader, inspector, ProveIR orchestration | `IrProgram`, `IrLowering`, `CircomLibraryHandle`, `CircomCallable` |
+| `ir` | `ir/` | IR passes (DCE/CSE/const-fold/taint), evaluator, module loader, ProveIR orchestration | `IrProgram`, `IrLowering`, `CircomLibraryHandle`, `CircomCallable` |
 | `zkc` | `zkc/` | Constraint compiler: R1CS backend, Plonkish backend, witness ops, oracle scaffold | `R1CSCompiler`, `PlonkishCompiler`, `WitnessOp`, `lysis_oracle` |
 | `akronc` | `akronc/` | Bytecode compiler for the Akron VM | `Compiler`, `CircomHandleInterner`, `CircomLibraryRegistry` |
 | `akron` | `akron/` | Register-based general-purpose bytecode VM (tagged values, tri-color GC) | `Vm`, `CircomWitnessHandler`, `CircomCallResult` |

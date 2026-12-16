@@ -193,7 +193,7 @@ impl ProveIR {
 
     /// Lean materializing variant of [`Self::instantiate_lysis`]: same
     /// instruction stream, but the program's metadata maps
-    /// (`var_names`, `var_types`, `var_spans`, `input_spans`) are never
+    /// (`var_names`, `var_types`, `input_spans`) are never
     /// built — they come back empty. Intended for prove-bound callers
     /// that emit constraints and drop the program without reading any
     /// metadata; on large circuits the maps are the dominant share of
@@ -255,7 +255,6 @@ impl ProveIR {
                 next_var,
                 var_names: HashMap::new(),
                 var_types: HashMap::new(),
-                var_spans: HashMap::new(),
                 input_spans: HashMap::new(),
                 slot_catalog: None,
             });
@@ -284,7 +283,6 @@ impl ProveIR {
                 next_var,
                 var_names: HashMap::new(),
                 var_types: HashMap::new(),
-                var_spans: HashMap::new(),
                 input_spans: HashMap::new(),
                 slot_catalog: Some(catalog),
             });
@@ -307,7 +305,6 @@ impl ProveIR {
                 next_var,
                 var_names: HashMap::new(),
                 var_types: HashMap::new(),
-                var_spans: HashMap::new(),
                 input_spans: HashMap::new(),
                 slot_catalog: None,
             });

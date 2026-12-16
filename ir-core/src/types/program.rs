@@ -65,7 +65,6 @@ pub struct IrProgram<F: FieldBackend = Bn254Fr> {
     pub var_names: HashMap<SsaVar, String>,
     pub var_types: HashMap<SsaVar, IrType>,
     pub input_spans: HashMap<String, SpanRange>,
-    pub var_spans: HashMap<SsaVar, SpanRange>,
 }
 
 impl<F: FieldBackend> Default for IrProgram<F> {
@@ -82,7 +81,6 @@ impl<F: FieldBackend> IrProgram<F> {
             var_names: HashMap::new(),
             var_types: HashMap::new(),
             input_spans: HashMap::new(),
-            var_spans: HashMap::new(),
         }
     }
 
@@ -118,16 +116,6 @@ impl<F: FieldBackend> IrProgram<F> {
     /// Look up the IR type for an SSA variable.
     pub fn get_type(&self, var: SsaVar) -> Option<IrType> {
         self.var_types.get(&var).copied()
-    }
-
-    /// Associate a source span with an SSA variable (for source mapping).
-    pub fn set_span(&mut self, var: SsaVar, span: SpanRange) {
-        self.var_spans.insert(var, span);
-    }
-
-    /// Look up the source span for an SSA variable.
-    pub fn get_span(&self, var: SsaVar) -> Option<&SpanRange> {
-        self.var_spans.get(&var)
     }
 
     /// Borrow the instruction stream as a read-only slice.

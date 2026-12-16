@@ -39,27 +39,20 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         next_var,
         var_names,
         var_types,
-        var_spans,
         input_spans,
     } = extended;
-    let (var_names, var_types, var_spans, input_spans) = if keep_metadata {
+    let (var_names, var_types, input_spans) = if keep_metadata {
         // Post-Lysis SSA vars are renumbered by the interner, so pre-interner
         // `var_types` keys never match post-interner `SsaVar` IDs. Always drop
         // `var_types` at the Lysis boundary to prevent stale type tags from
         // colliding with unrelated post-interner wires.
         drop(var_types);
-        (var_names, HashMap::new(), var_spans, input_spans)
+        (var_names, HashMap::new(), input_spans)
     } else {
         drop(var_names);
         drop(var_types);
-        drop(var_spans);
         drop(input_spans);
-        (
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        )
+        (HashMap::new(), HashMap::new(), HashMap::new())
     };
     let walker = Walker::<F>::new(expected_family::<F>());
     let bytecode = walker.lower(body).map_err(RoundTripError::Walk)?;
@@ -143,7 +136,6 @@ pub(crate) fn lower_extended_to_sink<F: FieldBackend>(
         next_var,
         var_names,
         var_types,
-        var_spans,
         input_spans,
         slot_catalog: None,
     })
@@ -157,7 +149,7 @@ pub(super) fn lower_extended_through_lysis<F: FieldBackend>(
 /// Lean variant of [`lower_extended_through_lysis`]: the extended
 /// program's metadata maps are dropped on entry instead of being
 /// carried onto the output program, which comes back with empty
-/// `var_names` / `var_types` / `var_spans` / `input_spans`. The
+/// `var_names` / `var_types` / `input_spans`. The
 /// instruction stream is identical to the full variant's.
 pub(super) fn lower_extended_through_lysis_lean<F: FieldBackend>(
     extended: ExtendedIrProgram<F>,
@@ -173,7 +165,7 @@ fn lower_extended_through_lysis_with<F: FieldBackend>(
     let instructions = materialize_interning_sink(bundle.sink);
 
     // Reassemble: the materialised stream replaces the body, but
-    // metadata (var_names/var_types/var_spans/input_spans) carries
+    // metadata (var_names/var_types/input_spans) carries
     // over from the ExtendedSink's parallel skeleton. SSA renumbering
     // by the interner means the metadata maps may reference vars that
     // no longer appear in the output — downstream passes treat
@@ -185,7 +177,6 @@ fn lower_extended_through_lysis_with<F: FieldBackend>(
     out.set_next_var(final_next_var);
     out.var_names = bundle.var_names;
     out.var_types = HashMap::new();
-    out.var_spans = bundle.var_spans;
     out.input_spans = bundle.input_spans;
     Ok(out)
 }

@@ -29,7 +29,7 @@ fn assert_eq_keeps_constraint_for_used_or_public_lhs() {
         message: None,
     });
 
-    let mut used_compiler = R1CSCompiler::<Bn254Fr>::new_lean();
+    let mut used_compiler = R1CSCompiler::<Bn254Fr>::new();
     used_compiler.compile_ir(&used_prog).unwrap();
     assert_eq!(
         used_compiler.cs.num_constraints(),
@@ -58,7 +58,7 @@ fn assert_eq_keeps_constraint_for_used_or_public_lhs() {
         message: None,
     });
 
-    let mut public_compiler = R1CSCompiler::<Bn254Fr>::new_lean();
+    let mut public_compiler = R1CSCompiler::<Bn254Fr>::new();
     public_compiler.compile_ir(&public_prog).unwrap();
     assert_eq!(
         public_compiler.cs.num_constraints(),
@@ -68,9 +68,9 @@ fn assert_eq_keeps_constraint_for_used_or_public_lhs() {
 }
 
 #[test]
-fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases() {
-    // 1. Double AssertEq on a fresh private wire: `AssertEq(x, y); AssertEq(x, z)`.
-    //    First AssertEq collapses `x -> y`; second MUST emit `y == z` (must not overwrite `x -> z`).
+fn assert_eq_chains_keep_every_equality_and_reject_forged_witnesses() {
+    // 1. Double AssertEq on a private wire: `AssertEq(x, y); AssertEq(x, z)`.
+    //    Both equalities must be enforced so `y == z` is implied.
     let mut double_prog: IrProgram = IrProgram::new();
     let x = double_prog.fresh_var();
     let y = double_prog.fresh_var();
@@ -105,12 +105,12 @@ fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases()
         message: None,
     });
 
-    let mut double_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    let mut double_rc = R1CSCompiler::<Bn254Fr>::new();
     double_rc.compile_ir(&double_prog).unwrap();
     assert_eq!(
         double_rc.cs.num_constraints(),
-        1,
-        "second AssertEq on collapsed fresh wire must emit y == z"
+        2,
+        "both AssertEq rows on the same private wire must be emitted"
     );
     // Forged witness with y = 1, z = 2 MUST be rejected!
     let forged = vec![
@@ -125,7 +125,8 @@ fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases()
     );
 
     // 2. Mul output followed by AssertEq(m, pub_out): `m`'s wire is already constrained
-    //    in `a * b = m`, so collapsing `m -> pub_out` would drop `a * b == pub_out`!
+    //    in `a * b = m`; the equality `m == pub_out` must be kept (the zero-rhs
+    //    `Mul + AssertEq` peephole does not apply to a non-zero rhs).
     let mut mul_prog: IrProgram = IrProgram::new();
     let out = mul_prog.fresh_var();
     let a = mul_prog.fresh_var();
@@ -159,12 +160,12 @@ fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases()
         message: None,
     });
 
-    let mut mul_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    let mut mul_rc = R1CSCompiler::<Bn254Fr>::new();
     mul_rc.compile_ir(&mul_prog).unwrap();
     assert_eq!(
         mul_rc.cs.num_constraints(),
         2,
-        "AssertEq(Mul(..), out) must NOT collapse the constrained Mul output wire"
+        "AssertEq(Mul(..), out) must keep both the product and the equality row"
     );
     // Forged witness with a=2, b=3, m=6, out=999 MUST be rejected!
     let forged_mul = vec![
@@ -176,11 +177,11 @@ fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases()
     ];
     assert!(
         mul_rc.cs.verify(&forged_mul).is_err(),
-        "AssertEq(Mul(a,b), out) must reject a*b != out under new_lean()"
+        "AssertEq(Mul(a,b), out) must reject a*b != out"
     );
 
     // 3. Pass-through alias: `r = AssertEq(fresh_w, pub_y); AssertEq(r, pub_z)`.
-    //    `r` aliases `pub_y` and is NOT a fresh unconstrained private wire!
+    //    `r` aliases `pub_y`, so the second AssertEq must enforce `py == pz`.
     let mut alias_prog: IrProgram = IrProgram::new();
     let py = alias_prog.fresh_var();
     let pz = alias_prog.fresh_var();
@@ -215,12 +216,23 @@ fn forward_assert_eq_collapse_blocks_double_assert_constrained_mul_and_aliases()
         message: None,
     });
 
-    let mut alias_rc = R1CSCompiler::<Bn254Fr>::new_lean();
+    let mut alias_rc = R1CSCompiler::<Bn254Fr>::new();
     alias_rc.compile_ir(&alias_prog).unwrap();
     assert_eq!(
         alias_rc.cs.num_constraints(),
-        1,
+        2,
         "AssertEq on pass-through alias r1 must emit py == pz"
+    );
+    // Forged witness with py = 1, pz = 2, fw = 1 MUST be rejected!
+    let forged_alias = vec![
+        FieldElement::ONE,
+        FieldElement::from_u64(1),
+        FieldElement::from_u64(2),
+        FieldElement::from_u64(1),
+    ];
+    assert!(
+        alias_rc.cs.verify(&forged_alias).is_err(),
+        "aliased AssertEq chain must reject py != pz"
     );
 }
 
@@ -714,15 +726,13 @@ fn artik_intern_keeps_distinct_arcs_for_different_payloads() {
 }
 
 #[test]
-fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witness() {
+fn named_input_witness_constraints_survive_and_reject_forged_witness() {
     use std::collections::HashMap;
 
-    // Regression: `new_incremental()` sets `track_input_metadata = true` and
-    // `forward_assert_eq_collapse = true`. Named `Input(Witness)` wires must
-    // NOT be added to `fresh_unconstrained_ssa`; otherwise `forward_assert_eq_collapse`
-    // would swallow `AssertEq(x, out)` before `cs.enforce_equal` ever sees it,
-    // leaving `x_wire` absent from both `cs.constraints()` and the collapse
-    // substitution map (silently detaching the named binding).
+    // Regression: `AssertEq(x, out)` on a named `Input(Witness)` wire must
+    // reach `cs.enforce_equal` as a real row, so `x_wire` is either present
+    // in `cs.constraints()` or eliminated through a substitution map — never
+    // silently detached from the named binding.
     let mut prog: IrProgram = IrProgram::new();
     let out = prog.fresh_var();
     prog.push(Instruction::Input {
@@ -744,17 +754,22 @@ fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witnes
         message: None,
     });
 
-    let mut compiler = R1CSCompiler::<Bn254Fr>::new_incremental();
+    let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.compile_ir(&prog).expect("compile_ir");
     let x_wire = compiler.bindings["x"].index();
+    assert_eq!(compiler.cs.num_constraints(), 1);
+    let (_, collapse_subs) = crate::test_support::incremental_collapse(&compiler.cs);
+    assert!(
+        collapse_subs.contains_key(&x_wire),
+        "named Input(Witness) wire must reach ConstraintSystem/IncrementalCollapse"
+    );
     compiler.optimize_r1cs();
     assert!(
         compiler
             .substitution_map
             .as_ref()
             .is_some_and(|subs| subs.contains_key(&x_wire)),
-        "named Input(Witness) wire must reach ConstraintSystem/IncrementalCollapse, \
-         not be silently detached by forward_assert_eq_collapse"
+        "named Input(Witness) wire must reach ConstraintSystem/optimize_linear"
     );
 
     // Also verify end-to-end witness verification with a concrete constraint
@@ -792,7 +807,7 @@ fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witnes
         message: None,
     });
 
-    let mut c2 = R1CSCompiler::<Bn254Fr>::new_incremental();
+    let mut c2 = R1CSCompiler::<Bn254Fr>::new();
     c2.compile_ir(&prog2).expect("compile_ir");
     c2.optimize_r1cs();
 
@@ -810,7 +825,7 @@ fn new_incremental_preserves_input_witness_constraints_and_rejects_forged_witnes
     let w_bad = c2.fill_witness(&forged).expect("forged fill");
     assert!(
         c2.cs.verify(&w_bad).is_err(),
-        "forged public out=99 must be rejected under new_incremental()"
+        "forged public out=99 must be rejected"
     );
 }
 
@@ -849,12 +864,12 @@ fn prover_peephole_mul_assert_eq_zero_preserves_soundness_and_downstream_uses() 
         message: None,
     });
 
-    let mut prover = R1CSCompiler::<Bn254Fr>::new_prover();
+    let mut prover = R1CSCompiler::<Bn254Fr>::new();
     prover.compile_ir(&prog).expect("prover compile");
     assert_eq!(
         prover.cs.num_constraints(),
         1,
-        "Mul + AssertEq(m, 0) must collapse into a single constraint in new_prover()"
+        "Mul + AssertEq(m, 0) must collapse into a single constraint in new()"
     );
 
     let mut honest = HashMap::new();
@@ -894,7 +909,7 @@ fn prover_peephole_mul_assert_eq_zero_preserves_soundness_and_downstream_uses() 
         message: None,
     });
 
-    let mut prover2 = R1CSCompiler::<Bn254Fr>::new_prover();
+    let mut prover2 = R1CSCompiler::<Bn254Fr>::new();
     prover2.compile_ir(&prog).expect("prover2 compile");
     honest.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(7));
     let w2_ok = prover2.fill_witness(&honest).expect("honest2 fill");

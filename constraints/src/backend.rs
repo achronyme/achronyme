@@ -22,8 +22,7 @@ pub trait ConstraintBackend<F: FieldBackend> {
     /// Compile a single IR instruction at position `ir_idx` in the program.
     ///
     /// Implementors must handle every variant of [`Instruction`].
-    /// The index is exposed so backends that track provenance
-    /// (e.g. `R1CSCompiler::constraint_origins`) can record it.
+    /// The index is exposed for backends that track per-instruction state.
     fn compile_instruction(
         &mut self,
         ir_idx: usize,
@@ -56,10 +55,9 @@ pub trait ConstraintBackend<F: FieldBackend> {
     /// and the backend.
     ///
     /// The `ir_idx` passed to [`compile_instruction`](Self::compile_instruction)
-    /// is the iterator position starting at 0; backends that track
-    /// constraint provenance (`R1CSCompiler::constraint_origins`) assume
-    /// the backend is fresh — call this on a newly constructed compiler
-    /// or one that explicitly cleared its accumulators.
+    /// is the iterator position starting at 0; backends that key state on
+    /// it assume the backend is fresh — call this on a newly constructed
+    /// compiler or one that explicitly cleared its accumulators.
     fn compile_instructions<I>(&mut self, instructions: I) -> Result<(), Self::Error>
     where
         F: PoseidonParamsProvider,

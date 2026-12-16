@@ -36,7 +36,6 @@ fn canonicalize_empty_program() {
     assert_eq!(q.next_var, 0);
     assert!(q.var_names.is_empty());
     assert!(q.var_types.is_empty());
-    assert!(q.var_spans.is_empty());
 }
 
 #[test]
@@ -212,20 +211,17 @@ fn canonicalize_remaps_var_metadata_keys() {
     });
     p.set_name(SsaVar(5), "magic".into());
     p.set_type(SsaVar(5), IrType::Field);
-    p.set_span(SsaVar(5), span(0, 5));
     p.input_spans.insert("xinput".into(), span(10, 16));
 
     let q = canonicalize_ssa(&p);
 
     assert_eq!(q.get_name(SsaVar(0)), Some("magic"));
     assert_eq!(q.get_type(SsaVar(0)), Some(IrType::Field));
-    assert_eq!(q.get_span(SsaVar(0)), Some(&span(0, 5)));
     // Input spans are keyed by name — copied verbatim.
     assert_eq!(q.input_spans.get("xinput"), Some(&span(10, 16)));
     // Old keys must not survive.
     assert!(q.get_name(SsaVar(5)).is_none());
     assert!(q.get_type(SsaVar(5)).is_none());
-    assert!(q.get_span(SsaVar(5)).is_none());
 }
 
 #[test]

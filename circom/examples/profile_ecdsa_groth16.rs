@@ -84,7 +84,7 @@ fn main() {
     );
 
     let start = Instant::now();
-    let mut compiler = R1CSCompiler::<Bn254Fr>::new_prover();
+    let mut compiler = R1CSCompiler::<Bn254Fr>::new();
     compiler.set_artik_memo(artik_memo);
     let mut witness = compiler
         .compile_ir_with_witness(&program, &all_signals)

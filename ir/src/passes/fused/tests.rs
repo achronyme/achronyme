@@ -31,7 +31,6 @@ fn bundle(sink: InterningSink<F>) -> LysisSinkBundle<F> {
         next_var: 0,
         var_names: HashMap::new(),
         var_types: HashMap::new(),
-        var_spans: HashMap::new(),
         input_spans: HashMap::new(),
         slot_catalog: None,
     }

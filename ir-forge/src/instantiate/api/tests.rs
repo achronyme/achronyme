@@ -227,7 +227,6 @@ fn lean_instantiate_extended_skips_name_and_span_maps() {
         .instantiate_extended_lean::<F>(&HashMap::new())
         .expect("instantiate_extended_lean");
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
-    assert!(lean.var_spans.is_empty(), "lean must skip var_spans");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
 
@@ -255,7 +254,6 @@ fn lean_instantiate_with_outputs_extended_skips_name_and_span_maps() {
         .instantiate_with_outputs_extended_lean::<F>(&HashMap::new(), &outputs)
         .expect("instantiate_with_outputs_extended_lean");
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
-    assert!(lean.var_spans.is_empty(), "lean must skip var_spans");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
 }
@@ -274,7 +272,6 @@ fn streaming_sink_with_outputs_path_leaves_metadata_empty() {
         .expect("instantiate_lysis_sink_with_outputs");
     assert!(bundle.var_names.is_empty(), "var_names must be empty");
     assert!(bundle.var_types.is_empty(), "var_types must be empty");
-    assert!(bundle.var_spans.is_empty(), "var_spans must be empty");
     assert!(bundle.input_spans.is_empty(), "input_spans must be empty");
 }
 
@@ -368,10 +365,6 @@ fn streaming_sink_path_leaves_metadata_empty() {
         "streaming sink path must leave var_types empty"
     );
     assert!(
-        bundle.var_spans.is_empty(),
-        "streaming sink path must leave var_spans empty"
-    );
-    assert!(
         bundle.input_spans.is_empty(),
         "streaming sink path must leave input_spans empty"
     );
@@ -400,7 +393,6 @@ fn lean_lysis_materialize_matches_full_instruction_stream() {
     assert_eq!(lean.next_var, full.next_var);
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
-    assert!(lean.var_spans.is_empty(), "lean must skip var_spans");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
 }
 
@@ -425,7 +417,6 @@ fn lean_lysis_materialize_with_outputs_matches_full_instruction_stream() {
     assert_eq!(lean.next_var, full.next_var);
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
-    assert!(lean.var_spans.is_empty(), "lean must skip var_spans");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
 }
 

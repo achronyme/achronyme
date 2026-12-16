@@ -1,5 +1,4 @@
 use super::*;
-use diagnostics::SpanRange;
 use memory::{Bn254Fr, FieldElement};
 
 #[test]
@@ -164,21 +163,6 @@ fn program_display() {
     assert!(output.contains("%1 = Input(\"y\", witness)"));
     assert!(output.contains("%2 = Mul(%0, %1)  ; product"));
 }
-
-#[test]
-fn set_get_span_round_trip() {
-    let mut p: IrProgram = IrProgram::new();
-    let v0 = p.fresh_var();
-    let v1 = p.fresh_var();
-    let span = SpanRange::new(10, 20, 3, 5, 3, 15);
-    assert!(p.get_span(v0).is_none());
-    p.set_span(v0, span.clone());
-    assert_eq!(p.get_span(v0), Some(&span));
-    assert!(p.get_span(v1).is_none());
-}
-
-// `var_spans_survive_dce` moved to `ir/src/passes/dce.rs` — it exercises
-// the DCE pass, which lives in `ir` not `ir-core`.
 
 // Pin the enum's in-memory size so layout changes are intentional, not
 // accidental. The total scales O(post-O1 instruction count) — at

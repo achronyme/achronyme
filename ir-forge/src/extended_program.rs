@@ -1,34 +1,11 @@
 //! `ExtendedIrProgram<F>` — the [`ExtendedInstruction`]-shaped
 //! counterpart to [`IrProgram<F>`].
 //!
-//! Resolves round-7 watchpoint #1 (span placement). The ProveIR
-//! compiler historically pushes `Instruction<F>` into `IrProgram`
-//! and records spans in a side-band `var_spans: HashMap<SsaVar,
-//! SpanRange>`. When migrating the compiler to emit
-//! `ExtendedInstruction<F>` for Lysis, the question was: where do
-//! spans live now? The three options ( notes):
-//!
-//! - **(a) `Plain(Instruction<F>, Span)`** — explicit span per
-//!   entry. Rejected: forces every caller to plumb a span even
-//!   when they don't have one; makes `Plain` awkward as a pure
-//!   pass-through.
-//! - **(b) side-band wrapper** — the existing pattern, lifted to
-//!   an `ExtendedIrProgram<F>` that mirrors `IrProgram<F>`'s
-//!   shape. **Chosen.** Minimal API churn: callers that used
-//!   `push(inst)` now use `push_plain(inst)`; spans are set
-//!   through the same `set_span` they already know.
-//! - **(c) drop and re-derive from Lysis interner's span list**
-//!   — only partially covers the case, because not every
-//!   emission path goes through the interner (e.g., programs
-//!   with `LoopUnroll` inline their body at bytecode-emit time;
-//!   the span lives with the inlined body, not in the interner).
-//!
-//! With (b), the Lysis interner's `SpanList` is still useful — it
-//! handles the N-occurrences-per-dedup'd-node case that a
-//! `HashMap<SsaVar, _>` cannot represent. The interner's span list
-//! is the per-node record; `ExtendedIrProgram.var_spans` is the
-//! per-SSA-var record emitted by the *compiler* before Lysis ever
-//! sees the tree.
+//! The ProveIR compiler emits `ExtendedInstruction<F>` for Lysis and
+//! keeps the same side-band metadata `IrProgram<F>` carries (source
+//! names, types, input-declaration spans). Per-instruction source spans
+//! are not stored here; the Lysis interner's `SpanList` is the per-node
+//! span record.
 //!
 //! [`ExtendedInstruction`]: crate::prove_ir::ExtendedInstruction
 //! [`IrProgram<F>`]: crate::types::IrProgram
@@ -42,7 +19,7 @@ use memory::{Bn254Fr, FieldBackend};
 use crate::extended::ExtendedInstruction;
 
 /// `ExtendedInstruction`-shaped counterpart of [`IrProgram`]. Same
-/// side-band metadata, same `fresh_var` / `set_span` API, but the
+/// side-band metadata, same `fresh_var` / `set_name` API, but the
 /// body is `Vec<ExtendedInstruction<F>>` so `TemplateBody`,
 /// `TemplateCall`, and `LoopUnroll` can appear alongside the
 /// pass-through `Plain(Instruction<F>)` nodes.
@@ -53,7 +30,6 @@ pub struct ExtendedIrProgram<F: FieldBackend = Bn254Fr> {
     pub var_names: HashMap<SsaVar, String>,
     pub var_types: HashMap<SsaVar, IrType>,
     pub input_spans: HashMap<String, SpanRange>,
-    pub var_spans: HashMap<SsaVar, SpanRange>,
 }
 
 impl<F: FieldBackend> Default for ExtendedIrProgram<F> {
@@ -70,7 +46,6 @@ impl<F: FieldBackend> ExtendedIrProgram<F> {
             var_names: HashMap::new(),
             var_types: HashMap::new(),
             input_spans: HashMap::new(),
-            var_spans: HashMap::new(),
         }
     }
 
@@ -109,10 +84,6 @@ impl<F: FieldBackend> ExtendedIrProgram<F> {
         self.var_types.insert(var, ty);
     }
 
-    pub fn set_span(&mut self, var: SsaVar, span: SpanRange) {
-        self.var_spans.insert(var, span);
-    }
-
     pub fn set_input_span(&mut self, name: String, span: SpanRange) {
         self.input_spans.insert(name, span);
     }
@@ -123,10 +94,6 @@ impl<F: FieldBackend> ExtendedIrProgram<F> {
 
     pub fn get_type(&self, var: SsaVar) -> Option<IrType> {
         self.var_types.get(&var).copied()
-    }
-
-    pub fn get_span(&self, var: SsaVar) -> Option<&SpanRange> {
-        self.var_spans.get(&var)
     }
 
     /// `true` when every body entry is `Plain` — i.e., no Lysis-
@@ -151,7 +118,6 @@ impl<F: FieldBackend> ExtendedIrProgram<F> {
             var_names: self.var_names,
             var_types: self.var_types,
             input_spans: self.input_spans,
-            var_spans: self.var_spans,
         };
         for node in self.body {
             match node {
@@ -165,7 +131,7 @@ impl<F: FieldBackend> ExtendedIrProgram<F> {
 
 /// Migration helper: wrap an existing `IrProgram<F>` as an
 /// `ExtendedIrProgram<F>` by mapping every instruction to
-/// `Plain`. Side-band metadata (spans, names, types) moves over
+/// `Plain`. Side-band metadata (input spans, names, types) moves over
 /// unchanged.
 impl<F: FieldBackend> From<IrProgram<F>> for ExtendedIrProgram<F> {
     fn from(p: IrProgram<F>) -> Self {
@@ -180,7 +146,6 @@ impl<F: FieldBackend> From<IrProgram<F>> for ExtendedIrProgram<F> {
             var_names: p.var_names,
             var_types: p.var_types,
             input_spans: p.input_spans,
-            var_spans: p.var_spans,
         }
     }
 }
@@ -194,10 +159,6 @@ mod tests {
 
     fn fe(n: u64) -> FieldElement<Bn254Fr> {
         FieldElement::from_canonical([n, 0, 0, 0])
-    }
-
-    fn span(a: usize, b: usize) -> SpanRange {
-        SpanRange::new(a, b, 1, a + 1, 1, b + 1)
     }
 
     #[test]
@@ -226,15 +187,6 @@ mod tests {
     }
 
     #[test]
-    fn span_storage_matches_ir_program_api() {
-        let mut p = ExtendedIrProgram::<Bn254Fr>::new();
-        let v = p.fresh_var();
-        p.set_span(v, span(10, 20));
-        assert_eq!(p.get_span(v).cloned(), Some(span(10, 20)));
-        assert_eq!(p.get_span(SsaVar(99)), None);
-    }
-
-    #[test]
     fn is_fully_plain_detects_lysis_variants() {
         let mut p = ExtendedIrProgram::<Bn254Fr>::new();
         p.push_plain(Instruction::Const {
@@ -255,14 +207,12 @@ mod tests {
     fn try_into_ir_program_round_trips_when_plain() {
         let mut p = ExtendedIrProgram::<Bn254Fr>::new();
         let v0 = p.fresh_var();
-        p.set_span(v0, span(0, 5));
         p.push_plain(Instruction::Const {
             result: v0,
             value: fe(7),
         });
         let ir = p.try_into_ir_program().expect("all plain");
         assert_eq!(ir.instructions.len(), 1);
-        assert_eq!(ir.var_spans.get(&v0).cloned(), Some(span(0, 5)));
         assert_eq!(ir.next_var, 1);
     }
 
@@ -283,7 +233,6 @@ mod tests {
         let mut ir = IrProgram::<Bn254Fr>::new();
         let v = ir.fresh_var();
         ir.set_name(v, "x".into());
-        ir.set_span(v, span(3, 8));
         ir.push(Instruction::Const {
             result: v,
             value: fe(42),
@@ -291,7 +240,6 @@ mod tests {
         let ext: ExtendedIrProgram<Bn254Fr> = ir.into();
         assert_eq!(ext.body.len(), 1);
         assert_eq!(ext.get_name(v), Some("x"));
-        assert_eq!(ext.get_span(v).cloned(), Some(span(3, 8)));
         assert!(ext.is_fully_plain());
     }
 

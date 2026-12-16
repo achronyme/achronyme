@@ -224,13 +224,8 @@ fn run_lean_spec_check(script: &str, expected_cases: usize) {
 fn compile_prog<F: FieldBackend + PoseidonParamsProvider>(
     prog: &IrProgram<F>,
     proven: HashSet<SsaVar>,
-    direct_mul: bool,
 ) -> R1CSCompiler<F> {
-    let mut compiler = if direct_mul {
-        R1CSCompiler::<F>::new_direct_linear_mul()
-    } else {
-        R1CSCompiler::<F>::new()
-    };
+    let mut compiler = R1CSCompiler::<F>::new();
     compiler.prime_id = F::PRIME_ID;
     compiler.set_proven_boolean(proven);
     compiler.compile_ir(prog).expect("compile_ir failed");
@@ -266,7 +261,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             lhs: a,
             rhs: b,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let diff = lc_var::<F>(1) - lc_var::<F>(2);
         let expected = vec![
             Constraint::new(diff.clone(), lc_var::<F>(3), lc_one::<F>() - lc_var::<F>(4)),
@@ -292,7 +287,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             lhs: a,
             rhs: b,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let diff = lc_var::<F>(1) - lc_var::<F>(2);
         append_case(
             lean_script,
@@ -302,7 +297,8 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
         cases += 1;
     }
 
-    // 3. Mux (direct_linear_mul, enforceBool = 1 and enforceBool = 0)
+    // 3-4. Mux (materialized path: diff is 2 terms -> diffMatVar = 4, selVar = 5),
+    // enforceBool = 1 and enforceBool = 0
     for (enforce, suffix) in [(true, "enforced"), (false, "proven")] {
         let mut p = IrProgram::<F>::new();
         let cond = push_witness(&mut p, "cond");
@@ -319,49 +315,31 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
         if !enforce {
             proven.insert(cond);
         }
-        let c = compile_prog(&p, proven, true);
+        let c = compile_prog(&p, proven);
         let mut expected = Vec::new();
         if enforce {
             expected.push(bool_constraint(lc_var::<F>(1)));
         }
-        expected.push(Constraint::new(
-            lc_var::<F>(1),
+        expected.push(eq_constraint(
             lc_var::<F>(2) - lc_var::<F>(3),
             lc_var::<F>(4),
         ));
+        expected.push(Constraint::new(
+            lc_var::<F>(1),
+            lc_var::<F>(4),
+            lc_var::<F>(5),
+        ));
         assert_system_canon_eq(
-            &format!("{tag}_mux_direct_{suffix}"),
+            &format!("{tag}_mux_mat_diff_{suffix}"),
             c.cs.constraints(),
             &expected,
         );
         append_case(
             lean_script,
             &format!(
-                "CASE {tag}_mux_direct_{suffix} mux {} 4 | 1:1 | 2:1 | 3:1",
+                "CASE {tag}_mux_mat_diff_{suffix} mux_mat {} 0 4 5 | 1:1 | 2:1 | 3:1",
                 u8::from(enforce)
             ),
-            c.cs.constraints(),
-        );
-        cases += 1;
-    }
-
-    // 4. Mux (materialized default path: diff is 2 terms -> diffMatVar = 4, selVar = 5)
-    {
-        let mut p = IrProgram::<F>::new();
-        let cond = push_witness(&mut p, "cond");
-        let t = push_witness(&mut p, "t");
-        let f = push_witness(&mut p, "f");
-        let out = p.fresh_var();
-        p.push(Instruction::Mux {
-            result: out,
-            cond,
-            if_true: t,
-            if_false: f,
-        });
-        let c = compile_prog(&p, HashSet::new(), false);
-        append_case(
-            lean_script,
-            &format!("CASE {tag}_mux_mat_diff mux_mat 1 0 4 5 | 1:1 | 2:1 | 3:1"),
             c.cs.constraints(),
         );
         cases += 1;
@@ -387,7 +365,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             if_true: t,
             if_false: f,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         append_case(
             lean_script,
             &format!("CASE {tag}_mux_mat_both mux_mat 1 5 6 7 | 1:1 2:1 | 3:1 | 4:1"),
@@ -406,7 +384,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             operand: x,
             bits: bits as u32,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let bit_vars: Vec<usize> = (2..2 + bits).collect();
         let expected = range_check_spec(lc_var::<F>(1), &bit_vars);
         assert_system_canon_eq(
@@ -438,7 +416,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             operand: x,
             num_bits: n as u32,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let bit_vars: Vec<usize> = (2..2 + n).collect();
         append_case(
             lean_script,
@@ -471,7 +449,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             operand: sum,
             num_bits: n as u32,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let bit_vars: Vec<usize> = (4..4 + n).collect();
         append_case(
             lean_script,
@@ -496,7 +474,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             rhs: b,
             bitwidth: n as u32,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let low_bits: Vec<usize> = (4..4 + n).collect();
         let top_bit = 4 + n;
         append_case(
@@ -523,7 +501,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             rhs: b,
             bitwidth: n as u32,
         });
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let low_bits: Vec<usize> = (4..4 + n).collect();
         let top_bit = 4 + n;
         append_case(
@@ -559,7 +537,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
                 max_bits: m as u32,
             });
         }
-        let c = compile_prog(&p, HashSet::new(), false);
+        let c = compile_prog(&p, HashSet::new());
         let q_bits: Vec<usize> = (6..6 + m).collect();
         let r_bits: Vec<usize> = (6 + m..6 + 2 * m).collect();
         let d_src = 6 + 2 * m;
@@ -592,7 +570,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             if !enforce {
                 proven.insert(x);
             }
-            let c = compile_prog(&p, proven, false);
+            let c = compile_prog(&p, proven);
             append_case(
                 lean_script,
                 &format!("CASE {tag}_not_{suffix} not {} | 1:1", u8::from(enforce)),
@@ -616,7 +594,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
                 proven.insert(a);
                 proven.insert(b);
             }
-            let c = compile_prog(&p, proven, false);
+            let c = compile_prog(&p, proven);
             append_case(
                 lean_script,
                 &format!(
@@ -644,7 +622,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
                 proven.insert(a);
                 proven.insert(b);
             }
-            let c = compile_prog(&p, proven, false);
+            let c = compile_prog(&p, proven);
             append_case(
                 lean_script,
                 &format!(
@@ -670,7 +648,7 @@ fn collect_and_validate_field_cases<F: PrimeDecimal>(lean_script: &mut String) -
             if !enforce {
                 proven.insert(x);
             }
-            let c = compile_prog(&p, proven, false);
+            let c = compile_prog(&p, proven);
             append_case(
                 lean_script,
                 &format!(
@@ -693,7 +671,7 @@ fn translation_validation_all_core_gadgets_across_prime_fields() {
     total_cases += collect_and_validate_field_cases::<Bn254Fr>(&mut lean_script);
     total_cases += collect_and_validate_field_cases::<Bls12_381Fr>(&mut lean_script);
     total_cases += collect_and_validate_field_cases::<GoldilocksFr>(&mut lean_script);
-    assert_eq!(total_cases, 69, "23 gadget cases × 3 prime fields");
+    assert_eq!(total_cases, 66, "22 gadget cases × 3 prime fields");
     run_lean_spec_check(&lean_script, total_cases);
 }
 
@@ -722,7 +700,7 @@ fn lean_spec_check_rejects_tampered_constraint() {
         lhs: a,
         rhs: b,
     });
-    let c = compile_prog(&p, HashSet::new(), false);
+    let c = compile_prog(&p, HashSet::new());
     let diff = lc_var::<Bn254Fr>(1) - lc_var::<Bn254Fr>(2);
     let mut script = format!("PRIME {BN254_P_DEC}\n");
     append_case(
@@ -882,25 +860,32 @@ fn gadget_witness_uniqueness_and_o1_pipeline_preservation() {
             ("r_out".to_string(), FieldElement::from_u64(10)),
         ]);
 
-        // Test both standard O1 and IncrementalCollapse + O1 finalize + compact_referenced
+        // Test both standard O1 and IncrementalCollapse + O1 finalize + compact_referenced.
+        // The incremental leg drives `IncrementalCollapse` directly over the emitted rows
+        // and reconstructs through the composed collapse∘finalize map.
         for incremental in [false, true] {
-            let mut c = if incremental {
-                R1CSCompiler::<Bn254Fr>::new_incremental()
-            } else {
-                R1CSCompiler::<Bn254Fr>::new()
-            };
+            let mut c = R1CSCompiler::<Bn254Fr>::new();
             let mut w = c.compile_ir_with_witness(&p, &inputs).unwrap();
-            c.optimize_r1cs();
-            if let Some(subs) = &c.substitution_map {
-                for (var_idx, lc) in subs {
-                    w[*var_idx] = lc.evaluate(&w).unwrap();
+            let optimized = if incremental {
+                let (finalized, composed) = zkc::test_support::collapse_and_finalize(&c.cs);
+                assert!(!composed.is_empty(), "collapse + finalize made no progress");
+                zkc::test_support::apply_substitution_map(&composed, &mut w);
+                finalized
+            } else {
+                c.optimize_r1cs();
+                if let Some(subs) = &c.substitution_map {
+                    for (var_idx, lc) in subs {
+                        w[*var_idx] = lc.evaluate(&w).unwrap();
+                    }
                 }
-            }
-            c.cs.verify(&w)
+                c.cs.clone()
+            };
+            optimized
+                .verify(&w)
                 .expect("post-O1 witness must satisfy optimized system");
 
             // Wire compaction preserves public inputs 1..=num_pub_inputs and satisfaction
-            let (compacted, gather) = c.cs.compact_referenced();
+            let (compacted, gather) = optimized.compact_referenced();
             let gathered: Vec<FieldElement<Bn254Fr>> = gather.iter().map(|&old| w[old]).collect();
             compacted
                 .verify(&gathered)

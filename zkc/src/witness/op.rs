@@ -7,8 +7,8 @@ use memory::{Bn254Fr, FieldBackend};
 // WitnessOp — compact 40-byte witness-replay operation
 // ============================================================================
 
-/// Boxed payload for multi-term `Multiply` (used under `direct_linear_mul` or
-/// `divide_lcs` when operands are not single variables).
+/// Boxed payload for multi-term `Multiply` (used by `divide_lcs` and deferred
+/// products when operands are not single variables).
 #[derive(Debug, Clone)]
 pub struct MultiplyOp<F: FieldBackend = Bn254Fr> {
     pub target: Variable,

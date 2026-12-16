@@ -21,7 +21,6 @@ lysis = { path = "../lysis" }
 lysis-types = { path = "../lysis-types" }
 ir-core = { path = "../ir-core" }
 ir-forge = { path = "../ir-forge" }
-serde = { version = "1", features = ["derive"] }
 smallvec = "1"
 rustc-hash = "2"
 

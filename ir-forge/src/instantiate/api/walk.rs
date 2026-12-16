@@ -153,6 +153,5 @@ pub(super) fn assemble_extended<F: FieldBackend>(
         var_names: metadata.var_names,
         var_types: metadata.var_types,
         input_spans: metadata.input_spans,
-        var_spans: metadata.var_spans,
     }
 }
