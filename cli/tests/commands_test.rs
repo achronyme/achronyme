@@ -308,6 +308,62 @@ fn disassemble_multi_circuit_file() {
     assert!(result.is_ok(), "disassemble failed: {:?}", result.err());
 }
 
+/// `ach --prime <p> disassemble` lowers circuits over the selected
+/// field: `0 - 1` folds to that field's `p - 1`.
+#[test]
+fn cli_disassemble_circuit_honours_prime() {
+    let src = write_temp_source("circuit c(out: Public) { assert_eq(0p0 - 0p1, out) }\n");
+    let disassemble = |prime: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ach"));
+        cmd.arg("--no-config");
+        if let Some(prime) = prime {
+            cmd.args(["--prime", prime]);
+        }
+        let output = cmd
+            .arg("disassemble")
+            .arg(src.path())
+            .output()
+            .expect("run ach");
+        assert!(
+            output.status.success(),
+            "{prime:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    const BN254: &str =
+        "Const(21888242871839275222246405745257275088548364400416034343698204186575808495616)";
+    const BLS12_381: &str =
+        "Const(52435875175126190479447740508185965837690552500527637822603658699938581184512)";
+    const GOLDILOCKS: &str = "Const(18446744069414584320)";
+
+    // Default and explicit BN254 are identical.
+    let default = disassemble(None);
+    assert!(default.contains(BN254), "{default}");
+    assert_eq!(default, disassemble(Some("bn254")));
+
+    let bls = disassemble(Some("bls12-381"));
+    assert!(bls.contains(BLS12_381), "{bls}");
+
+    let goldilocks = disassemble(Some("goldilocks"));
+    assert!(goldilocks.contains(GOLDILOCKS), "{goldilocks}");
+}
+
+#[test]
+fn disassemble_circuit_with_each_supported_prime() {
+    let src = write_temp_source("circuit c(out: Public) { assert_eq(0p0 - 0p1, out) }\n");
+    for prime in [PrimeId::Bn254, PrimeId::Bls12_381, PrimeId::Goldilocks] {
+        let result = cli::commands::disassemble::disassemble_file_with_options(
+            src.path().to_str().unwrap(),
+            EF,
+            prime,
+            &[],
+        );
+        assert!(result.is_ok(), "{prime}: {:?}", result.err());
+    }
+}
+
 #[test]
 fn disassemble_invalid_source_returns_error() {
     let src = write_temp_source("let = ???");

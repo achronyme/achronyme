@@ -7,7 +7,6 @@
 pub mod conv;
 #[cfg(feature = "io")]
 pub mod io;
-#[cfg(feature = "io")]
 pub mod string_ext;
 
 use akron::module::NativeModule;
@@ -19,6 +18,7 @@ use akron::specs::NativeMeta;
 /// Both compiler (`with_extra_natives`) and VM (`register_module`) must
 /// use the same order.
 pub fn std_modules() -> Vec<Box<dyn NativeModule>> {
+    #[cfg_attr(not(feature = "io"), allow(unused_mut))]
     let mut modules: Vec<Box<dyn NativeModule>> = vec![
         Box::new(conv::ConvModule),
         Box::new(string_ext::StringExtModule),
