@@ -211,14 +211,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     ) -> Result<String, ProveIrError> {
         if let Expr::Ident { name, .. } = expr {
             match self.env.get(name.as_str()) {
-                Some(CompEnvValue::Array(elems)) => {
-                    // Mark element names as captured (only if they ARE captures
-                    // from the outer scope, not declared inputs within the circuit).
-                    for elem in elems.clone() {
-                        if self.capture_elements.contains(&elem) {
-                            self.captured_names.insert(elem);
-                        }
-                    }
+                Some(CompEnvValue::Array(_)) => {
+                    self.mark_array_elements_captured(name);
                     return Ok(self.array_ssa_name(name));
                 }
                 Some(CompEnvValue::Capture(_)) => {
@@ -233,6 +227,23 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         })
     }
 
+    /// Record every element of the array `name` as captured, when the
+    /// array comes from the outer scope. A whole-array operation
+    /// (`arr[i]` with a non-literal index, `arr.len()`, `for x in arr`,
+    /// `merkle_verify`) addresses the array by name, and the instantiator
+    /// only rebuilds a captured array whose elements were all captured.
+    /// Elements of arrays declared in the circuit (including inputs that
+    /// override a capture) are not in `capture_elements` and are skipped.
+    pub(super) fn mark_array_elements_captured(&mut self, name: &str) {
+        if let Some(CompEnvValue::Array(elems)) = self.env.get(name) {
+            for elem in elems {
+                if self.capture_elements.contains(elem) {
+                    self.captured_names.insert(elem.clone());
+                }
+            }
+        }
+    }
+
     /// Compile `len(expr)` or `expr.len()` — resolve to ArrayLen.
     pub(super) fn compile_len_call(
         &mut self,
@@ -244,6 +255,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 self.env.get(name.as_str()),
                 Some(CompEnvValue::Array(_)) | Some(CompEnvValue::Capture(_))
             ) {
+                self.mark_array_elements_captured(name);
                 return Ok(CircuitExpr::ArrayLen(self.array_ssa_name(name)));
             }
         }

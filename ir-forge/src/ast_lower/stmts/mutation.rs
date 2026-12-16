@@ -109,6 +109,16 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         })?;
 
+        // A `mut` array is only written by element: there is no array
+        // value on the right-hand side to rebind the whole name to.
+        if matches!(self.env.get(&name), Some(CompEnvValue::Array(_))) {
+            return Err(ProveIrError::TypeMismatch {
+                expected: "scalar".into(),
+                got: "array".into(),
+                span: to_span(span),
+            });
+        }
+
         // Increment version (checked to avoid panic on theoretical overflow)
         let new_version =
             version
@@ -200,6 +210,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             )?;
         }
 
+        // Written in place under the array's current emitted name. Inside
+        // an `if` / `else` branch that name is the branch's private copy
+        // (see `compile_if_expr`), so the write stays invisible to the
+        // other branch and is merged by condition after the `if`.
         self.body.push(CircuitNode::LetIndexed {
             array: self.array_ssa_name(&array_name),
             index: compiled_index,

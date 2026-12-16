@@ -179,18 +179,32 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // Classify captures
         let captures = crate::capture::classify_captures(&compiler.captured_names, &compiler.body);
 
-        // Build capture_arrays: arrays from outer scope whose elements were captured
+        // Build capture_arrays: arrays from outer scope whose elements were
+        // all captured. The instantiator rebuilds each listed array from
+        // its element captures, so an array read only through constant
+        // indices (`arr[1]`) — which captures just those elements — is
+        // not listed; its elements resolve as plain scalar captures.
+        // Whole-array operations capture every element (see
+        // `mark_array_elements_captured`). `values` is a hash map: walk
+        // it in name order so the serialized ProveIR is deterministic.
+        let mut outer_arrays: Vec<(&String, usize)> = outer_scope
+            .values
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                OuterScopeEntry::Array(n) => Some((name, *n)),
+                _ => None,
+            })
+            .collect();
+        outer_arrays.sort();
         let mut capture_arrays = Vec::new();
-        for (name, entry) in &outer_scope.values {
-            if let OuterScopeEntry::Array(n) = entry {
-                let has_captured =
-                    (0..*n).any(|i| compiler.captured_names.contains(&format!("{name}_{i}")));
-                if has_captured {
-                    capture_arrays.push(CaptureArrayDef {
-                        name: name.clone(),
-                        size: *n,
-                    });
-                }
+        for (name, n) in outer_arrays {
+            let all_captured =
+                n > 0 && (0..n).all(|i| compiler.captured_names.contains(&format!("{name}_{i}")));
+            if all_captured {
+                capture_arrays.push(CaptureArrayDef {
+                    name: name.clone(),
+                    size: n,
+                });
             }
         }
 

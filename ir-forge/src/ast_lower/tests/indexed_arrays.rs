@@ -43,19 +43,21 @@ fn indexed_assignment_in_loop() {
          assert_eq(arr[2], out)",
     )
     .unwrap();
-    // For node body should contain LetIndexed
-    let for_node = ir
+    // A loop that writes an outer `mut` array is unrolled at lower time
+    // (one in-place write per iteration); a rolled `For` would reach the
+    // instantiator as a symbolic write, which constrains the slot
+    // instead of rebinding it.
+    assert!(
+        !ir.body.iter().any(|n| matches!(n, CircuitNode::For { .. })),
+        "loop must be unrolled: {:#?}",
+        ir.body
+    );
+    let writes = ir
         .body
         .iter()
-        .find(|n| matches!(n, CircuitNode::For { .. }));
-    assert!(for_node.is_some(), "expected For node");
-    if let CircuitNode::For { body, .. } = for_node.unwrap() {
-        assert!(
-            body.iter()
-                .any(|n| matches!(n, CircuitNode::LetIndexed { array, .. } if array == "arr")),
-            "expected LetIndexed inside for loop body, got: {body:#?}"
-        );
-    }
+        .filter(|n| matches!(n, CircuitNode::LetIndexed { array, .. } if array == "arr"))
+        .count();
+    assert_eq!(writes, 3, "{:#?}", ir.body);
 }
 
 #[test]

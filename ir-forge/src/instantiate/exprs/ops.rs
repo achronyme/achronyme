@@ -286,6 +286,24 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         if_false: &CircuitExpr,
     ) -> Result<SsaVar, ProveIrError> {
         let c = self.emit_expr(cond)?;
+        // A constant condition selects its operand outright. This is the
+        // value-level counterpart of `CircuitNode::If`, which emits only
+        // the taken branch for such a condition (`else` for zero, `then`
+        // for anything else): the operand of the untaken side may name
+        // bindings that were never emitted, so it must not be evaluated.
+        // A constant outside {0, 1} is not a valid condition; the boolean
+        // check on it can never hold, which makes the circuit
+        // unsatisfiable instead of letting the mux arithmetic pick
+        // `f + c * (t - f)`.
+        if let Some(cv) = self.const_value_of(c) {
+            if cv.is_zero() {
+                return self.emit_expr(if_false);
+            }
+            if cv != FieldElement::<F>::one() {
+                self.enforce_bool(c);
+            }
+            return self.emit_expr(if_true);
+        }
         let t = self.emit_expr(if_true)?;
         let f = self.emit_expr(if_false)?;
         let v = self.fresh_var();

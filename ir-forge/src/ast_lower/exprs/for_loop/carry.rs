@@ -18,10 +18,14 @@ use achronyme_parser::ast::{Block, ElseBranch, Expr, ForIterable, Stmt};
 //     nested block (`{ let acc = 10 }; acc = acc + 1`) or declared *after*
 //     an assignment (`acc = acc + 1; let acc = 10`) never masks a write
 //     to the outer binding.
-//   - An assignment whose target is an identifier `name` where
-//     (a) `name != loop_var`, (b) `name` is in the outer `ssa_versions`
-//     map (declared with `mut` outside), and (c) `name` is not currently
-//     shadowed, is recorded as a carry.
+//   - An assignment whose target is an identifier `name` — or an
+//     element `name[..]` of it — where (a) `name != loop_var`, (b) `name`
+//     is in the outer `ssa_versions` map (declared with `mut` outside),
+//     and (c) `name` is not currently shadowed, is recorded as a carry.
+//     Element writes count because a loop body is lowered once on the
+//     rolled path: `arr[i] = v` would then reach the instantiator as a
+//     symbolic indexed effect, which wires the slot to `v` with an
+//     equality constraint instead of rebinding it.
 //   - Function bodies (`FnDecl`, `FnExpr`) are skipped because `scoped_fn`
 //     isolates caller `mut` state during inlining, so a callee cannot
 //     mutate an enclosing loop's `mut` variable.
@@ -42,6 +46,44 @@ pub(super) fn body_writes_to_outer_mut_var(
     let mut out: BTreeSet<String> = BTreeSet::new();
     walk_block_writes(body, ssa_versions, loop_var, &mut shadowed, &mut out);
     out.into_iter().collect()
+}
+
+/// No loop variable: identifiers are never empty, so nothing is excluded.
+const NO_LOOP_VAR: &str = "";
+
+/// Sorted names of the outer `mut` variables `block` assigns, whole
+/// (`x = ..`) or by element (`x[..] = ..`). Same walk as
+/// [`body_writes_to_outer_mut_var`], for a block that is not a loop body.
+pub(in crate::ast_lower) fn block_writes_to_outer_mut_var(
+    block: &Block,
+    ssa_versions: &HashMap<String, u32>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    walk_block_writes(
+        block,
+        ssa_versions,
+        NO_LOOP_VAR,
+        &mut HashSet::new(),
+        &mut out,
+    );
+    out
+}
+
+/// [`block_writes_to_outer_mut_var`] for a bare expression (an
+/// `else if` arm).
+pub(in crate::ast_lower) fn expr_writes_to_outer_mut_var(
+    expr: &Expr,
+    ssa_versions: &HashMap<String, u32>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    walk_expr_writes(
+        expr,
+        ssa_versions,
+        NO_LOOP_VAR,
+        &mut HashSet::new(),
+        &mut out,
+    );
+    out
 }
 
 pub(super) fn format_carry_list(carries: &[String]) -> String {
@@ -81,24 +123,31 @@ fn walk_stmt_writes(
                 added.push(name.clone());
             }
         }
-        // Indexed assignments (`arr[i] = ...`) are handled by a separate
-        // lowering path (`compile_indexed_assignment`) that emits
-        // `LetIndexed`, not SSA-versioned `Let`. They don't share the
-        // per-iter SSA-rebind shape, so they are intentionally not
-        // treated as carries here. Still walk `value` (and non-identifier
-        // targets) in case a nested block expression writes an outer `mut`.
         Stmt::Assignment { target, value, .. } => {
             walk_expr_writes(value, ssa_versions, loop_var, shadowed, out);
-            match target {
-                Expr::Ident { name, .. } => {
-                    if name != loop_var
-                        && ssa_versions.contains_key(name)
-                        && !shadowed.contains(name)
-                    {
-                        out.insert(name.clone());
+            // `x = ...` writes `x`; `arr[i] = ...` writes `arr` (and its
+            // index may itself hold a block expression that writes).
+            let written = match target {
+                Expr::Ident { name, .. } => Some(name),
+                Expr::Index { object, index, .. } => {
+                    walk_expr_writes(index, ssa_versions, loop_var, shadowed, out);
+                    match object.as_ref() {
+                        Expr::Ident { name, .. } => Some(name),
+                        other => {
+                            walk_expr_writes(other, ssa_versions, loop_var, shadowed, out);
+                            None
+                        }
                     }
                 }
-                other => walk_expr_writes(other, ssa_versions, loop_var, shadowed, out),
+                other => {
+                    walk_expr_writes(other, ssa_versions, loop_var, shadowed, out);
+                    None
+                }
+            };
+            if let Some(name) = written {
+                if name != loop_var && ssa_versions.contains_key(name) && !shadowed.contains(name) {
+                    out.insert(name.clone());
+                }
             }
         }
         Stmt::Expr(e) => walk_expr_writes(e, ssa_versions, loop_var, shadowed, out),

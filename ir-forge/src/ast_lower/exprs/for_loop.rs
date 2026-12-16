@@ -15,7 +15,7 @@ use achronyme_parser::ast::*;
 use diagnostics::SpanRange;
 use memory::FieldBackend;
 
-mod carry;
+pub(in crate::ast_lower) mod carry;
 
 use super::super::helpers::to_span;
 use super::super::{CompEnvValue, ProveIrCompiler};
@@ -97,6 +97,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // Must be an array identifier
                 if let Expr::Ident { name, .. } = expr.as_ref() {
                     if matches!(self.env.get(name.as_str()), Some(CompEnvValue::Array(_))) {
+                        self.mark_array_elements_captured(name);
                         ForRange::Array(self.array_ssa_name(name))
                     } else if matches!(self.env.get(name.as_str()), Some(CompEnvValue::Capture(_)))
                     {
