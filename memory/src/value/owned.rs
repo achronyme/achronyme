@@ -6,6 +6,7 @@ use super::{Value, TAG_FUNCTION, TAG_SHIFT};
 pub(super) const TASK_MARKER: u64 = 1u64 << 59;
 pub(super) const RESOURCE_MARKER: u64 = 1u64 << 58;
 const RESOURCE_KIND_SHIFT: u32 = 56;
+pub(super) const RESOURCE_KIND_SHIFT_BITS: u32 = RESOURCE_KIND_SHIFT;
 pub(super) const RESOURCE_KIND_MASK: u64 = 0b11u64 << RESOURCE_KIND_SHIFT;
 
 /// Opaque host-resource class encoded without exposing a forgeable integer
@@ -14,18 +15,16 @@ pub(super) const RESOURCE_KIND_MASK: u64 = 0b11u64 << RESOURCE_KIND_SHIFT;
 #[repr(u8)]
 pub enum ValueResourceKind {
     File = 0,
-    Listener = 1,
-    Connection = 2,
+    // Encodings 1 and 2 are retired (former TCP listener/connection kinds).
     Channel = 3,
 }
 
 impl ValueResourceKind {
-    fn from_byte(value: u8) -> Self {
+    pub(super) fn from_byte(value: u8) -> Option<Self> {
         match value {
-            0 => Self::File,
-            1 => Self::Listener,
-            2 => Self::Connection,
-            _ => Self::Channel,
+            0 => Some(Self::File),
+            3 => Some(Self::Channel),
+            _ => None,
         }
     }
 }
@@ -66,12 +65,13 @@ impl Value {
 
     #[inline]
     pub fn as_resource_handle(&self) -> Option<(ValueResourceKind, u32)> {
-        self.is_resource().then(|| {
-            let kind = ((self.0 & RESOURCE_KIND_MASK) >> RESOURCE_KIND_SHIFT) as u8;
-            (
-                ValueResourceKind::from_byte(kind),
-                (self.0 & u32::MAX as u64) as u32,
-            )
-        })
+        if !self.is_resource() {
+            return None;
+        }
+        let kind = ((self.0 & RESOURCE_KIND_MASK) >> RESOURCE_KIND_SHIFT) as u8;
+        Some((
+            ValueResourceKind::from_byte(kind)?,
+            (self.0 & u32::MAX as u64) as u32,
+        ))
     }
 }

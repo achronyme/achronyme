@@ -69,10 +69,6 @@ impl CancellationPolicy {
 pub enum ResourceKind {
     /// Open file.
     File,
-    /// Network listener.
-    Listener,
-    /// Network connection.
-    Connection,
     /// Bounded in-memory channel.
     Channel,
     /// Scope-bound task handle.
@@ -80,12 +76,11 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
-    /// Stable artifact encoding.
+    /// Stable artifact encoding. Bytes 1 and 2 are retired (former TCP
+    /// listener/connection kinds) and never reassigned.
     pub const fn to_byte(self) -> u8 {
         match self {
             Self::File => 0,
-            Self::Listener => 1,
-            Self::Connection => 2,
             Self::Channel => 3,
             Self::Task => 4,
         }
@@ -95,8 +90,6 @@ impl ResourceKind {
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::File),
-            1 => Some(Self::Listener),
-            2 => Some(Self::Connection),
             3 => Some(Self::Channel),
             4 => Some(Self::Task),
             _ => None,
@@ -116,8 +109,7 @@ pub enum ResourceEffect {
     Consumes(ResourceKind),
     /// Temporarily borrows an owned resource for one suspending operation.
     Borrows(ResourceKind),
-    /// Creates one resource while temporarily borrowing another, as with
-    /// accepting a connection from a listener.
+    /// Creates one resource while temporarily borrowing another.
     CreatesAndBorrows {
         /// Resource returned by the operation.
         created: ResourceKind,

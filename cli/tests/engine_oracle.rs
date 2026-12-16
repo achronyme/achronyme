@@ -11,8 +11,6 @@ mod concurrency;
 #[derive(Clone, Copy, Default)]
 struct OracleGrants<'a> {
     file_root: Option<&'a Path>,
-    connect: Option<std::net::SocketAddr>,
-    listen: Option<std::net::SocketAddr>,
 }
 
 fn workspace_path(relative: &str) -> PathBuf {
@@ -31,12 +29,6 @@ fn run_program(path: &Path, stdin: &str, engine: Option<&str>, grants: OracleGra
             .arg(root)
             .arg("--allow-write")
             .arg(root);
-    }
-    if let Some(address) = grants.connect {
-        command.arg("--allow-connect").arg(address.to_string());
-    }
-    if let Some(address) = grants.listen {
-        command.arg("--allow-listen").arg(address.to_string());
     }
     command.arg("run").arg(path);
     if let Some(engine) = engine {
@@ -65,12 +57,6 @@ fn run_native(path: &Path, stdin: &str, grants: OracleGrants<'_>) -> Output {
         command
             .env("AKRON_ALLOW_READ", &grant)
             .env("AKRON_ALLOW_WRITE", &grant);
-    }
-    if let Some(address) = grants.connect {
-        command.env("AKRON_ALLOW_CONNECT", address.to_string());
-    }
-    if let Some(address) = grants.listen {
-        command.env("AKRON_ALLOW_LISTEN", address.to_string());
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -101,7 +87,6 @@ fn assert_source_bytecode_parity_with_file_grants(
         stdin,
         OracleGrants {
             file_root: Some(root),
-            ..OracleGrants::default()
         },
     )
 }

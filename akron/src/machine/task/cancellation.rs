@@ -125,7 +125,6 @@ impl VM {
                 terminal = true;
             }
         }
-        self.network_reactor.wake();
         self.timer_reactor.wake();
         self.channel_hub.cancel_requested();
         if terminal {
@@ -171,7 +170,6 @@ impl VM {
             self.task_scheduler.ready.push_back(id);
         }
         if pending {
-            self.network_reactor.wake();
             self.timer_reactor.wake();
             let _ = self.poll_pending_task(id, false)?;
         }

@@ -5,7 +5,7 @@ surface. The CLI integration suite compiles and executes every example.
 
 ## In-memory examples
 
-These examples need no file or network authority:
+These examples need no file authority:
 
 ```text
 ach --no-config run examples/concurrency/structured_tasks.ach
@@ -38,20 +38,3 @@ printf '%s\n' "$PWD/tmp/example.txt" | \
 
 The program creates, writes, closes, reopens, reads, and closes an owned file.
 Both grants are exact canonical roots; no ambient filesystem access is used.
-
-## Owned TCP echo
-
-Choose one unused numeric loopback address, grant that exact address, and pass
-it on standard input:
-
-```text
-printf '%s\n' '127.0.0.1:9000' | \
-  ach --no-config \
-  --allow-connect 127.0.0.1:9000 \
-  --allow-listen 127.0.0.1:9000 \
-  run examples/concurrency/tcp_echo.ach
-```
-
-The server and client are children of one lexical scope. Their connection and
-listener resources are consumed explicitly, with lexical cleanup as the
-failure fallback.

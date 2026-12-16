@@ -320,7 +320,6 @@ version = "0.1.0"
 
 [vm]
 allow_read = ["data"]
-allow_connect = ["127.0.0.1:443"]
 max_tasks = 32
 max_resources = 16
 max_task_scopes = 8
@@ -337,7 +336,6 @@ blocking_queue_capacity = 8
         let config = resolve_config(&CliOverrides::default(), Some(&toml), Some(tmp.path()));
 
         assert_eq!(config.allow_read, vec![data]);
-        assert_eq!(config.allow_connect, vec!["127.0.0.1:443"]);
         assert_eq!(config.max_tasks, Some(32));
         assert_eq!(config.max_resources, Some(16));
         assert_eq!(config.max_task_scopes, Some(8));

@@ -3,7 +3,7 @@ use std::fmt;
 mod owned;
 
 pub use owned::ValueResourceKind;
-use owned::{RESOURCE_KIND_MASK, RESOURCE_MARKER, TASK_MARKER};
+use owned::{RESOURCE_KIND_MASK, RESOURCE_KIND_SHIFT_BITS, RESOURCE_MARKER, TASK_MARKER};
 
 // --- Tagged u64 Constants ---
 // Bits 63..60 = tag  (4 bits, 16 possible types)
@@ -93,6 +93,10 @@ impl Value {
             }
             TAG_FUNCTION if payload & RESOURCE_MARKER != 0 => {
                 payload & !(RESOURCE_MARKER | RESOURCE_KIND_MASK | u32::MAX as u64) == 0
+                    && ValueResourceKind::from_byte(
+                        ((payload & RESOURCE_KIND_MASK) >> RESOURCE_KIND_SHIFT_BITS) as u8,
+                    )
+                    .is_some()
             }
             TAG_STRING..=TAG_CIRCOM_HANDLE => payload <= u32::MAX as u64,
             _ => false,

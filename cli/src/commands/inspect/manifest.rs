@@ -70,14 +70,6 @@ pub fn inspect_manifest(
             display_paths(&runtime_security.allow_write)
         );
         println!(
-            "allow-connect: {}",
-            display_values(&runtime_security.allow_connect)
-        );
-        println!(
-            "allow-listen: {}",
-            display_values(&runtime_security.allow_listen)
-        );
-        println!(
             "limits: tasks={},resources={},task-scopes={},pending-native-requests={},retained-task-results={},channels={},channel-operations={},blocking-workers={},blocking-queue-capacity={}",
             limits.max_tasks,
             limits.max_resources,
@@ -115,8 +107,6 @@ fn manifest_value(
         "grants": {
             "read_roots": security.allow_read.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
             "write_roots": security.allow_write.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-            "connect": &security.allow_connect,
-            "listen": &security.allow_listen,
         },
         "limits": {
             "tasks": limits.max_tasks,

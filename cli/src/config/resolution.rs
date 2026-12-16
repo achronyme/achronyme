@@ -24,8 +24,6 @@ pub struct CliOverrides {
     pub trusted_key_dir: Option<String>,
     pub allow_read: Vec<String>,
     pub allow_write: Vec<String>,
-    pub allow_connect: Vec<String>,
-    pub allow_listen: Vec<String>,
     pub max_tasks: Option<usize>,
     pub max_resources: Option<usize>,
     pub max_task_scopes: Option<usize>,
@@ -213,18 +211,6 @@ pub fn resolve_config(
     let allow_read = resolve_grant_paths(&cli.allow_read, vm.and_then(|vm| vm.allow_read.as_ref()));
     let allow_write =
         resolve_grant_paths(&cli.allow_write, vm.and_then(|vm| vm.allow_write.as_ref()));
-    let allow_connect = if cli.allow_connect.is_empty() {
-        vm.and_then(|vm| vm.allow_connect.clone())
-            .unwrap_or_default()
-    } else {
-        cli.allow_connect.clone()
-    };
-    let allow_listen = if cli.allow_listen.is_empty() {
-        vm.and_then(|vm| vm.allow_listen.clone())
-            .unwrap_or_default()
-    } else {
-        cli.allow_listen.clone()
-    };
     let max_tasks = cli.max_tasks.or_else(|| vm.and_then(|vm| vm.max_tasks));
     let max_resources = cli
         .max_resources
@@ -291,8 +277,6 @@ pub fn resolve_config(
         proving_key_source,
         allow_read,
         allow_write,
-        allow_connect,
-        allow_listen,
         max_tasks,
         max_resources,
         max_task_scopes,

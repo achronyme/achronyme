@@ -106,16 +106,6 @@ impl VM {
                             )
                         })
                     }
-                    crate::native::NativeAsyncWork::Network(request) => self
-                        .network_reactor
-                        .submit(request, Arc::clone(&cancel_requested))
-                        .map(|receiver| {
-                            (
-                                TaskState::Pending(receiver, PendingKind::External),
-                                None,
-                                false,
-                            )
-                        }),
                     crate::native::NativeAsyncWork::Channel(request) => self
                         .channel_hub
                         .submit(

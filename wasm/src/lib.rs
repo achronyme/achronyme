@@ -89,8 +89,8 @@ fn run_inner(source: &str) -> Result<(), String> {
 
     let mut vm = VM::new();
     vm.host_policy = HostPolicy::untrusted();
-    // Browser output is an explicit virtual capability. Filesystem, network,
-    // clock, randomness, and console input remain unavailable.
+    // Browser output is an explicit virtual capability. Filesystem, clock,
+    // randomness, and console input remain unavailable.
     vm.host_policy.grant(CapabilitySet::CONSOLE_WRITE);
     for module in achronyme_std::std_modules() {
         vm.register_module(&*module)
@@ -148,10 +148,6 @@ pub fn runtime_support() -> String {
         "files": {
             "status": "unsupported",
             "reason": "no explicit WASM file adapter"
-        },
-        "network": {
-            "status": "unsupported",
-            "reason": "no explicit WASM network adapter"
         }
     })
     .to_string()
@@ -317,7 +313,12 @@ mod tests {
         assert!(metadata["capabilities"]
             .as_array()
             .unwrap()
-            .contains(&serde_json::json!("network.listen")));
+            .contains(&serde_json::json!("file.read")));
+        assert!(metadata["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|name| !name.as_str().unwrap().starts_with("network.")));
     }
 
     #[test]
@@ -328,7 +329,7 @@ mod tests {
         assert_eq!(support["channels"]["status"], "supported");
         assert_eq!(support["timers"]["status"], "unsupported");
         assert_eq!(support["files"]["status"], "unsupported");
-        assert_eq!(support["network"]["status"], "unsupported");
+        assert!(support.get("network").is_none());
     }
 
     #[test]
@@ -356,7 +357,6 @@ mod tests {
         for (source, capability) in [
             ("await sleep(1)", "clock"),
             ("await open_file(\"data.txt\")", "file.read"),
-            ("await tcp_connect(\"127.0.0.1:9\")", "network.connect"),
         ] {
             let result = run(source);
             assert!(!result.success(), "{source}");

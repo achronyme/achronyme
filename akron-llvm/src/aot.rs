@@ -120,7 +120,6 @@ fn validate_host_capabilities(program: &CompiledProgram) -> Result<(), AotError>
     let supported = ProgramCapabilities::NATIVE_CALLS.bits()
         | ProgramCapabilities::FILE_IO.bits()
         | ProgramCapabilities::TASKS.bits()
-        | ProgramCapabilities::NETWORK_IO.bits()
         | ProgramCapabilities::CONSOLE_IO.bits()
         | ProgramCapabilities::CLOCK.bits()
         | ProgramCapabilities::RANDOMNESS.bits();

@@ -10,7 +10,6 @@ pub mod file;
 #[cfg(feature = "io")]
 pub mod io;
 #[cfg(feature = "io")]
-pub mod net;
 pub mod string_ext;
 pub mod task;
 
@@ -33,7 +32,6 @@ pub fn std_modules() -> Vec<Box<dyn NativeModule>> {
     {
         modules.push(Box::new(io::IoModule));
         modules.push(Box::new(file::FileModule));
-        modules.push(Box::new(net::NetModule));
     }
 
     modules

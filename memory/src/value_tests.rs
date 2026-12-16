@@ -176,12 +176,7 @@ mod tests {
 
     #[test]
     fn resource_handles_are_opaque_and_keep_their_kind_in_the_abi() {
-        for kind in [
-            ValueResourceKind::File,
-            ValueResourceKind::Listener,
-            ValueResourceKind::Connection,
-            ValueResourceKind::Channel,
-        ] {
+        for kind in [ValueResourceKind::File, ValueResourceKind::Channel] {
             let value = Value::resource(kind, 42);
             assert!(value.is_resource());
             assert!(!value.is_obj());
@@ -194,8 +189,16 @@ mod tests {
 
     #[test]
     fn opaque_resource_marker_rejects_noncanonical_payload_bits() {
-        let value = Value::resource(ValueResourceKind::Connection, 7);
+        let value = Value::resource(ValueResourceKind::Channel, 7);
         let noncanonical = value.to_abi_bits() | (1u64 << 55);
         assert_eq!(Value::from_abi_bits(noncanonical), None);
+    }
+
+    #[test]
+    fn retired_network_resource_kinds_are_rejected() {
+        let file = Value::resource(ValueResourceKind::File, 7).to_abi_bits();
+        for retired in [1u64, 2] {
+            assert_eq!(Value::from_abi_bits(file | (retired << 56)), None);
+        }
     }
 }

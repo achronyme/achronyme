@@ -1,4 +1,3 @@
-use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 
 use super::{
@@ -176,61 +175,11 @@ fn oracle_owned_file_io_matches_every_engine() {
         &stdin,
         OracleGrants {
             file_root: Some(directory.path()),
-            ..OracleGrants::default()
         },
         "owned-file",
     );
     assert_eq!(
         std::fs::read_to_string(destination).unwrap(),
         "owned-oracle"
-    );
-}
-
-#[test]
-fn oracle_owned_tcp_echo_matches_every_engine() {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address: SocketAddr = probe.local_addr().unwrap();
-    drop(probe);
-    let directory = tempfile::tempdir().unwrap();
-    let source = write_source(
-        &directory,
-        "tcp-echo.ach",
-        &format!(
-            r#"
-                fn server(listener) {{
-                    let connection = await tcp_accept(listener)
-                    let input = await tcp_read(connection, 5)
-                    await tcp_write(connection, input)
-                    await tcp_close(connection)
-                    await tcp_listener_close(listener)
-                }}
-                fn client(address) {{
-                    let connection = await tcp_connect(address)
-                    await tcp_write(connection, "hello")
-                    let echoed = await tcp_read(connection, 5)
-                    await tcp_close(connection)
-                    echoed
-                }}
-                let listener = await tcp_listen("{address}")
-                let echoed = concurrent {{
-                    spawn server(listener)
-                    let client_task = spawn client("{address}")
-                    await client_task
-                }}
-                assert(echoed != nil)
-                print("tcp-echo")
-            "#
-        ),
-    );
-
-    assert_success(
-        &source,
-        "",
-        OracleGrants {
-            connect: Some(address),
-            listen: Some(address),
-            ..OracleGrants::default()
-        },
-        "tcp-echo",
     );
 }

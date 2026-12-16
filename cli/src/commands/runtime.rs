@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use akron::{HostPolicy, RuntimeLimits, VM};
@@ -9,8 +8,6 @@ use anyhow::{Context, Result};
 pub struct RuntimeSecurity {
     pub allow_read: Vec<PathBuf>,
     pub allow_write: Vec<PathBuf>,
-    pub allow_connect: Vec<String>,
-    pub allow_listen: Vec<String>,
     pub max_tasks: Option<usize>,
     pub max_resources: Option<usize>,
     pub max_task_scopes: Option<usize>,
@@ -34,12 +31,6 @@ impl RuntimeSecurity {
             policy
                 .allow_write_root(root)
                 .with_context(|| format!("invalid write grant `{}`", root.display()))?;
-        }
-        for address in &self.allow_connect {
-            policy.allow_connect_addr(parse_address(address, "outbound connection grant")?);
-        }
-        for address in &self.allow_listen {
-            policy.allow_listen_addr(parse_address(address, "listener grant")?);
         }
         Ok(policy)
     }
@@ -85,12 +76,6 @@ impl RuntimeSecurity {
     }
 }
 
-fn parse_address(value: &str, context: &str) -> Result<SocketAddr> {
-    value.parse::<SocketAddr>().with_context(|| {
-        format!("invalid {context} `{value}`: expected an explicit numeric IP:port")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,7 +89,7 @@ mod tests {
         assert!(policy.granted().contains(CapabilitySet::CLOCK));
         assert!(policy.granted().contains(CapabilitySet::RANDOM));
         assert!(!policy.granted().contains(CapabilitySet::FILE_READ));
-        assert!(!policy.granted().contains(CapabilitySet::NETWORK_CONNECT));
+        assert!(!policy.granted().contains(CapabilitySet::FILE_WRITE));
     }
 
     #[test]
@@ -113,7 +98,6 @@ mod tests {
         let mut vm = VM::new();
         RuntimeSecurity {
             allow_read: vec![directory.path().to_path_buf()],
-            allow_connect: vec!["127.0.0.1:443".into()],
             max_tasks: Some(7),
             max_resources: Some(3),
             max_task_scopes: Some(2),
@@ -129,10 +113,7 @@ mod tests {
         .unwrap();
 
         assert!(vm.host_policy.granted().contains(CapabilitySet::FILE_READ));
-        assert!(vm
-            .host_policy
-            .granted()
-            .contains(CapabilitySet::NETWORK_CONNECT));
+        assert!(!vm.host_policy.granted().contains(CapabilitySet::FILE_WRITE));
         assert_eq!(vm.runtime_limits.max_tasks, 7);
         assert_eq!(vm.runtime_limits.max_resources, 3);
         assert_eq!(vm.runtime_limits.max_task_scopes, 2);
@@ -145,16 +126,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dns_and_out_of_range_limits_before_execution() {
+    fn rejects_out_of_range_limits_before_execution() {
         let mut vm = VM::new();
-        let error = RuntimeSecurity {
-            allow_connect: vec!["example.com:443".into()],
-            ..RuntimeSecurity::default()
-        }
-        .apply(&mut vm)
-        .unwrap_err();
-        assert!(error.to_string().contains("numeric IP:port"), "{error}");
-
         let error = RuntimeSecurity {
             max_tasks: Some(0),
             ..RuntimeSecurity::default()

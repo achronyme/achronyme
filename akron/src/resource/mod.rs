@@ -20,7 +20,6 @@ pub type SharedFileResource = Arc<Mutex<File>>;
 enum ResourcePayload {
     Reserved,
     File(SharedFileResource),
-    Network,
     Channel,
     Closed,
 }
@@ -102,29 +101,6 @@ impl ResourceTable {
         }
         entry.payload = ResourcePayload::File(Arc::new(Mutex::new(file)));
         Ok(Value::resource(entry.kind, handle))
-    }
-
-    pub(crate) fn activate_network(
-        &mut self,
-        handle: u32,
-        kind: ValueResourceKind,
-    ) -> Result<Value, RuntimeError> {
-        let entry = self.entry_mut(handle)?;
-        if entry.kind != kind || !matches!(entry.payload, ResourcePayload::Reserved) {
-            return Err(RuntimeError::resource_error(
-                "network activation requires the matching reserved handle",
-            ));
-        }
-        if !matches!(
-            kind,
-            ValueResourceKind::Listener | ValueResourceKind::Connection
-        ) {
-            return Err(RuntimeError::resource_error(
-                "only listener and connection resources use the network reactor",
-            ));
-        }
-        entry.payload = ResourcePayload::Network;
-        Ok(Value::resource(kind, handle))
     }
 
     pub(crate) fn activate_channel(&mut self, handle: u32) -> Result<Value, RuntimeError> {
@@ -273,7 +249,7 @@ impl ResourceTable {
     }
 
     /// Close a resource and return its kind so the VM can notify external
-    /// services such as the network reactor. Cleanup is intentionally
+    /// services such as the channel hub. Cleanup is intentionally
     /// idempotent; user-facing double-close checks happen before this call.
     pub(crate) fn close(&mut self, handle: u32) -> Option<ValueResourceKind> {
         let (index, generation) = decode_handle(handle);
@@ -373,8 +349,6 @@ fn decode_handle(handle: u32) -> (u16, u16) {
 pub(crate) fn value_resource_kind(kind: ResourceKind) -> Result<ValueResourceKind, RuntimeError> {
     match kind {
         ResourceKind::File => Ok(ValueResourceKind::File),
-        ResourceKind::Listener => Ok(ValueResourceKind::Listener),
-        ResourceKind::Connection => Ok(ValueResourceKind::Connection),
         ResourceKind::Channel => Ok(ValueResourceKind::Channel),
         ResourceKind::Task => Err(RuntimeError::resource_error(
             "task handles are not host resources",

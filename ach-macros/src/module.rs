@@ -140,7 +140,6 @@ fn effect_tokens(spec: &str) -> syn::Result<TokenStream> {
             "task" => Some(quote! { ::akron::specs::EffectSet::TASK }),
             "io.console" => Some(quote! { ::akron::specs::EffectSet::IO_CONSOLE }),
             "io.file" => Some(quote! { ::akron::specs::EffectSet::IO_FILE }),
-            "io.network" => Some(quote! { ::akron::specs::EffectSet::IO_NETWORK }),
             "io.clock" => Some(quote! { ::akron::specs::EffectSet::IO_CLOCK }),
             "io.random" => Some(quote! { ::akron::specs::EffectSet::IO_RANDOM }),
             "prove" => Some(quote! { ::akron::specs::EffectSet::PROVE }),
@@ -162,8 +161,6 @@ fn capability_tokens(spec: &str) -> syn::Result<TokenStream> {
             "console.write" => Some(quote! { ::akron::specs::CapabilitySet::CONSOLE_WRITE }),
             "file.read" => Some(quote! { ::akron::specs::CapabilitySet::FILE_READ }),
             "file.write" => Some(quote! { ::akron::specs::CapabilitySet::FILE_WRITE }),
-            "network.connect" => Some(quote! { ::akron::specs::CapabilitySet::NETWORK_CONNECT }),
-            "network.listen" => Some(quote! { ::akron::specs::CapabilitySet::NETWORK_LISTEN }),
             "clock" => Some(quote! { ::akron::specs::CapabilitySet::CLOCK }),
             "random" => Some(quote! { ::akron::specs::CapabilitySet::RANDOM }),
             "host.unknown" => Some(quote! { ::akron::specs::CapabilitySet::UNKNOWN_HOST }),
@@ -262,8 +259,6 @@ fn resource_tokens(value: &str) -> syn::Result<TokenStream> {
 fn resource_kind_tokens(kind: &str) -> syn::Result<TokenStream> {
     Ok(match kind {
         "file" => quote! { ::akron::specs::ResourceKind::File },
-        "listener" => quote! { ::akron::specs::ResourceKind::Listener },
-        "connection" => quote! { ::akron::specs::ResourceKind::Connection },
         "channel" => quote! { ::akron::specs::ResourceKind::Channel },
         "task" => quote! { ::akron::specs::ResourceKind::Task },
         _ => {

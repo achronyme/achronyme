@@ -1,9 +1,9 @@
 #[test]
 fn std_modules_count() {
     let modules = achronyme_std::std_modules();
-    // conv + string_ext + task + compatibility I/O + owned files + TCP
+    // conv + string_ext + task + compatibility I/O + owned files
     #[cfg(feature = "io")]
-    assert_eq!(modules.len(), 6);
+    assert_eq!(modules.len(), 5);
     #[cfg(not(feature = "io"))]
     assert_eq!(modules.len(), 3);
 }

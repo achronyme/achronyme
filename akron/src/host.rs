@@ -1,6 +1,5 @@
-//! Explicit host-authority policy for filesystem and network natives.
+//! Explicit host-authority policy for filesystem natives.
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::specs::CapabilitySet;
@@ -14,8 +13,6 @@ pub struct HostPolicy {
     granted: CapabilitySet,
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
-    connect_addrs: Vec<SocketAddr>,
-    listen_addrs: Vec<SocketAddr>,
 }
 
 impl Default for HostPolicy {
@@ -32,13 +29,11 @@ impl HostPolicy {
             granted: CapabilitySet::empty(),
             read_roots: Vec::new(),
             write_roots: Vec::new(),
-            connect_addrs: Vec::new(),
-            listen_addrs: Vec::new(),
         }
     }
 
-    /// Compatibility policy used by the interactive CLI. Filesystem and
-    /// networking remain opt-in even here.
+    /// Compatibility policy used by the interactive CLI. Filesystem
+    /// access remains opt-in even here.
     pub fn standard_cli() -> Self {
         let mut policy = Self::untrusted();
         policy.grant(
@@ -151,62 +146,6 @@ impl HostPolicy {
             )))
         }
     }
-
-    /// Grant outbound TCP access to one exact numeric address.
-    pub fn allow_connect_addr(&mut self, address: SocketAddr) {
-        if !self.connect_addrs.contains(&address) {
-            self.connect_addrs.push(address);
-        }
-        self.grant(CapabilitySet::NETWORK_CONNECT);
-    }
-
-    /// Grant TCP listen access to one exact numeric address.
-    pub fn allow_listen_addr(&mut self, address: SocketAddr) {
-        if !self.listen_addrs.contains(&address) {
-            self.listen_addrs.push(address);
-        }
-        self.grant(CapabilitySet::NETWORK_LISTEN);
-    }
-
-    pub fn authorize_connect(&self, address: &str) -> Result<SocketAddr, RuntimeError> {
-        self.authorize_address(
-            address,
-            CapabilitySet::NETWORK_CONNECT,
-            "tcp connect",
-            &self.connect_addrs,
-        )
-    }
-
-    pub fn authorize_listen(&self, address: &str) -> Result<SocketAddr, RuntimeError> {
-        self.authorize_address(
-            address,
-            CapabilitySet::NETWORK_LISTEN,
-            "tcp listen",
-            &self.listen_addrs,
-        )
-    }
-
-    fn authorize_address(
-        &self,
-        address: &str,
-        capability: CapabilitySet,
-        operation: &str,
-        allowed: &[SocketAddr],
-    ) -> Result<SocketAddr, RuntimeError> {
-        self.require(capability, operation)?;
-        let address = address.parse::<SocketAddr>().map_err(|_| {
-            RuntimeError::capability_denied(format!(
-                "{operation} requires an explicit numeric IP:port address"
-            ))
-        })?;
-        if allowed.contains(&address) {
-            Ok(address)
-        } else {
-            Err(RuntimeError::capability_denied(format!(
-                "{operation} address `{address}` was not granted"
-            )))
-        }
-    }
 }
 
 fn canonical_directory(path: &Path, context: &str) -> Result<PathBuf, RuntimeError> {
@@ -246,7 +185,7 @@ mod tests {
         assert!(policy.granted().contains(CapabilitySet::CLOCK));
         assert!(policy.granted().contains(CapabilitySet::RANDOM));
         assert!(!policy.granted().contains(CapabilitySet::FILE_READ));
-        assert!(!policy.granted().contains(CapabilitySet::NETWORK_CONNECT));
+        assert!(!policy.granted().contains(CapabilitySet::FILE_WRITE));
     }
 
     #[test]
@@ -275,33 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn network_grants_are_exact_and_do_not_enable_dns() {
-        let allowed: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let mut policy = HostPolicy::untrusted();
-        policy.allow_connect_addr(allowed);
-
-        assert_eq!(policy.authorize_connect("127.0.0.1:443").unwrap(), allowed);
-        assert!(policy.authorize_connect("127.0.0.1:80").is_err());
-        assert!(policy.authorize_connect("example.com:443").is_err());
-        assert!(policy.authorize_listen("127.0.0.1:443").is_err());
-    }
-
-    #[test]
     fn program_preflight_reports_only_missing_authority() {
         let mut policy = HostPolicy::untrusted();
         policy.grant(CapabilitySet::FILE_READ | CapabilitySet::CLOCK);
         let error = policy
             .require_program(
-                CapabilitySet::FILE_READ
-                    | CapabilitySet::NETWORK_CONNECT
-                    | CapabilitySet::NETWORK_LISTEN,
+                CapabilitySet::FILE_READ | CapabilitySet::FILE_WRITE | CapabilitySet::RANDOM,
             )
             .unwrap_err();
         let message = error.to_string();
-        assert!(
-            message.contains("network.connect,network.listen"),
-            "{message}"
-        );
+        assert!(message.contains("file.write,random"), "{message}");
         assert!(
             !message.contains("program requests `file.read"),
             "{message}"

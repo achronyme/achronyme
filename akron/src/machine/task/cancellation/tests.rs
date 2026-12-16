@@ -136,10 +136,10 @@ fn scope_exit_closes_a_transferred_resource_exactly_once() {
 
     let mut vm = VM::new();
     vm.enter_task_scope().unwrap();
-    let handle = vm.reserve_resource(ValueResourceKind::Connection).unwrap();
+    let handle = vm.reserve_resource(ValueResourceKind::File).unwrap();
     let resource = vm
         .resources
-        .activate_network(handle, ValueResourceKind::Connection)
+        .activate_file(handle, tempfile::tempfile().unwrap())
         .unwrap();
     let child = spawn_raw_task_with_args(
         &mut vm,

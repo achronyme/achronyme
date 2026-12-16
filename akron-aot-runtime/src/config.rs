@@ -28,8 +28,6 @@ pub(super) fn apply_environment(vm: &mut VM) -> Result<(), String> {
                 .map_err(|error| format!("invalid AKRON_ALLOW_WRITE grant: {error}"))?;
         }
     }
-    apply_address_grants(vm, "AKRON_ALLOW_CONNECT", true)?;
-    apply_address_grants(vm, "AKRON_ALLOW_LISTEN", false)?;
 
     let mut limits = vm.runtime_limits;
     apply_usize_environment("AKRON_MAX_TASKS", &mut limits.max_tasks)?;
@@ -55,27 +53,6 @@ pub(super) fn apply_environment(vm: &mut VM) -> Result<(), String> {
     )?;
     vm.set_runtime_limits(limits)
         .map_err(|error| format!("invalid AOT runtime limits: {error}"))?;
-    Ok(())
-}
-
-fn apply_address_grants(vm: &mut VM, name: &str, connect: bool) -> Result<(), String> {
-    let Ok(value) = std::env::var(name) else {
-        return Ok(());
-    };
-    for raw in value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let address = raw
-            .parse()
-            .map_err(|_| format!("{name} contains non-numeric address `{raw}`"))?;
-        if connect {
-            vm.host_policy.allow_connect_addr(address);
-        } else {
-            vm.host_policy.allow_listen_addr(address);
-        }
-    }
     Ok(())
 }
 

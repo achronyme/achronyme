@@ -159,8 +159,6 @@ fn main() -> Result<()> {
             let runtime_security = cli::commands::runtime::RuntimeSecurity {
                 allow_read: cfg.allow_read.clone(),
                 allow_write: cfg.allow_write.clone(),
-                allow_connect: cfg.allow_connect.clone(),
-                allow_listen: cfg.allow_listen.clone(),
                 max_tasks: cfg.max_tasks,
                 max_resources: cfg.max_resources,
                 max_task_scopes: cfg.max_task_scopes,
@@ -241,8 +239,6 @@ fn main() -> Result<()> {
             let runtime_security = cli::commands::runtime::RuntimeSecurity {
                 allow_read: cfg.allow_read.clone(),
                 allow_write: cfg.allow_write.clone(),
-                allow_connect: cfg.allow_connect.clone(),
-                allow_listen: cfg.allow_listen.clone(),
                 max_tasks: cfg.max_tasks,
                 max_resources: cfg.max_resources,
                 max_task_scopes: cfg.max_task_scopes,

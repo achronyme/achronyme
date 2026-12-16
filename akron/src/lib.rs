@@ -30,7 +30,7 @@ pub mod native;
 pub use module::{NativeDef, NativeModule};
 pub use native::{
     MethodFn, NativeAsyncOutput, NativeAsyncRequest, NativeAsyncStart, NativeAsyncWork,
-    NativeChannelRequest, NativeFn, NativeJob, NativeNetworkRequest, NativeObj,
+    NativeChannelRequest, NativeFn, NativeJob, NativeObj,
 };
 pub use resource::SharedFileResource;
 pub mod loader;

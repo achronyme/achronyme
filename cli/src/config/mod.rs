@@ -64,8 +64,6 @@ pub struct VmSection {
     pub gc_stats: Option<bool>,
     pub allow_read: Option<Vec<String>>,
     pub allow_write: Option<Vec<String>>,
-    pub allow_connect: Option<Vec<String>>,
-    pub allow_listen: Option<Vec<String>>,
     pub max_tasks: Option<usize>,
     pub max_resources: Option<usize>,
     pub max_task_scopes: Option<usize>,
@@ -123,8 +121,6 @@ pub struct ProjectConfig {
     pub proving_key_source: proving::groth16::ProvingKeySource,
     pub allow_read: Vec<PathBuf>,
     pub allow_write: Vec<PathBuf>,
-    pub allow_connect: Vec<String>,
-    pub allow_listen: Vec<String>,
     pub max_tasks: Option<usize>,
     pub max_resources: Option<usize>,
     pub max_task_scopes: Option<usize>,
@@ -303,5 +299,21 @@ libs = ["vendor/circomlib/circuits", "lib/custom"]
         .unwrap();
         // deny_unknown_fields should reject unknown sections
         assert!(load_toml(&path).is_err());
+    }
+
+    #[test]
+    fn removed_network_grant_keys_error() {
+        for key in ["allow_connect", "allow_listen"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(TOML_FILENAME);
+            fs::write(
+                &path,
+                format!(
+                    "[project]\nname = \"t\"\nversion = \"0.1.0\"\n\n[vm]\n{key} = [\"127.0.0.1:443\"]\n"
+                ),
+            )
+            .unwrap();
+            assert!(load_toml(&path).is_err(), "`{key}` must be rejected");
+        }
     }
 }
