@@ -122,7 +122,7 @@ fn real_num2bits_e2e_instantiate() {
         .collect();
 
     let program = prove_ir
-        .instantiate_lysis(&fe_captures)
+        .instantiate(&fe_captures, None)
         .expect("instantiation failed");
 
     // Verify the IR program has instructions (loop was unrolled)
@@ -170,7 +170,7 @@ fn circom_prove_e2e(
     }
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .expect("instantiation failed");
 
     ir::passes::optimize(&mut program);

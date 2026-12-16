@@ -265,8 +265,8 @@ ach circuit circuit.ach --inputs "x=42,y=7"
 # Compile circuit (CLI declarations)
 ach circuit circuit.ach --public "out" --witness "a,b" --inputs "out=42,a=6,b=7"
 
-# Export a large optimized R1CS and witness through the bounded path
-ach --no-config circom circuit.circom --input-file inputs.toml --low-memory \
+# Export an optimized R1CS and witness (bounded streaming path by default)
+ach --no-config circom circuit.circom --input-file inputs.toml \
   --r1cs circuit.r1cs --wtns witness.wtns
 
 # Generate a local-only Groth16 proof with explicit insecure setup

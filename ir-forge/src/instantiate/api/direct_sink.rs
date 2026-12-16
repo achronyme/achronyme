@@ -2,8 +2,8 @@
 //! path. The per-instruction mirror lives in [`super::direct_core`];
 //! this module owns the walk-facing surface: the sink that feeds
 //! Plain instructions into the interner (and poisons itself on
-//! symbolic emission), and the entry the lean `instantiate_lysis_*`
-//! family calls before falling back to the extended-body cable.
+//! symbolic emission), and the entry `ProveIR::instantiate_sink` calls
+//! before falling back to the extended-body cable.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,18 +11,16 @@ use diagnostics::SpanRange;
 use lysis::InterningSink;
 use memory::{FieldBackend, FieldElement};
 
-use ir_core::{Instruction, IrProgram, IrType, SlotCatalog, SlotId, SsaVar, Visibility};
+use ir_core::{Instruction, IrType, SlotCatalog, SlotId, SsaVar, Visibility};
 
 use crate::extended::{IndexedEffectKind, ShiftDirection};
-use crate::lysis_materialize::materialize_interning_sink;
 use crate::lysis_roundtrip::RoundTripError;
 use crate::types::ProveIR;
 
 use super::super::InstrSink;
 use super::direct_core::DirectInternState;
 use super::errors::LysisInstantiateError;
-use super::lowering::ssa_watermark;
-use super::walk::{run_walk, run_walk_with_catalog};
+use super::walk::run_walk_with_catalog;
 
 /// [`InstrSink`] that feeds the instantiate walk straight into an
 /// interner. Borrows entry-owned state (the `ExtendedSink` pattern)
@@ -162,41 +160,21 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
 /// extended-body cable by re-running the walk; the partial interner
 /// state is discarded.
 ///
+/// With `use_slot_catalog == true` the walk allocates compact
+/// `SlotId(u32)` handles in a run-coalesced [`SlotCatalog`] instead of
+/// formatting one mangled component `String` per input, and the
+/// catalog is returned as the third tuple element (`None` otherwise).
+///
 /// The returned counter is the *walk* watermark, not the final
 /// `next_var`: consumers that materialize must still take
 /// `ssa_watermark(instructions).max(counter)`, exactly like the
 /// extended cable's reassembly does with its bundle counter.
-pub(super) fn instantiate_direct_lean_sink<F: FieldBackend>(
+pub(super) fn instantiate_direct_sink<F: FieldBackend>(
     prove_ir: &ProveIR,
     captures: &HashMap<String, FieldElement<F>>,
     output_names: Option<&HashSet<String>>,
-) -> Result<Option<(InterningSink<F>, u64)>, LysisInstantiateError> {
-    let mut interner = InterningSink::<F>::without_span_tracking();
-    let mut state = DirectInternState::new();
-    let mut next_var = 0u64;
-    let mut poisoned = false;
-    {
-        let sink =
-            InterningDirectSink::new(&mut state, &mut interner, &mut next_var, &mut poisoned);
-        run_walk::<F>(prove_ir, captures, Box::new(sink), output_names)?;
-    }
-    if poisoned {
-        return Ok(None);
-    }
-    if let Some(err) = state.take_error() {
-        return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
-    }
-    Ok(Some((interner, next_var)))
-}
-
-/// Slotted counterpart of [`instantiate_direct_lean_sink`]: allocates compact
-/// `SlotId(u32)` handles in a run-coalesced [`SlotCatalog`] instead of
-/// formatting millions of mangled component `String`s.
-pub(super) fn instantiate_direct_lean_sink_slotted<F: FieldBackend>(
-    prove_ir: &ProveIR,
-    captures: &HashMap<String, FieldElement<F>>,
-    output_names: Option<&HashSet<String>>,
-) -> Result<Option<(InterningSink<F>, u64, SlotCatalog)>, LysisInstantiateError> {
+    use_slot_catalog: bool,
+) -> Result<Option<DirectSinkOutput<F>>, LysisInstantiateError> {
     let mut interner = InterningSink::<F>::without_span_tracking();
     let mut state = DirectInternState::new();
     let mut next_var = 0u64;
@@ -204,7 +182,13 @@ pub(super) fn instantiate_direct_lean_sink_slotted<F: FieldBackend>(
     let catalog = {
         let sink =
             InterningDirectSink::new(&mut state, &mut interner, &mut next_var, &mut poisoned);
-        run_walk_with_catalog::<F>(prove_ir, captures, Box::new(sink), output_names, true)?
+        run_walk_with_catalog::<F>(
+            prove_ir,
+            captures,
+            Box::new(sink),
+            output_names,
+            use_slot_catalog,
+        )?
     };
     if poisoned {
         return Ok(None);
@@ -212,29 +196,13 @@ pub(super) fn instantiate_direct_lean_sink_slotted<F: FieldBackend>(
     if let Some(err) = state.take_error() {
         return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
     }
-    Ok(Some((
-        interner,
-        next_var,
-        catalog.expect("slotted walk returns SlotCatalog"),
-    )))
+    debug_assert_eq!(
+        catalog.is_some(),
+        use_slot_catalog,
+        "the walk returns a SlotCatalog exactly when one was requested"
+    );
+    Ok(Some((interner, next_var, catalog)))
 }
 
-/// Materializing wrapper over [`instantiate_direct_lean_sink`]: the
-/// historical direct-path entry that returns a flat [`IrProgram<F>`].
-pub(super) fn instantiate_direct_lean<F: FieldBackend>(
-    prove_ir: &ProveIR,
-    captures: &HashMap<String, FieldElement<F>>,
-    output_names: Option<&HashSet<String>>,
-) -> Result<Option<IrProgram<F>>, LysisInstantiateError> {
-    let Some((interner, next_var)) =
-        instantiate_direct_lean_sink::<F>(prove_ir, captures, output_names)?
-    else {
-        return Ok(None);
-    };
-    let instructions = materialize_interning_sink(interner);
-    let final_next_var = ssa_watermark(&instructions).max(next_var);
-    let mut out = IrProgram::<F>::new();
-    out.set_instructions(instructions);
-    out.set_next_var(final_next_var);
-    Ok(Some(out))
-}
+/// `(sink, walk counter, slot catalog)` — see [`instantiate_direct_sink`].
+pub(super) type DirectSinkOutput<F> = (InterningSink<F>, u64, Option<SlotCatalog>);

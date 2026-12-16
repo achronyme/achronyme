@@ -235,8 +235,8 @@ fn compile_circom_to_r1cs(fixture: &str) -> R1CSCompiler<Bn254Fr> {
         .collect();
     let bundle = compile_result
         .prove_ir
-        .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &compile_result.output_names)
-        .unwrap_or_else(|e| panic!("instantiate_lysis_lean_sink({fixture}) failed: {e}"));
+        .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
+        .unwrap_or_else(|e| panic!("instantiate_sink({fixture}) failed: {e}"));
     let outcome = ir::passes::fused::optimize_lean_sink(bundle);
 
     let mut rc = R1CSCompiler::<Bn254Fr>::new();

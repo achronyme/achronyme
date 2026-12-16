@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
             else {
                 return;
             };
-            let Ok(mut program) = prove_ir.instantiate_lysis::<memory::Bn254Fr>(&HashMap::new())
+            let Ok(mut program) = prove_ir.instantiate::<memory::Bn254Fr>(&HashMap::new(), None)
             else {
                 return;
             };

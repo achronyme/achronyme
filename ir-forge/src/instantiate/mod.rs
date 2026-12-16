@@ -12,8 +12,9 @@
 //!
 //! ## Submodules
 //!
-//! - [`api`] — public entry points `ProveIR::instantiate` /
-//!   `ProveIR::instantiate_with_outputs` (Circom-frontend variant).
+//! - [`api`] — public entry points `ProveIR::instantiate`
+//!   (materialized `IrProgram`) and `ProveIR::instantiate_sink`
+//!   (streaming `LysisSinkBundle`).
 //! - [`scaffold`] — setup methods (capture validation, input/capture
 //!   declaration, array-size resolution, span-aware emission).
 //! - [`stmts`] — `CircuitNode` walker (`emit_node` / `emit_for` / range

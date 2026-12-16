@@ -13,7 +13,7 @@ pub(super) use ir_forge::{OuterScope, OuterScopeEntry, ProveIrCompiler};
 pub(super) fn compile_and_instantiate(source: &str) -> IrProgram<Bn254Fr> {
     let program = ir_forge::test_utils::compile_circuit(source).unwrap();
     program
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap()
 }
 
@@ -35,5 +35,5 @@ pub(super) fn compile_and_instantiate_with_captures(
         .iter()
         .map(|(k, v)| (k.to_string(), FieldElement::<Bn254Fr>::from_u64(*v)))
         .collect();
-    prove_ir.instantiate_lysis(&cap_map).unwrap()
+    prove_ir.instantiate(&cap_map, None).unwrap()
 }

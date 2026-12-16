@@ -71,14 +71,15 @@ fn compile_and_certify_circom(
 
     // Reference path with Lean 4 certificate extraction
     let mut reference = prove_ir
-        .instantiate_lysis_lean_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
+        .map(ir_forge::LysisSinkBundle::into_program)
         .unwrap_or_else(|e| panic!("{name}: reference instantiation failed: {e}"));
     let (_ref_stats, mut cert) = optimize_with_cert(&mut reference);
     let ref_post = reference.instructions;
 
     // Fused path (actual production fast-path or reference_fallback)
     let bundle = prove_ir
-        .instantiate_lysis_lean_sink_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
         .unwrap_or_else(|e| panic!("{name}: sink instantiation failed: {e}"));
     let outcome = ir::passes::fused::optimize_lean_sink(bundle);
 

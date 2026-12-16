@@ -56,8 +56,8 @@ fn sha256_64_constraint_breakdown() {
     let t1 = Instant::now();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &outs)
-        .expect("instantiate_lysis");
+        .instantiate(&captures, Some(&outs))
+        .expect("instantiate");
     eprintln!(
         "[instantiate]  {:?}  ir_inst={}",
         t1.elapsed(),

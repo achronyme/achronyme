@@ -42,24 +42,23 @@ fn probe_pure_circom_sha256_64() {
         .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
         .collect();
 
-    let extended = prove_ir
-        .instantiate_with_outputs_extended::<Bn254Fr>(&fe_captures, &result.output_names)
-        .expect("pure-circom instantiate_extended succeeds");
+    let extended = ir_forge::test_utils::instantiate_extended::<Bn254Fr>(
+        &prove_ir,
+        &fe_captures,
+        Some(&result.output_names),
+    )
+    .expect("pure-circom instantiate_extended succeeds");
 
     eprintln!();
-    eprintln!("[ExtendedInstruction stats — pure-circom (instantiate_with_outputs_extended)]");
+    eprintln!("[ExtendedInstruction stats — pure-circom (instantiate_extended)]");
     let pure_ext_stats = collect_extended_stats(&extended.body);
     pure_ext_stats.print("pure-circom");
 
     eprintln!();
     eprintln!("[Sanity: the Lysis path completes for this side]");
-    let lysis =
-        prove_ir.instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &result.output_names);
+    let lysis = prove_ir.instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names));
     match lysis {
-        Ok(prog) => eprintln!(
-            "  ✓ instantiate_lysis_with_outputs OK — {} flat instructions",
-            prog.len()
-        ),
+        Ok(prog) => eprintln!("  ✓ instantiate OK — {} flat instructions", prog.len()),
         Err(e) => panic!("pure-circom Lysis FAILED unexpectedly: {e}"),
     }
 }
@@ -154,7 +153,8 @@ fn probe_ach_dispatch_sha256_64() {
     // ProveIR-level lowering error, NOT the frame overflow which is
     // a Lysis issue).
     let captures = HashMap::<String, FieldElement<Bn254Fr>>::new();
-    let extended_result = synthetic.instantiate_extended::<Bn254Fr>(&captures);
+    let extended_result =
+        ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&synthetic, &captures, None);
 
     match extended_result {
         Ok(extended) => {
@@ -165,7 +165,7 @@ fn probe_ach_dispatch_sha256_64() {
 
             eprintln!();
             eprintln!("[Now driving through Lysis — expecting frame overflow]");
-            let lysis_result = synthetic.instantiate_lysis::<Bn254Fr>(&captures);
+            let lysis_result = synthetic.instantiate::<Bn254Fr>(&captures, None);
             match lysis_result {
                 Ok(prog) => eprintln!(
                     "  ! Lysis SUCCEEDED on .ach dispatch ({} insts) — \

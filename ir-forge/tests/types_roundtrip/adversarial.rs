@@ -98,7 +98,7 @@ fn adversarial_invalid_field_const_rejected_at_instantiation() {
     let (restored, _) = ProveIR::from_bytes(&bytes).unwrap();
 
     // But instantiation fails because the bytes are >= BN254 modulus
-    let result = restored.instantiate_lysis::<Bn254Fr>(&std::collections::HashMap::new());
+    let result = restored.instantiate::<Bn254Fr>(&std::collections::HashMap::new(), None);
     assert!(
         result.is_err(),
         "instantiation should reject FieldConst >= modulus"

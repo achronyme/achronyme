@@ -4,7 +4,7 @@
 //! into `circuit test(...) { body }` syntax so tests continue to work after
 //! the flat format was removed from production code, and exposes
 //! `lower_*` helpers that run the production pipeline
-//! (`ProveIrCompiler::compile_circuit` → `ProveIR::instantiate_lysis`)
+//! (`ProveIrCompiler::compile_circuit` → `ProveIR::instantiate`)
 //! on such sources.
 
 use std::collections::HashMap;
@@ -291,10 +291,10 @@ fn compile_wrapped<F: FieldBackend>(
     )?)
 }
 
-/// Lower through the materialized Lysis path (`instantiate_lysis`), which
+/// Lower through the materialized Lysis path (`ProveIR::instantiate`), which
 /// keeps `var_names` / `input_spans` populated.
 fn instantiate<F: FieldBackend>(prove_ir: &ProveIR) -> Result<IrProgram<F>, LowerError> {
-    Ok(prove_ir.instantiate_lysis::<F>(&HashMap::new())?)
+    Ok(prove_ir.instantiate::<F>(&HashMap::new(), None)?)
 }
 
 /// Declare inputs out-of-band and lower `source` to SSA IR.
@@ -320,6 +320,20 @@ pub fn lower_circuit_with_base<F: FieldBackend>(
     instantiate(&compile_wrapped::<F>(&wrapped, Some(&base_dir))?)
 }
 
+/// Run the instantiate walk and stop *before* the Lysis boundary,
+/// returning the [`ExtendedIrProgram<F>`] (rolled `LoopUnroll` nodes,
+/// populated `var_names` / `var_types` / `input_spans`) the lifter
+/// would consume. Test-only window onto the internal stepping stone
+/// behind [`ProveIR::instantiate`]; `output_names` follows the same
+/// contract (`None` and an empty set are equivalent).
+pub fn instantiate_extended<F: FieldBackend>(
+    prove_ir: &ProveIR,
+    captures: &HashMap<String, memory::FieldElement<F>>,
+    output_names: Option<&std::collections::HashSet<String>>,
+) -> Result<ExtendedIrProgram<F>, ProveIrError> {
+    prove_ir.instantiate_extended_inner::<F>(captures, output_names, false)
+}
+
 /// Extended-IR variant of [`lower_circuit`]: stops before the Lysis
 /// boundary, so `var_types` is still populated.
 pub fn lower_circuit_extended<F: FieldBackend>(
@@ -329,8 +343,7 @@ pub fn lower_circuit_extended<F: FieldBackend>(
 ) -> Result<ExtendedIrProgram<F>, LowerError> {
     let wrapped = wrap_flat_to_circuit_with_inputs(source, pubs, wits);
     let prove_ir = compile_wrapped::<F>(&wrapped, None)?;
-    Ok(prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
+    Ok(instantiate_extended::<F>(&prove_ir, &HashMap::new(), None)
         .map_err(LysisInstantiateError::Instantiate)?)
 }
 
@@ -373,8 +386,7 @@ pub fn lower_self_contained_extended<F: FieldBackend>(
     source: &str,
 ) -> Result<(Vec<String>, Vec<String>, ExtendedIrProgram<F>), LowerError> {
     let prove_ir = compile_wrapped::<F>(&wrap_flat_to_circuit(source), None)?;
-    let program = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
+    let program = instantiate_extended::<F>(&prove_ir, &HashMap::new(), None)
         .map_err(LysisInstantiateError::Instantiate)?;
     Ok((
         expand_input_names(&prove_ir.public_inputs),

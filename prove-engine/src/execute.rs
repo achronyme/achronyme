@@ -67,28 +67,31 @@ impl ProveEngine {
         prove_ir: &ir_forge::ProveIR,
         scope_values: &HashMap<String, FieldElement<F>>,
     ) -> Result<(ir::IrProgram<F>, Option<ir::stats::CircuitStats>), ProveError> {
-        let lean = matches!(self.opts.backend, ProveBackend::R1cs) && !self.opts.circuit_stats;
-        let program = if lean {
+        // Groth16/R1CS always takes the streaming instantiate + fused
+        // optimizer; `circuit_stats` only reads the outcome and never
+        // changes the pipeline. Plonkish walks the materialized program.
+        let lean = matches!(self.opts.backend, ProveBackend::R1cs);
+        let name = prove_ir.name.as_deref();
+        let (program, circuit_stats) = if lean {
             let bundle = prove_ir
-                .instantiate_lysis_lean_sink::<F>(scope_values)
+                .instantiate_sink::<F>(scope_values, None, false)
                 .map_err(|e| ProveError::IrLowering(format!("{e}")))?;
-            ir::passes::fused::optimize_lean_sink(bundle).program
+            let outcome = ir::passes::fused::optimize_lean_sink(bundle);
+            let circuit_stats = self
+                .opts
+                .circuit_stats
+                .then(|| ir::stats::CircuitStats::from_fused_outcome(&outcome, name));
+            (outcome.program, circuit_stats)
         } else {
             let mut program = prove_ir
-                .instantiate_lysis::<F>(scope_values)
+                .instantiate::<F>(scope_values, None)
                 .map_err(|e| ProveError::IrLowering(format!("{e}")))?;
             ir::passes::optimize(&mut program);
-            program
-        };
-
-        let circuit_stats = if self.opts.circuit_stats {
-            let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
-            let name = prove_ir.name.as_deref();
-            Some(ir::stats::CircuitStats::from_program(
-                &program, &proven, name,
-            ))
-        } else {
-            None
+            let circuit_stats = self.opts.circuit_stats.then(|| {
+                let proven = ir::passes::bool_prop::compute_proven_boolean_dense(&program);
+                ir::stats::CircuitStats::from_program_dense(&program, &proven, name)
+            });
+            (program, circuit_stats)
         };
         Ok((program, circuit_stats))
     }

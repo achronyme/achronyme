@@ -75,7 +75,7 @@ impl akron::VerifyHandler for SharedCapturing {
 pub(crate) struct RowOutcome {
     pub(crate) file: String,
     pub(crate) block: String,
-    /// `Some` when instantiate_lysis + R1CS compile succeeded.
+    /// `Some` when instantiate + R1CS compile succeeded.
     pub(crate) baseline: Option<FrozenBaseline>,
     pub(crate) wall_clock: Duration,
     /// Set when an unrecoverable error short-circuits the row.
@@ -225,7 +225,7 @@ pub(crate) fn replay_one(capture: &Capture, file_label: &str) -> RowOutcome {
 
     let captures_map = collect_captures(&prove_ir, &capture.scope);
 
-    let mut program = match prove_ir.instantiate_lysis::<F>(&captures_map) {
+    let mut program = match prove_ir.instantiate::<F>(&captures_map, None) {
         Ok(p) => p,
         Err(e) => {
             return RowOutcome {
@@ -233,7 +233,7 @@ pub(crate) fn replay_one(capture: &Capture, file_label: &str) -> RowOutcome {
                 block: block_name,
                 baseline: None,
                 wall_clock: started.elapsed(),
-                error: Some(format!("instantiate_lysis: {e}")),
+                error: Some(format!("instantiate: {e}")),
             };
         }
     };
@@ -251,10 +251,10 @@ pub(crate) fn replay_one(capture: &Capture, file_label: &str) -> RowOutcome {
     }
 }
 
-/// Build the captures map for `instantiate_lysis` by selecting just
+/// Build the captures map for `instantiate` by selecting just
 /// the names the ProveIR template declares as captures (scalar +
 /// per-element of capture_arrays). The VM scope contains everything
-/// in scope at the prove site; `instantiate_lysis` validates that we
+/// in scope at the prove site; `instantiate` validates that we
 /// passed exactly the declared captures (extra keys are ignored).
 fn collect_captures(
     prove_ir: &ProveIR,

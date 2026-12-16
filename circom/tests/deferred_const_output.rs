@@ -31,7 +31,7 @@ fn deferred_const_output_replay_r1cs_verifies() {
         .collect();
 
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .expect("DeferredConstOutput instantiation failed");
     ir::passes::optimize(&mut program);
 

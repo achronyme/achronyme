@@ -45,7 +45,7 @@ pub(super) fn compile_and_measure(
 
     let tp = std::time::Instant::now();
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("{name} instantiation failed: {e}"));
     let t_inst = tp.elapsed();
 
@@ -159,7 +159,7 @@ pub(super) fn compile_and_measure_witnessless(
 
     let tp = std::time::Instant::now();
     let mut program = prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+        .instantiate(&fe_captures, Some(&compile_result.output_names))
         .unwrap_or_else(|e| panic!("{name} instantiation failed: {e}"));
     let t_inst = tp.elapsed();
 

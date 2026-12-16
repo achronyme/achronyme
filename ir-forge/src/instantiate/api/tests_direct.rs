@@ -174,15 +174,18 @@ fn direct_core_matches_cable_on_desugared_forms() {
     ];
     let next_var = 31;
 
-    let cable_program =
-        super::lowering::lower_extended_through_lysis_lean::<F>(ExtendedIrProgram {
+    let cable_program = super::lowering::lower_extended_to_sink::<F>(
+        ExtendedIrProgram {
             body: body.clone(),
             next_var,
             var_names: HashMap::new(),
             var_types: HashMap::new(),
             input_spans: HashMap::new(),
-        })
-        .expect("cable lowering");
+        },
+        false,
+    )
+    .expect("cable lowering")
+    .into_program();
 
     let mut interner = lysis::InterningSink::<F>::without_span_tracking();
     let mut state = super::direct_core::DirectInternState::new();
@@ -204,32 +207,41 @@ fn direct_core_matches_cable_on_desugared_forms() {
 }
 
 #[test]
-fn lean_entry_falls_back_to_cable_on_rolled_loop_bodies() {
+fn sink_entry_falls_back_to_cable_on_rolled_loop_bodies() {
     // The direct interning path serves all-Plain walks only; a body
     // that emits a symbolic LoopUnroll poisons the direct sink and the
-    // lean entry re-runs the walk through the extended-body cable.
-    // Pin: the fallback output matches the full entry's stream.
+    // sink entry re-runs the walk through the extended-body cable.
+    // Pin: the fallback output matches the materialized entry's stream
+    // on both the unslotted and slotted requests, and the fallback
+    // never carries a SlotCatalog.
     let source = "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], arr[i]) }\nassert(out == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
 
     let extended = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
-        .expect("instantiate_extended");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_extended_inner");
     assert!(
         !extended.is_fully_plain(),
         "fixture precondition: the body must exercise the fallback"
     );
 
     let full = prove_ir
-        .instantiate_lysis::<F>(&HashMap::new())
-        .expect("instantiate_lysis");
-    let lean = prove_ir
-        .instantiate_lysis_lean::<F>(&HashMap::new())
-        .expect("instantiate_lysis_lean");
+        .instantiate::<F>(&HashMap::new(), None)
+        .expect("instantiate");
+    for slotted in [false, true] {
+        let bundle = prove_ir
+            .instantiate_sink::<F>(&HashMap::new(), None, slotted)
+            .expect("instantiate_sink");
+        assert!(
+            bundle.slot_catalog.is_none(),
+            "the extended-cable fallback never returns a SlotCatalog"
+        );
+        let lean = bundle.into_program();
 
-    assert_eq!(lean.instructions.len(), full.instructions.len());
-    for (l, f) in lean.instructions.iter().zip(full.instructions.iter()) {
-        assert_eq!(format!("{l:?}"), format!("{f:?}"));
+        assert_eq!(lean.instructions.len(), full.instructions.len());
+        for (l, f) in lean.instructions.iter().zip(full.instructions.iter()) {
+            assert_eq!(format!("{l:?}"), format!("{f:?}"));
+        }
+        assert_eq!(lean.next_var, full.next_var);
     }
-    assert_eq!(lean.next_var, full.next_var);
 }

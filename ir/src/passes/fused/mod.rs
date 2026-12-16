@@ -36,7 +36,7 @@ use std::sync::Arc;
 use diagnostics::SpanRange;
 use ir_forge::instantiate::LysisSinkBundle;
 use ir_forge::lysis_bridge::{instruction_from_kind_owned, ssa_var_from_node_id};
-use ir_forge::lysis_materialize::materialize_interner;
+use ir_forge::lysis_materialize::materialize_interner_with_catalog;
 use lysis::intern::{
     EmissionEvent, EmissionEventRef, IntoEmissionEvents, NodeInterner, NodeKey, SideEffect,
 };
@@ -194,6 +194,37 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
             Self::Fused { .. } => unreachable!(
                 "FusedInstructionStream::Fused always populates FusedStreamOutcome::proven_booleans"
             ),
+        }
+    }
+
+    /// `true` when the post-optimize stream contains a live
+    /// `PoseidonHash`. Borrowing scan over the emission events — nothing
+    /// is materialized or allocated.
+    pub fn has_poseidon(&self) -> bool {
+        match self {
+            Self::Fallback(program) => program
+                .iter()
+                .any(|inst| matches!(inst, Instruction::PoseidonHash { .. })),
+            Self::Fused {
+                interner,
+                dead,
+                taut,
+                folded,
+                ..
+            } => interner
+                .emission_events()
+                .expect("FusedInstructionStream::Fused always holds an eager interner")
+                .enumerate()
+                .any(|(e, event)| {
+                    !(dead[e] || taut[e] || folded.contains_key(&(e as u32)))
+                        && matches!(
+                            event,
+                            EmissionEventRef::Pure {
+                                key: NodeKey::PoseidonHash { .. },
+                                ..
+                            }
+                        )
+                }),
         }
     }
 
@@ -553,26 +584,49 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 next_var,
                 var_names,
                 input_spans,
-                ..
+                slot_catalog,
+                event_count,
             } => {
                 let mut instructions: Vec<Instruction<F>> = Vec::with_capacity(total_after);
-                let events = Box::new(
-                    interner
-                        .into_emission_events()
-                        .unwrap_or_else(|_| unreachable!("eager-mode checked above"))
-                        .enumerate(),
-                );
-                let iter = FusedInstructionIter::Fused {
-                    events,
+                let final_next_var = watermark.max(next_var);
+                let stream = Self::Fused {
+                    interner,
                     dead,
                     taut,
                     folded,
                     rewrites,
+                    event_count,
+                    total_after,
+                    watermark,
+                    next_var,
+                    var_names: HashMap::new(),
+                    input_spans: HashMap::new(),
+                    slot_catalog: None,
                 };
-                instructions.extend(iter);
+                let _ = stream.for_each_stream_item::<std::convert::Infallible>(|item| {
+                    match item {
+                        FusedStreamItem::Inst(inst) => instructions.push(inst),
+                        FusedStreamItem::InputSlot {
+                            result,
+                            slot,
+                            visibility,
+                        } => {
+                            let name = match slot_catalog.as_deref() {
+                                Some(cat) => cat.format_name(slot),
+                                None => format!("__slot_{}", slot.0),
+                            };
+                            instructions.push(Instruction::Input {
+                                result,
+                                name,
+                                visibility,
+                            });
+                        }
+                    }
+                    Ok(())
+                });
                 let mut program = IrProgram::<F>::new();
                 program.set_instructions(instructions);
-                program.set_next_var(watermark.max(next_var));
+                program.set_next_var(final_next_var);
                 program.var_names = var_names;
                 program.input_spans = input_spans;
                 program
@@ -743,18 +797,7 @@ fn reference_fallback_stream<F: FieldBackend>(
     (var_names, var_types, input_spans): MetadataMaps,
     slot_catalog: Option<&ir_core::SlotCatalog>,
 ) -> FusedStreamOutcome<F> {
-    let mut instructions = materialize_interner(interner);
-    if let Some(cat) = slot_catalog {
-        for inst in &mut instructions {
-            if let Instruction::Input { name, .. } = inst {
-                if let Some(raw) = name.strip_prefix("__slot_") {
-                    if let Ok(id) = raw.parse::<u32>() {
-                        *name = cat.format_name(ir_core::SlotId(id));
-                    }
-                }
-            }
-        }
-    }
+    let instructions = materialize_interner_with_catalog(interner, slot_catalog);
     // Mirror of the reassembly watermark formula used by the
     // materializing instantiate entries.
     let mut watermark: u64 = 0;

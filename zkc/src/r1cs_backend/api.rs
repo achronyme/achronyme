@@ -308,6 +308,17 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             .ok_or_else(|| R1CSError::UndeclaredVariable(name.to_string(), None))
     }
 
+    fn ensure_prime_matches_backend(&self) -> Result<(), R1CSError> {
+        if self.prime_id != F::PRIME_ID {
+            return Err(R1CSError::EvalError(format!(
+                "R1CSCompiler prime_id `{}` does not match field backend `{}`",
+                self.prime_id.name(),
+                F::PRIME_ID.name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Compile an SSA IR program into R1CS constraints.
     ///
     /// ```
@@ -320,23 +331,12 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     ///     None,
     /// )
     /// .unwrap()
-    /// .instantiate_lysis(&Default::default())
+    /// .instantiate(&Default::default(), None)
     /// .unwrap();
     /// let mut rc = R1CSCompiler::new();
     /// rc.compile_ir(&prog).unwrap();
     /// assert!(rc.cs.num_constraints() > 0);
     /// ```
-    fn ensure_prime_matches_backend(&self) -> Result<(), R1CSError> {
-        if self.prime_id != F::PRIME_ID {
-            return Err(R1CSError::EvalError(format!(
-                "R1CSCompiler prime_id `{}` does not match field backend `{}`",
-                self.prime_id.name(),
-                F::PRIME_ID.name()
-            )));
-        }
-        Ok(())
-    }
-
     pub fn compile_ir(&mut self, program: &IrProgram<F>) -> Result<(), R1CSError>
     where
         F: PoseidonParamsProvider,
@@ -347,9 +347,9 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.lc_map.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
-        let res = <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program);
-        self.flush_pending_mul();
-        res
+        // The trait impl flushes the trailing deferred `Mul` itself (on
+        // success and on error), so trait callers get the same guarantee.
+        <Self as constraints::ConstraintBackend<F>>::compile_ir(self, program)
     }
 
     /// Streaming counterpart of [`compile_ir`](Self::compile_ir): consume
@@ -371,10 +371,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         self.lc_map.clear();
         self.range_bounds.clear();
         self.divmod_cache.clear();
-        let res =
-            <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions);
-        self.flush_pending_mul();
-        res
+        // Trailing deferred `Mul` is flushed by the trait impl.
+        <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions)
     }
 
     /// Compile a single slotted internal input (`SlotId(u32)`) directly without
@@ -386,6 +384,10 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         slot: ir::SlotId,
         visibility: IrVisibility,
     ) {
+        debug_assert!(
+            self.compact_input_bindings,
+            "compile_input_slot requires compact_input_bindings"
+        );
         if self.pending_mul.is_some() {
             self.flush_pending_mul();
         }
@@ -488,9 +490,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         F: PoseidonParamsProvider,
         I: IntoIterator<Item = IrInstruction<F>>,
     {
-        let res =
-            <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions);
-        self.flush_pending_mul();
-        res
+        // The trait impl flushes the deferred `Mul` at the end of every
+        // batch, so a `Mul` + `AssertEq` pair never fuses across a seal.
+        <Self as constraints::ConstraintBackend<F>>::compile_instructions(self, instructions)
     }
 }

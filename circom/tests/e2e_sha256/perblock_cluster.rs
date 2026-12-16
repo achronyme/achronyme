@@ -73,8 +73,8 @@ fn sha256compression_perblock_diff() {
     let outs: HashSet<String> = compile_result.output_names.iter().cloned().collect();
     let mut program = compile_result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &outs)
-        .expect("instantiate_lysis");
+        .instantiate(&captures, Some(&outs))
+        .expect("instantiate");
     ir::passes::optimize(&mut program);
     let mut rc = R1CSCompiler::<Bn254Fr>::new();
     rc.compile_ir(&program).expect("R1CS compile");
@@ -168,7 +168,7 @@ fn cluster_size_diagnostic() {
             .collect();
 
         let mut program = prove_ir
-            .instantiate_lysis_with_outputs(&fe_captures, &compile_result.output_names)
+            .instantiate(&fe_captures, Some(&compile_result.output_names))
             .unwrap_or_else(|e| panic!("instantiate {name} failed: {e}"));
         ir::passes::optimize(&mut program);
 

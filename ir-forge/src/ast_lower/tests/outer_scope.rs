@@ -239,7 +239,7 @@ fn explicit_input_array_overrides_outer_scope_captures() {
             "explicit input array must not produce capture_arrays: {:?}",
             ir.capture_arrays
         );
-        ir.instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        ir.instantiate::<Bn254Fr>(&HashMap::new(), None)
             .expect("explicit input array must instantiate with empty captures");
     }
 
@@ -262,6 +262,6 @@ fn explicit_input_array_overrides_outer_scope_captures() {
     assert!(ir_bool.captures.is_empty());
     assert!(ir_bool.capture_arrays.is_empty());
     ir_bool
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
 }

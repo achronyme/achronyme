@@ -16,7 +16,7 @@ fn audit_bool_input_gets_range_check() {
         component_bodies: Default::default(),
     };
     let ir = prove_ir
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
     let range_checks = ir
         .instructions
@@ -45,7 +45,7 @@ fn audit_bool_array_input_gets_range_checks() {
         component_bodies: Default::default(),
     };
     let ir = prove_ir
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
     let range_checks = ir
         .instructions
@@ -64,9 +64,9 @@ fn audit_type_propagation() {
     )
     .unwrap();
     // Pre-Lysis ExtendedIrProgram carries accurate var_types in its own SSA space.
-    let ext = prove_ir
-        .instantiate_extended::<Bn254Fr>(&HashMap::new())
-        .unwrap();
+    let ext =
+        ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&prove_ir, &HashMap::new(), None)
+            .unwrap();
     let has_field = ext.body.iter().any(|i| {
         matches!(
             i,
@@ -87,7 +87,7 @@ fn audit_type_propagation() {
     // Post-Lysis IrProgram has renumbered SSA vars, so stale pre-Lysis
     // var_types MUST NOT be attached.
     let ir = prove_ir
-        .instantiate_lysis::<Bn254Fr>(&HashMap::new())
+        .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
     assert!(
         ir.var_types.is_empty(),

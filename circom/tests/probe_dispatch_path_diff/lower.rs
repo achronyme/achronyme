@@ -35,7 +35,7 @@ fn probe_lower_library_template_sha256_8() {
 
     let lysis_result = lower_result
         .prove_ir
-        .instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &lower_result.output_names);
+        .instantiate::<Bn254Fr>(&fe_captures, Some(&lower_result.output_names));
     match lysis_result {
         Ok(prog) => eprintln!("  Lysis OK — {} flat instructions", prog.len()),
         Err(e) => eprintln!("  Lysis FAILED: {e}"),
@@ -75,10 +75,12 @@ fn probe_lower_library_template_sha256_64() {
         .map(|k| (k.clone(), FieldElement::<Bn254Fr>::from_u64(64)))
         .collect();
 
-    let extended = lower_result
-        .prove_ir
-        .instantiate_with_outputs_extended::<Bn254Fr>(&fe_captures, &lower_result.output_names)
-        .expect("instantiate_extended succeeds");
+    let extended = ir_forge::test_utils::instantiate_extended::<Bn254Fr>(
+        &lower_result.prove_ir,
+        &fe_captures,
+        Some(&lower_result.output_names),
+    )
+    .expect("instantiate_extended succeeds");
 
     eprintln!();
     eprintln!("[ExtendedInstruction stats]");
@@ -89,7 +91,7 @@ fn probe_lower_library_template_sha256_64() {
     eprintln!("[Driving through Lysis]");
     let lysis_result = lower_result
         .prove_ir
-        .instantiate_lysis_with_outputs::<Bn254Fr>(&fe_captures, &lower_result.output_names);
+        .instantiate::<Bn254Fr>(&fe_captures, Some(&lower_result.output_names));
     match lysis_result {
         Ok(prog) => {
             eprintln!("  Lysis OK — {} flat instructions", prog.len());

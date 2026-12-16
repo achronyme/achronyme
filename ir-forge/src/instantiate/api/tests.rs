@@ -8,10 +8,54 @@ use crate::extended_program::ExtendedIrProgram;
 use crate::test_utils::compile_circuit;
 
 use super::direct_plain::drain_plain_extended_chunks_interned;
-use super::drain::lower_extended_with_chunk_drain;
-use super::trace::positive_usize_or_default;
+use super::lowering::positive_usize_or_default;
 
 type F = Bn254Fr;
+
+/// Walker reference for the direct-plain pins: route `extended` through
+/// the Walker → bytecode → executor cable into a chunk-draining
+/// interner (same window / chunk capacity the direct-plain subject
+/// uses) and hand every chunk to `chunk_consumer`.
+fn walker_chunk_drain(
+    extended: ExtendedIrProgram<F>,
+    window: usize,
+    chunk_capacity: usize,
+    chunk_consumer: &mut dyn FnMut(Vec<lysis::InstructionKind<F>>),
+) {
+    use crate::lysis_lift::Walker;
+    let program = Walker::<F>::new(lysis::expected_family::<F>())
+        .lower(extended.body)
+        .expect("walker lowers the body");
+    lysis::bytecode::validate(&program, &lysis::LysisConfig::default())
+        .expect("walker bytecode validates");
+    let mut sink = lysis::ChunkDrainingSink::<F>::with_streaming_window_chunked_capacity(
+        window,
+        chunk_capacity,
+        chunk_consumer,
+    );
+    lysis::execute(
+        &program,
+        &[],
+        &lysis::LysisConfig::for_internal_replay(),
+        &mut sink,
+    )
+    .expect("executor replays the walker bytecode");
+    sink.finalize();
+}
+
+/// Assert two materialized programs carry the identical instruction
+/// stream and watermark.
+fn assert_same_stream(subject: &ir_core::IrProgram<F>, reference: &ir_core::IrProgram<F>) {
+    assert_eq!(subject.instructions.len(), reference.instructions.len());
+    for (s, r) in subject
+        .instructions
+        .iter()
+        .zip(reference.instructions.iter())
+    {
+        assert_eq!(format!("{s:?}"), format!("{r:?}"));
+    }
+    assert_eq!(subject.next_var, reference.next_var);
+}
 
 #[test]
 fn positive_usize_or_default_rejects_missing_zero_and_invalid_values() {
@@ -129,8 +173,8 @@ fn direct_plain_drain_matches_walker_on_desugared_forms() {
         ]
     }
 
-    // Same window/capacity the drain entry defaults to, so chunk
-    // boundaries line up; we compare the flattened streams anyway.
+    // Same window/capacity on both sides, so chunk boundaries line
+    // up; we compare the flattened streams anyway.
     let window = 131_072;
     let chunk_capacity = 1_000_000;
 
@@ -142,13 +186,14 @@ fn direct_plain_drain_matches_walker_on_desugared_forms() {
     .expect("direct drain succeeds");
 
     // Reference: the same body routed through the Walker cable
-    // (`Walker → execute`) via the chunk-drain entry.
+    // (`Walker → execute`) into the same chunk-draining interner.
     let mut prog = ExtendedIrProgram::<F>::new();
     prog.body = sugar_body();
     prog.next_var = 16;
     let mut walker_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
-    lower_extended_with_chunk_drain(prog, &mut |chunk| walker_stream.extend(chunk))
-        .expect("walker drain succeeds");
+    walker_chunk_drain(prog, window, chunk_capacity, &mut |chunk| {
+        walker_stream.extend(chunk)
+    });
 
     assert_eq!(
         direct_stream.len(),
@@ -179,8 +224,8 @@ fn extended_emits_loop_unroll_for_for_loops() {
     let source = "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], arr[i]) }\nassert(out == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let extended = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
-        .expect("instantiate_extended");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_extended_inner");
     assert!(
         !extended.is_fully_plain(),
         "post-2.5 the body must contain at least one LoopUnroll"
@@ -201,8 +246,8 @@ fn metadata_propagates_through_extended_sink() {
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let extended = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
-        .expect("instantiate_extended");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_extended_inner");
     // Inputs should appear in var_names and var_types.
     assert!(
         !extended.var_names.is_empty(),
@@ -224,16 +269,16 @@ fn lean_instantiate_extended_skips_name_and_span_maps() {
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let lean = prove_ir
-        .instantiate_extended_lean::<F>(&HashMap::new())
-        .expect("instantiate_extended_lean");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, true)
+        .expect("instantiate_extended_inner (lean)");
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
 
     // Same body shape as the non-lean entry point.
     let full = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
-        .expect("instantiate_extended");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_extended_inner");
     assert_eq!(
         lean.body.len(),
         full.body.len(),
@@ -251,8 +296,8 @@ fn lean_instantiate_with_outputs_extended_skips_name_and_span_maps() {
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let outputs: std::collections::HashSet<String> = std::iter::once("out".to_string()).collect();
     let lean = prove_ir
-        .instantiate_with_outputs_extended_lean::<F>(&HashMap::new(), &outputs)
-        .expect("instantiate_with_outputs_extended_lean");
+        .instantiate_extended_inner::<F>(&HashMap::new(), Some(&outputs), true)
+        .expect("instantiate_extended_inner (lean, outputs)");
     assert!(lean.var_names.is_empty(), "lean must skip var_names");
     assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
     assert!(lean.var_types.is_empty(), "lean must skip var_types");
@@ -260,83 +305,32 @@ fn lean_instantiate_with_outputs_extended_skips_name_and_span_maps() {
 
 #[test]
 fn streaming_sink_with_outputs_path_leaves_metadata_empty() {
-    // Sibling of `streaming_sink_path_leaves_metadata_empty` for the
-    // `_with_outputs` variant. The two share dispatch through
-    // `lower_extended_to_sink(_, false)`, but pinning both heads
-    // separately keeps the contract enforced if they ever diverge.
+    // Sibling of `streaming_sink_path_leaves_metadata_empty` with the
+    // public-output projection, on both the unslotted and slotted
+    // walks. They share dispatch, but pinning each head separately
+    // keeps the contract enforced if they ever diverge.
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let outputs: std::collections::HashSet<String> = std::iter::once("out".to_string()).collect();
-    let bundle = prove_ir
-        .instantiate_lysis_sink_with_outputs::<F>(&HashMap::new(), &outputs)
-        .expect("instantiate_lysis_sink_with_outputs");
-    assert!(bundle.var_names.is_empty(), "var_names must be empty");
-    assert!(bundle.var_types.is_empty(), "var_types must be empty");
-    assert!(bundle.input_spans.is_empty(), "input_spans must be empty");
-}
-
-#[test]
-fn chunk_drain_path_delivers_full_emission_stream() {
-    // Contract pin: the chunk-draining entry point
-    // (`instantiate_lysis_drain_with_outputs`) delivers exactly
-    // the same emission stream that the streaming sink path
-    // would produce, just routed through the consumer closure
-    // instead of accumulating in `streaming_chunks`. On a tiny
-    // circuit the stream is a single partial chunk, drained at
-    // `sink.finalize()` time.
-    use std::cell::RefCell;
-    let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
-    let prove_ir = compile_circuit(source).expect("compile_circuit");
-    let outputs: std::collections::HashSet<String> = std::iter::once("out".to_string()).collect();
-
-    // Reference: collect the emission stream via the streaming
-    // sink path.
-    let reference_bundle = prove_ir
-        .instantiate_lysis_sink_with_outputs::<F>(&HashMap::new(), &outputs)
-        .expect("reference instantiate_lysis_sink_with_outputs");
-    let reference_stream: Vec<_> = reference_bundle.sink.into_chunked_iter().collect();
-
-    // Subject: collect the emission stream via the chunk-drain
-    // entry point's consumer closure.
-    let received: RefCell<Vec<lysis::InstructionKind<F>>> = RefCell::new(Vec::new());
-    let mut consumer = |chunk: Vec<lysis::InstructionKind<F>>| {
-        received.borrow_mut().extend(chunk);
-    };
-    let mut drain_bundle = prove_ir
-        .instantiate_lysis_drain_with_outputs::<F>(&HashMap::new(), &outputs, &mut consumer)
-        .expect("instantiate_lysis_drain_with_outputs");
-
-    // The drain bundle's residual sink carries the dedup state
-    // but the emission buffer is empty.
-    assert!(
-        drain_bundle.residual_sink.take_sealed_chunks().is_empty(),
-        "drain residual sink should have no sealed chunks left"
-    );
-    assert!(
-        drain_bundle.residual_sink.drain_all_chunks().is_empty(),
-        "drain residual sink should have no partial chunk left either"
-    );
-
-    let drained = received.into_inner();
-    assert_eq!(
-        drained.len(),
-        reference_stream.len(),
-        "drain path must deliver the same number of instructions"
-    );
-    for (i, (d, r)) in drained.iter().zip(reference_stream.iter()).enumerate() {
+    for slotted in [false, true] {
+        let bundle = prove_ir
+            .instantiate_sink::<F>(&HashMap::new(), Some(&outputs), slotted)
+            .expect("instantiate_sink");
+        assert!(bundle.var_names.is_empty(), "var_names must be empty");
+        assert!(bundle.var_types.is_empty(), "var_types must be empty");
+        assert!(bundle.input_spans.is_empty(), "input_spans must be empty");
         assert_eq!(
-            format!("{d:?}"),
-            format!("{r:?}"),
-            "instruction {i} diverges between drain and streaming-sink paths"
+            bundle.slot_catalog.is_some(),
+            slotted,
+            "an all-Plain walk returns a SlotCatalog exactly when slotted"
         );
     }
 }
 
 #[test]
 fn streaming_sink_path_leaves_metadata_empty() {
-    // Contract pin: the streaming entry points
-    // (`instantiate_lysis_sink`, `instantiate_lysis_sink_with_outputs`)
-    // drop the four metadata maps before the Walker runs. The bundle's
+    // Contract pin: the streaming entry point (`instantiate_sink`)
+    // never builds the metadata maps. The bundle's
     // metadata fields are exposed for type-shape compatibility with the
     // reassembly bundle and must be empty on this path — restoring them
     // would coexist with the executor working set on multi-million-
@@ -347,15 +341,15 @@ fn streaming_sink_path_leaves_metadata_empty() {
     // populated on the reassembly path before checking the streaming path
     // empties them.
     let extended = prove_ir
-        .instantiate_extended::<F>(&HashMap::new())
-        .expect("instantiate_extended");
+        .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_extended_inner");
     assert!(
         !extended.var_names.is_empty(),
         "fixture precondition: extended.var_names must be populated"
     );
     let bundle = prove_ir
-        .instantiate_lysis_sink::<F>(&HashMap::new())
-        .expect("instantiate_lysis_sink");
+        .instantiate_sink::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_sink");
     assert!(
         bundle.var_names.is_empty(),
         "streaming sink path must leave var_names empty"
@@ -371,53 +365,141 @@ fn streaming_sink_path_leaves_metadata_empty() {
 }
 
 #[test]
-fn lean_lysis_materialize_matches_full_instruction_stream() {
-    // Contract pin for the lean materializing entry points: identical
-    // instruction stream and watermark, empty metadata maps. Prove-bound
-    // callers rely on the stream identity for bit-identical constraint
-    // output across the lean and full instantiates.
+fn sink_materialize_matches_full_instruction_stream() {
+    // Contract pin for the streaming entry point: materializing its
+    // bundle yields the identical instruction stream and watermark as
+    // `instantiate`, with empty metadata maps. Prove-bound callers rely
+    // on the stream identity for bit-identical constraint output across
+    // the streaming and materialized instantiates.
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
 
     let full = prove_ir
-        .instantiate_lysis::<F>(&HashMap::new())
-        .expect("instantiate_lysis");
+        .instantiate::<F>(&HashMap::new(), None)
+        .expect("instantiate");
+    assert!(
+        !full.var_names.is_empty(),
+        "materialized entry keeps var_names"
+    );
     let lean = prove_ir
-        .instantiate_lysis_lean::<F>(&HashMap::new())
-        .expect("instantiate_lysis_lean");
+        .instantiate_sink::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_sink")
+        .into_program();
 
-    assert_eq!(lean.instructions.len(), full.instructions.len());
-    for (l, f) in lean.instructions.iter().zip(full.instructions.iter()) {
-        assert_eq!(format!("{l:?}"), format!("{f:?}"));
-    }
-    assert_eq!(lean.next_var, full.next_var);
-    assert!(lean.var_names.is_empty(), "lean must skip var_names");
-    assert!(lean.var_types.is_empty(), "lean must skip var_types");
-    assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
+    assert_same_stream(&lean, &full);
+    assert!(lean.var_names.is_empty(), "sink must skip var_names");
+    assert!(lean.var_types.is_empty(), "sink must skip var_types");
+    assert!(lean.input_spans.is_empty(), "sink must skip input_spans");
 }
 
 #[test]
-fn lean_lysis_materialize_with_outputs_matches_full_instruction_stream() {
+fn sink_materialize_with_outputs_matches_full_instruction_stream() {
     // Sibling pin for the public-output variant.
     let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
     let prove_ir = compile_circuit(source).expect("compile_circuit");
     let outputs: std::collections::HashSet<String> = std::iter::once("out".to_string()).collect();
 
     let full = prove_ir
-        .instantiate_lysis_with_outputs::<F>(&HashMap::new(), &outputs)
-        .expect("instantiate_lysis_with_outputs");
+        .instantiate::<F>(&HashMap::new(), Some(&outputs))
+        .expect("instantiate");
     let lean = prove_ir
-        .instantiate_lysis_lean_with_outputs::<F>(&HashMap::new(), &outputs)
-        .expect("instantiate_lysis_lean_with_outputs");
+        .instantiate_sink::<F>(&HashMap::new(), Some(&outputs), false)
+        .expect("instantiate_sink")
+        .into_program();
 
-    assert_eq!(lean.instructions.len(), full.instructions.len());
-    for (l, f) in lean.instructions.iter().zip(full.instructions.iter()) {
-        assert_eq!(format!("{l:?}"), format!("{f:?}"));
+    assert_same_stream(&lean, &full);
+    assert!(lean.var_names.is_empty(), "sink must skip var_names");
+    assert!(lean.var_types.is_empty(), "sink must skip var_types");
+    assert!(lean.input_spans.is_empty(), "sink must skip input_spans");
+}
+
+#[test]
+fn slotted_sink_materializes_to_the_unslotted_stream() {
+    // `into_program` resolves every `InputSlot` through the bundle's
+    // SlotCatalog, while preserving literal root inputs even when their
+    // name happens to start with `__slot_`.
+    let source = "public out\nwitness __slot_0\nlet s = __slot_0 + __slot_0;\nassert(s == out)";
+    let prove_ir = compile_circuit(source).expect("compile_circuit");
+
+    let unslotted = prove_ir
+        .instantiate_sink::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_sink")
+        .into_program();
+    let bundle = prove_ir
+        .instantiate_sink::<F>(&HashMap::new(), None, true)
+        .expect("instantiate_sink (slotted)");
+    assert!(bundle.slot_catalog.is_some(), "all-Plain walk is slotted");
+    let slotted = bundle.into_program();
+    assert_same_stream(&slotted, &unslotted);
+
+    // Exercise a real `InstructionKind::InputSlot` alongside a literal
+    // `InstructionKind::Input { name: "__slot_0" }` and an out-of-range
+    // literal `__slot_99` in the same bundle.
+    use lysis::{InstructionKind, InterningSink, IrSink, Visibility};
+    let mut catalog = ir_core::SlotCatalog::new();
+    let slot = catalog.alloc_local(ir_core::slot_catalog::ROOT_COMP, "sub.sig");
+    let mut sink = InterningSink::<F>::without_span_tracking();
+    let id0 = sink.fresh_id();
+    sink.emit_effect(InstructionKind::Input {
+        result: id0,
+        name: "__slot_0".into(),
+        visibility: Visibility::Public,
+    });
+    let id1 = sink.fresh_id();
+    sink.emit_effect(InstructionKind::InputSlot {
+        result: id1,
+        slot,
+        visibility: Visibility::Witness,
+    });
+    let id2 = sink.fresh_id();
+    sink.emit_effect(InstructionKind::Input {
+        result: id2,
+        name: "__slot_99".into(),
+        visibility: Visibility::Witness,
+    });
+    let prog = crate::LysisSinkBundle {
+        sink,
+        next_var: 0,
+        var_names: HashMap::new(),
+        var_types: HashMap::new(),
+        input_spans: HashMap::new(),
+        slot_catalog: Some(catalog),
     }
-    assert_eq!(lean.next_var, full.next_var);
-    assert!(lean.var_names.is_empty(), "lean must skip var_names");
-    assert!(lean.var_types.is_empty(), "lean must skip var_types");
-    assert!(lean.input_spans.is_empty(), "lean must skip input_spans");
+    .into_program();
+    let names: Vec<&str> = prog
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            Instruction::Input { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["__slot_0", "sub.sig", "__slot_99"]);
+}
+
+#[test]
+fn empty_output_set_is_equivalent_to_none() {
+    let source = "public out\nwitness x\nlet s = x + x;\nassert(s == out)";
+    let prove_ir = compile_circuit(source).expect("compile_circuit");
+    let empty = std::collections::HashSet::new();
+
+    let none = prove_ir
+        .instantiate::<F>(&HashMap::new(), None)
+        .expect("instantiate");
+    let some_empty = prove_ir
+        .instantiate::<F>(&HashMap::new(), Some(&empty))
+        .expect("instantiate");
+    assert_same_stream(&some_empty, &none);
+
+    let sink_none = prove_ir
+        .instantiate_sink::<F>(&HashMap::new(), None, false)
+        .expect("instantiate_sink")
+        .into_program();
+    let sink_some_empty = prove_ir
+        .instantiate_sink::<F>(&HashMap::new(), Some(&empty), false)
+        .expect("instantiate_sink")
+        .into_program();
+    assert_same_stream(&sink_some_empty, &sink_none);
 }
 
 #[test]
@@ -469,7 +551,7 @@ fn for_loop_with_if_eager_unrolls_without_emitting_both_branches() {
     };
 
     let lysis = prove_ir
-        .instantiate_lysis::<F>(&HashMap::new())
+        .instantiate::<F>(&HashMap::new(), None)
         .expect("lysis instantiate");
 
     let assert_eqs = lysis
@@ -518,8 +600,9 @@ fn decompose_result_var_is_bound_and_readable_downstream_in_lysis() {
     ext.body = body.clone();
     ext.next_var = 6;
     let mut walker_stream: Vec<lysis::InstructionKind<F>> = Vec::new();
-    lower_extended_with_chunk_drain(ext, &mut |chunk| walker_stream.extend(chunk))
-        .expect("walker drain must bind Decompose.result");
+    walker_chunk_drain(ext, 131_072, 1_000_000, &mut |chunk| {
+        walker_stream.extend(chunk)
+    });
     assert!(
         walker_stream
             .iter()

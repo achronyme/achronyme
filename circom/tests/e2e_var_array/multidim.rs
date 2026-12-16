@@ -140,7 +140,7 @@ fn var_array_2d_row_from_call_standalone() {
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     ir::passes::optimize(&mut program);
 
@@ -208,7 +208,7 @@ fn var_array_2d_row_from_call_wrapped() {
         .collect();
     result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed (inlined): {e}"));
 }
 
@@ -242,7 +242,7 @@ fn var_array_expr_bound_loop_read_standalone() {
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     ir::passes::optimize(&mut program);
 
@@ -331,7 +331,7 @@ fn signal_array_2d_main_template_seeds_strides() {
         .collect();
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&fe_captures, &result.output_names)
+        .instantiate(&fe_captures, Some(&result.output_names))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     ir::passes::optimize(&mut program);
 

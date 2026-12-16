@@ -92,8 +92,8 @@ fn emit_ach_fixture<F: FieldBackend, W: Write>(w: &mut W, label: &str, rel_path:
     let prove_ir = ProveIrCompiler::<F>::compile_circuit(&source, Some(&full_path))
         .unwrap_or_else(|e| panic!("compile_circuit failed on {rel_path}: {e:?}"));
     let mut prog: IrProgram<F> = prove_ir
-        .instantiate_lysis(&HashMap::new())
-        .unwrap_or_else(|e| panic!("instantiate_lysis failed on {rel_path}: {e:?}"));
+        .instantiate(&HashMap::new(), None)
+        .unwrap_or_else(|e| panic!("instantiate failed on {rel_path}: {e:?}"));
     let (_stats, cert) = optimize_with_cert(&mut prog);
     write_ir_cert(w, label, &cert).expect("write_ir_cert");
 }
@@ -985,13 +985,15 @@ fn formal_ir_fused_fast_and_reference_fallback_parity() {
             let prove_ir =
                 ProveIrCompiler::<Bn254Fr>::compile_circuit(&source, Some(&full_path)).unwrap();
 
-            let mut reference: IrProgram<Bn254Fr> =
-                prove_ir.instantiate_lysis_lean(&HashMap::new()).unwrap();
+            let mut reference: IrProgram<Bn254Fr> = prove_ir
+                .instantiate_sink(&HashMap::new(), None, false)
+                .unwrap()
+                .into_program();
             let (_stats, mut cert) = optimize_with_cert(&mut reference);
             let ref_post = reference.instructions;
 
             let bundle = prove_ir
-                .instantiate_lysis_lean_sink::<Bn254Fr>(&HashMap::new())
+                .instantiate_sink::<Bn254Fr>(&HashMap::new(), None, false)
                 .unwrap();
             let outcome = ir::passes::fused::optimize_lean_sink(bundle);
             assert_eq!(

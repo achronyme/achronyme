@@ -328,6 +328,10 @@ impl SlotCatalog {
     /// Get or create a direct child component node under `parent` for `seg`
     /// (which may itself contain `.` segments, walked left-to-right).
     pub fn get_or_create_child(&mut self, mut parent: u32, seg: &str) -> u32 {
+        debug_assert!(
+            parent == ROOT_COMP || (parent as usize) < self.comps.len(),
+            "invalid parent component id {parent} (pass ROOT_COMP for root)"
+        );
         for part in seg.split('.') {
             if part.is_empty() {
                 continue;

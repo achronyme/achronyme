@@ -111,7 +111,7 @@ pub fn run_circom_test(circom_path: &Path) -> TestResult {
     }
 
     // Instantiate (with output support — outputs become public R1CS wires)
-    let mut program = match prove_ir.instantiate_lysis_with_outputs(&fe_captures, &output_names) {
+    let mut program = match prove_ir.instantiate(&fe_captures, Some(&output_names)) {
         Ok(p) => p,
         Err(e) => {
             return TestResult {

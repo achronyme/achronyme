@@ -1,7 +1,7 @@
 //! Fuzz target: ProveIR instantiate.
 //!
 //! Pre-compiles a small ProveIR fixture once at first invocation, then
-//! feeds `ProveIR::instantiate_lysis` random capture maps derived from
+//! feeds `ProveIR::instantiate` random capture maps derived from
 //! the libfuzzer byte stream. Oracle: any `Err(LysisInstantiateError)`
 //! is a valid graceful failure (missing capture, walker rejection,
 //! materialise error). A panic is a hard fuzz failure.
@@ -32,7 +32,7 @@
 //! ## Discriminator (verified during development)
 //!
 //! Inserted a synthetic `panic!("synthetic discriminator")` at the
-//! top of `ProveIR::instantiate_lysis` (`ir-forge/src/instantiate/api.rs`)
+//! top of `ProveIR::instantiate` (`ir-forge/src/instantiate/api.rs`)
 //! and ran `cargo +nightly fuzz run fuzz_proveir_instantiate
 //! -- -max_total_time=15`. Crash triggered immediately on the first
 //! iteration that produced ≥ 25 bytes. Reverted before this commit.
@@ -54,7 +54,7 @@ use memory::{Bn254Fr, FieldElement};
 
 /// Compile a fixed prove block once and reuse across iterations.
 /// `assert_eq(a * b, out)` exercises Mul + AssertEq via Lysis's Walker —
-/// shape that closes under `instantiate_lysis`. Outer scope declares
+/// shape that closes under `instantiate`. Outer scope declares
 /// `a`, `b`, `out`; `out` is published, so the captures the
 /// instantiator validates against are `a` and `b` (everything else
 /// missing → `Err`).
@@ -109,5 +109,5 @@ fuzz_target!(|data: &[u8]| {
     // - Ok(IrProgram): full Walker → InterningSink → materialise succeeded.
     // - Err(LysisInstantiateError): instantiate-side (missing capture,
     //   etc.) or Lysis-side (walker rejection) graceful failure.
-    let _ = prove_ir.instantiate_lysis(&captures);
+    let _ = prove_ir.instantiate(&captures, None);
 });

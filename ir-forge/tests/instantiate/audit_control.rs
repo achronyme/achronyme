@@ -71,7 +71,7 @@ fn audit_instantiate_rejects_huge_capture_loop() {
     )]
     .into_iter()
     .collect();
-    let err = prove_ir.instantiate_lysis(&captures).unwrap_err();
+    let err = prove_ir.instantiate(&captures, None).unwrap_err();
     assert!(
         matches!(
             err,

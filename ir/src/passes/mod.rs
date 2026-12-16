@@ -54,7 +54,7 @@ pub struct OptimizeStats {
 ///     None,
 /// )
 /// .unwrap()
-/// .instantiate_lysis(&Default::default())
+/// .instantiate(&Default::default(), None)
 /// .unwrap();
 /// let before = prog.len();
 /// let stats = optimize(&mut prog);

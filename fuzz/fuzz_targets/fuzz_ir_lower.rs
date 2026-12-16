@@ -2,7 +2,7 @@
 //!
 //! Feeds arbitrary source code through the full parser → ProveIR → Lysis
 //! lowering pipeline (`ProveIrCompiler::compile_circuit` +
-//! `ProveIR::instantiate_lysis`). No stage should panic on any input.
+//! `ProveIR::instantiate`). No stage should panic on any input.
 //!
 //! Inputs must carry a `circuit name(...) { ... }` declaration to get past
 //! the front door; anything else exercises the parser and the rejection path.
@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(prove_ir) =
             ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(source, None)
         {
-            let _ = prove_ir.instantiate_lysis::<memory::Bn254Fr>(&HashMap::new());
+            let _ = prove_ir.instantiate::<memory::Bn254Fr>(&HashMap::new(), None);
         }
     }
 });

@@ -59,10 +59,10 @@ fn main() {
     let outs: HashSet<String> = result.output_names.iter().cloned().collect();
     snapshot("after captures + outputs", t0);
 
-    eprintln!("\n[3/4] instantiate_lysis_with_outputs (Lysis VM run → IR program) ...");
+    eprintln!("\n[3/4] instantiate (Lysis VM run → IR program) ...");
     let mut program = result
         .prove_ir
-        .instantiate_lysis_with_outputs(&captures, &outs)
+        .instantiate(&captures, Some(&outs))
         .unwrap_or_else(|e| panic!("instantiate failed: {e}"));
     snapshot("after instantiate", t0);
 

@@ -41,7 +41,7 @@ fn instantiate_missing_capture_error() {
         capture_arrays: vec![],
         component_bodies: Default::default(),
     };
-    let result = prove_ir.instantiate_lysis::<Bn254Fr>(&HashMap::new());
+    let result = prove_ir.instantiate::<Bn254Fr>(&HashMap::new(), None);
     assert!(result.is_err(), "should fail with missing capture");
 }
 
@@ -87,7 +87,7 @@ fn audit_capture_both_is_witness_input() {
         [("n".to_string(), FieldElement::<Bn254Fr>::from_u64(3))]
             .into_iter()
             .collect();
-    let ir = prove_ir.instantiate_lysis(&captures).unwrap();
+    let ir = prove_ir.instantiate(&captures, None).unwrap();
     // n should be a witness Input (not just a Const)
     let witness_inputs: Vec<&str> = ir
         .instructions
@@ -134,7 +134,7 @@ fn audit_both_capture_emits_assert_eq() {
         [("n".to_string(), FieldElement::<Bn254Fr>::from_u64(3))]
             .into_iter()
             .collect();
-    let ir = prove_ir.instantiate_lysis(&captures).unwrap();
+    let ir = prove_ir.instantiate(&captures, None).unwrap();
     // Should have at least one AssertEq constraining capture n to its constant
     let assert_eqs = ir
         .instructions

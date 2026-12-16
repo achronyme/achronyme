@@ -1,7 +1,7 @@
 use crate::error::ProveIrError;
 use crate::lysis_roundtrip::RoundTripError;
 
-/// Errors raised by the `instantiate_lysis*` family. Bridges
+/// Errors raised by `ProveIR::instantiate` / `ProveIR::instantiate_sink`. Bridges
 /// [`ProveIrError`] (instantiate side) and [`RoundTripError`] (Lysis
 /// pipeline side) into one variant the caller can match against.
 #[derive(Debug)]
@@ -17,8 +17,8 @@ pub enum LysisInstantiateError {
 impl std::fmt::Display for LysisInstantiateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Instantiate(e) => write!(f, "instantiate_lysis: instantiate-side error: {e}"),
-            Self::Lysis(e) => write!(f, "instantiate_lysis: lysis-side error: {e}"),
+            Self::Instantiate(e) => write!(f, "instantiate: instantiate-side error: {e}"),
+            Self::Lysis(e) => write!(f, "instantiate: lysis-side error: {e}"),
         }
     }
 }

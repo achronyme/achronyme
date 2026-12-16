@@ -137,9 +137,10 @@ remain bound by their digest. Keep this file with the ceremony artifacts;
 finalization rejects missing, mismatched, or tampered export evidence before
 creating a trusted-key store.
 
-Use `--low-memory` for a large optimized R1CS export. It cannot be combined
-with `--no-optimize`, `--dump-ir`, or `--circuit-stats`, because those modes
-require metadata the bounded path deliberately does not retain.
+Optimized R1CS exports always run the bounded streaming pipeline; no flag
+selects it, and `--circuit-stats` reads the same stream without changing it.
+`--no-optimize` and `--dump-ir` materialize the full IR program instead, so
+avoid them for a large export.
 
 Treat input files and `.wtns` artifacts as confidential whenever they contain
 private witnesses. A phase-2 contributor needs the initial zkey, not the
