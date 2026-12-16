@@ -301,3 +301,66 @@ fn extended_sink_records_input_span_in_metadata() {
     sink.set_input_span("y".into(), span.clone());
     assert_eq!(metadata.get_input_span("y"), Some(&span));
 }
+
+#[test]
+fn extended_sink_abort_drops_the_loop_body_and_rebalances() {
+    // for i in .. { Mul; for j in .. { Mul <aborted> } }: the aborted
+    // inner body vanishes, the outer loop still closes normally and
+    // later pushes land in the outer scope again.
+    let mut body: Vec<ExtendedInstruction<F>> = Vec::new();
+    let mut metadata = IrProgram::<F>::new();
+    let mut sink = ExtendedSink::new(&mut body, &mut metadata);
+
+    let i = sink.fresh_var();
+    sink.begin_symbolic_loop();
+    let kept = sink.fresh_var();
+    sink.push_inst(
+        Instruction::Mul {
+            result: kept,
+            lhs: i,
+            rhs: i,
+        },
+        None,
+    );
+
+    let j = sink.fresh_var();
+    sink.begin_symbolic_loop();
+    let dropped = sink.fresh_var();
+    sink.push_inst(
+        Instruction::Mul {
+            result: dropped,
+            lhs: j,
+            rhs: j,
+        },
+        None,
+    );
+    sink.abort_symbolic_loop();
+
+    sink.finish_symbolic_loop(i, 0, 3);
+    let after = sink.fresh_var();
+    sink.push_inst(
+        Instruction::Const {
+            result: after,
+            value: fe(7),
+        },
+        None,
+    );
+
+    assert_eq!(body.len(), 2, "outer LoopUnroll + trailing Const");
+    match &body[0] {
+        ExtendedInstruction::LoopUnroll {
+            body: outer_body, ..
+        } => {
+            assert_eq!(outer_body.len(), 1, "the aborted inner loop left no node");
+            assert!(matches!(
+                outer_body[0],
+                ExtendedInstruction::Plain(Instruction::Mul { result, .. }) if result == kept
+            ));
+        }
+        other => panic!("expected LoopUnroll, got {other:?}"),
+    }
+    assert!(matches!(
+        body[1],
+        ExtendedInstruction::Plain(Instruction::Const { .. })
+    ));
+}

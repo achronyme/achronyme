@@ -162,6 +162,12 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
         }
     }
 
+    fn abort_symbolic_loop(&mut self) {
+        self.loop_frames
+            .pop()
+            .expect("abort_symbolic_loop without matching begin_symbolic_loop");
+    }
+
     fn push_symbolic_indexed_effect(
         &mut self,
         kind: IndexedEffectKind,

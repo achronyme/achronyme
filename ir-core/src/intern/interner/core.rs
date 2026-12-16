@@ -202,11 +202,12 @@ impl<F: FieldBackend> NodeInterner<F> {
             .map(|(k, _)| k)
     }
 
-    /// Look up the deterministic structural hash for a pure node.
     /// `O(log n)` variant of [`Self::key_of`] for the eager interner,
-    /// whose pure table is append-only and therefore ordered by id.
-    /// Returns `None` for opaque (side-effect) ids. A windowed
-    /// interner evicts and reorders, so it falls back to the scan.
+    /// whose pure table is append-only and therefore ordered by id
+    /// (opaque reservations only leave gaps in the sequence). Returns
+    /// `None` for opaque (side-effect) ids and unallocated ids. A
+    /// windowed interner evicts and reorders, so it falls back to the
+    /// scan — and answers `None` for nodes evicted from the window.
     pub fn pure_key_of(&self, id: NodeId) -> Option<&NodeKey<F>> {
         if self.window_size.is_some() {
             return self.key_of(id);
@@ -214,6 +215,7 @@ impl<F: FieldBackend> NodeInterner<F> {
         self.nodes.key_by_ascending_id(id)
     }
 
+    /// Look up the deterministic structural hash for a pure node.
     pub fn hash_of(&self, id: NodeId) -> Option<u64> {
         self.nodes
             .iter()

@@ -142,8 +142,14 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             }
             Ok(())
         });
-        self.sink
-            .finish_symbolic_loop(iter_var, start as i64, end as i64);
+        match result {
+            Ok(()) => self
+                .sink
+                .finish_symbolic_loop(iter_var, start as i64, end as i64),
+            // A body that failed mid-emission is truncated: drop it
+            // instead of folding (or replaying) the partial stream.
+            Err(_) => self.sink.abort_symbolic_loop(),
+        }
         result
     }
 

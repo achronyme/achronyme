@@ -152,6 +152,112 @@ fn key_of_round_trips() {
 }
 
 #[test]
+fn pure_key_of_resolves_pure_ids_around_opaque_gaps() {
+    // Eager mode binary-searches the pure table by id. Opaque
+    // reservations leave gaps of every width between pure ids
+    // (leading, single, runs, trailing) without breaking the order.
+    let mut ix = NodeInterner::<Bn254Fr>::new();
+    let mut pure: Vec<(NodeId, NodeKey<Bn254Fr>)> = Vec::new();
+    let mut opaque: Vec<NodeId> = Vec::new();
+
+    assert_eq!(ix.pure_key_of(NodeId::from_zero_based(0)), None);
+
+    opaque.push(ix.reserve_opaque_id());
+    for round in 0..40u64 {
+        let key = NodeKey::Const(fe(round + 1));
+        let id = ix.intern_pure(key.clone(), SpanRange::UNKNOWN);
+        pure.push((id, key));
+        // A dedup hit allocates nothing and must not disturb lookups.
+        assert_eq!(
+            ix.intern_pure(NodeKey::Const(fe(1)), SpanRange::UNKNOWN),
+            pure[0].0
+        );
+        if let [.., (a, _), (b, _)] = pure[..] {
+            let key = NodeKey::Add(a, b);
+            let id = ix.intern_pure(key.clone(), SpanRange::UNKNOWN);
+            pure.push((id, key));
+        }
+        for _ in 0..round % 4 {
+            opaque.push(ix.reserve_opaque_id());
+        }
+        // Checked after every round, so each prefix length — and with
+        // it each binary-search shape — is exercised.
+        for (id, key) in &pure {
+            assert_eq!(ix.pure_key_of(*id), Some(key), "pure id {id:?}");
+            assert_eq!(ix.pure_key_of(*id), ix.key_of(*id));
+        }
+        for id in &opaque {
+            assert_eq!(ix.pure_key_of(*id), None, "opaque id {id:?}");
+        }
+    }
+    opaque.push(ix.reserve_opaque_id());
+
+    assert_eq!(ix.pure_len(), pure.len());
+    assert_eq!(ix.total_node_ids(), (pure.len() + opaque.len()) as u64);
+    assert_eq!(ix.pure_key_of(*opaque.last().unwrap()), None);
+    // Ids past the watermark were never allocated.
+    let next = ix.total_node_ids() as usize;
+    assert_eq!(ix.pure_key_of(NodeId::from_zero_based(next)), None);
+    assert_eq!(ix.pure_key_of(NodeId::from_zero_based(next + 1_000)), None);
+}
+
+#[test]
+fn pure_key_of_in_streaming_mode_tracks_the_window() {
+    // Window = 3: the table evicts FIFO and reorders on eviction, so
+    // lookups scan. Evicted pure ids answer `None`, residents their
+    // key, and an opaque id in between never resolves.
+    let mut ix = NodeInterner::<Bn254Fr>::with_streaming_window(3);
+    let mut pure: Vec<(NodeId, NodeKey<Bn254Fr>)> = Vec::new();
+    fn intern(
+        ix: &mut NodeInterner<Bn254Fr>,
+        pure: &mut Vec<(NodeId, NodeKey<Bn254Fr>)>,
+        key: NodeKey<Bn254Fr>,
+    ) -> NodeId {
+        let id = ix.intern_pure(key.clone(), SpanRange::UNKNOWN);
+        pure.push((id, key));
+        id
+    }
+    let c1 = intern(&mut ix, &mut pure, NodeKey::Const(fe(1)));
+    let c2 = intern(&mut ix, &mut pure, NodeKey::Const(fe(2)));
+    let opaque = ix.reserve_opaque_id();
+    let sum = intern(&mut ix, &mut pure, NodeKey::Add(c1, c2));
+
+    // Nothing evicted yet: every pure id resolves.
+    for (id, key) in &pure {
+        assert_eq!(ix.pure_key_of(*id), Some(key));
+    }
+    assert_eq!(ix.pure_key_of(opaque), None);
+
+    let diff = intern(&mut ix, &mut pure, NodeKey::Sub(c1, opaque));
+    let neg = intern(&mut ix, &mut pure, NodeKey::Neg(sum));
+    let prod = intern(&mut ix, &mut pure, NodeKey::Mul(diff, neg));
+    assert_eq!(ix.pure_len(), 3);
+
+    let (evicted, resident) = pure.split_at(pure.len() - 3);
+    assert_eq!(evicted.len(), 3);
+    for (id, _) in evicted {
+        assert_eq!(ix.pure_key_of(*id), None, "evicted id {id:?}");
+    }
+    for (id, key) in resident {
+        assert_eq!(ix.pure_key_of(*id), Some(key), "resident id {id:?}");
+    }
+    assert_eq!(ix.pure_key_of(opaque), None);
+    assert_eq!(
+        ix.pure_key_of(NodeId::from_zero_based(ix.total_node_ids() as usize)),
+        None
+    );
+
+    // An evicted `Const` still dedups through the eternal tier, but
+    // that does not put its key back in the window.
+    assert_eq!(
+        ix.intern_pure(NodeKey::Const(fe(1)), SpanRange::UNKNOWN),
+        c1
+    );
+    assert_eq!(ix.pure_key_of(c1), None);
+    assert!(ix.pure_key_of(prod).is_some());
+}
+
+#[test]
 fn hash_of_stable_across_lookups() {
     let mut ix = NodeInterner::<Bn254Fr>::new();
     let a = ix.intern_pure(NodeKey::Const(fe(7)), SpanRange::UNKNOWN);

@@ -17,7 +17,6 @@ diagnostics = { path = "../diagnostics" }
 artik = { path = "../artik" }
 ir-core = { path = "../ir-core" }
 ir-forge = { path = "../ir-forge" }
-smallvec = "1"
 rustc-hash = "2"
 
 [dev-dependencies]
