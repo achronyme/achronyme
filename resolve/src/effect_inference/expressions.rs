@@ -86,20 +86,6 @@ impl ExpressionCollector<'_> {
                 }
                 effects
             }
-            // Structured concurrency was removed; the bytecode compiler
-            // rejects these nodes. Walk them so nested diagnostics still fire.
-            Expr::Concurrent { body, .. } => {
-                self.block(body);
-                EffectSet::empty()
-            }
-            Expr::Spawn { call, .. } => {
-                self.expr(call);
-                EffectSet::empty()
-            }
-            Expr::Await { task, .. } => {
-                self.expr(task);
-                EffectSet::empty()
-            }
             Expr::Prove { body, .. } => {
                 self.block(body);
                 EffectSet::PROVE

@@ -3,6 +3,31 @@ use byteorder::{LittleEndian, WriteBytesExt};
 
 use crate::opcode::instruction::encode_abc;
 use crate::opcode::OpCode;
+use crate::EXECUTABLE_FORMAT_VERSION;
+use memory::Function;
+use std::collections::HashMap;
+
+fn return_only_program() -> CompiledProgram {
+    CompiledProgram::new(
+        PrimeId::Bn254,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Function {
+            name: "main".to_string(),
+            arity: 0,
+            max_slots: 1,
+            chunk: vec![encode_abc(OpCode::Return.as_u8(), 0, 0, 0)],
+            constants: Vec::new(),
+            upvalue_info: Vec::new(),
+            line_info: vec![1],
+        },
+        HashMap::new(),
+    )
+}
 
 #[test]
 fn validate_field_limbs_bn254_zero_ok() {
@@ -56,23 +81,73 @@ fn validate_field_limbs_goldilocks_nonzero_upper_rejected() {
 }
 
 #[test]
-fn legacy_v11_executable_remains_loadable() {
+fn current_executable_loads_and_runs() {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"ACH\x0B");
-    bytes.write_u8(PrimeId::Bn254.to_byte()).unwrap();
-    bytes.write_u16::<LittleEndian>(1).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(0).unwrap();
-    bytes.write_u32::<LittleEndian>(1).unwrap();
-    bytes
-        .write_u32::<LittleEndian>(encode_abc(OpCode::Return.as_u8(), 0, 0, 0))
-        .unwrap();
+    return_only_program().write_executable(&mut bytes).unwrap();
+    assert_eq!(bytes[3], EXECUTABLE_FORMAT_VERSION);
 
     let mut vm = VM::new();
     vm.load_executable(&mut bytes.as_slice()).unwrap();
     vm.interpret().unwrap();
+}
+
+#[test]
+fn legacy_executable_versions_are_rejected_with_a_recompile_hint() {
+    let mut current = Vec::new();
+    return_only_program()
+        .write_executable(&mut current)
+        .unwrap();
+
+    for version in [0x09u8, 0x0A, 0x0B, 0x0C, 0x0D] {
+        let mut headers = vec![vec![b'A', b'C', b'H', version]];
+        // The pre-canonical 0x0B layout that the removed reader accepted.
+        let mut legacy = vec![b'A', b'C', b'H', version];
+        legacy.write_u8(PrimeId::Bn254.to_byte()).unwrap();
+        legacy.write_u16::<LittleEndian>(1).unwrap();
+        for _ in 0..6 {
+            legacy.write_u32::<LittleEndian>(0).unwrap();
+        }
+        legacy.write_u32::<LittleEndian>(1).unwrap();
+        legacy
+            .write_u32::<LittleEndian>(encode_abc(OpCode::Return.as_u8(), 0, 0, 0))
+            .unwrap();
+        headers.push(legacy);
+        // A current body relabelled with an old version byte.
+        let mut relabelled = current.clone();
+        relabelled[3] = version;
+        headers.push(relabelled);
+
+        for bytes in headers {
+            let mut vm = VM::new();
+            let error = vm.load_executable(&mut bytes.as_slice()).unwrap_err();
+            assert!(
+                matches!(error, LoaderError::Format(_)),
+                "version 0x{version:02x}: {error}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("0x{version:02x}")),
+                "version 0x{version:02x}: {message}"
+            );
+            assert!(
+                message.contains("0x0e"),
+                "version 0x{version:02x}: {message}"
+            );
+            assert!(
+                message.contains("recompile"),
+                "version 0x{version:02x}: {message}"
+            );
+            assert!(vm.frames.is_empty(), "rejected image must not touch the VM");
+        }
+    }
+}
+
+#[test]
+fn bad_magic_is_rejected() {
+    let mut vm = VM::new();
+    let error = vm
+        .load_executable(&mut b"ELF\x0E".as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid ACHB magic"), "{error}");
 }

@@ -23,14 +23,14 @@ use crate::opcode::instruction::{decode_bx, decode_opcode};
 use crate::opcode::OpCode;
 use crate::specs::{CapabilitySet, EffectSet, NativeMeta};
 
-/// Current ACHB container version. v13 adds canonical native effect metadata.
-pub const EXECUTABLE_FORMAT_VERSION: u8 = 0x0D;
-/// Previous canonical container emitted by Achronyme 0.0.1.
-pub const LEGACY_CANONICAL_FORMAT_VERSION: u8 = 0x0C;
+/// Current and only supported ACHB container version. `0x0E` drops the
+/// retired per-native behavior/cancellation/resource bytes; images written as
+/// `0x09..=0x0D` are rejected and must be recompiled.
+pub const EXECUTABLE_FORMAT_VERSION: u8 = 0x0E;
 
 /// Version of the register-bytecode contract carried by the container.
-pub const BYTECODE_VERSION: u16 = 2;
-pub const LEGACY_BYTECODE_VERSION: u16 = 1;
+/// Version 3 retires opcodes `70..=77` and renumbers the native table.
+pub const BYTECODE_VERSION: u16 = 3;
 
 pub(super) const MAX_STRINGS: u32 = 1_000_000;
 pub(super) const MAX_STRING_LEN: u32 = 1024;

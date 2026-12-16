@@ -71,7 +71,7 @@ pub struct VM {
     /// Per-tag method tables for method dispatch (`.method()` syntax).
     pub prototype_registry: PrototypeRegistry,
 
-    /// Prime field loaded from bytecode header (v0x0B+). Defaults to BN254.
+    /// Prime field loaded from the ACHB header. Defaults to BN254.
     pub prime_id: PrimeId,
 
     /// Explicit authority granted by the embedding host.

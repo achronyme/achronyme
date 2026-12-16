@@ -6,12 +6,16 @@ use std::ops::{BitOr, BitOrAssign};
 use super::calls::{execute_instruction, finish_call, prepare_call, prepare_known_call};
 use super::context::{
     execution_window, interpreter_bailout, load_register, poll, poll_block, poll_fast_block,
-    poll_tier1_block, raise_error, refund_block, register_window, store_register, task_cancel,
-    task_resume, task_suspend, task_wake,
+    poll_tier1_block, raise_error, refund_block, register_window, store_register,
 };
 use super::specializations::{list_index, list_push};
 
-pub const RUNTIME_ABI_VERSION: u32 = 6;
+/// Version of the [`RuntimeApi`] table. Versions are never reused: 1..=6 were
+/// append-only prefixes of a larger table (the last one carried four
+/// structured-task slots). Version 7 is a single fixed layout, so compiled
+/// code and persistent JIT cache entries built against any other version are
+/// rejected instead of being matched against a shrunk struct.
+pub const RUNTIME_ABI_VERSION: u32 = 7;
 pub type RuntimeStatus = u32;
 pub type CompiledEntry =
     unsafe extern "C" fn(*const RuntimeApi, *mut c_void, u32, u32, *mut u64) -> RuntimeStatus;
@@ -65,8 +69,6 @@ pub type ExecutionWindowFn = unsafe extern "C" fn(
     *mut u32,
 ) -> RuntimeStatus;
 pub type SpecializeInstructionFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> RuntimeStatus;
-pub type TaskTransitionFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u64) -> RuntimeStatus;
-pub type TaskSignalFn = unsafe extern "C" fn(*mut c_void, u32) -> RuntimeStatus;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(transparent)]
@@ -135,7 +137,11 @@ impl BitOrAssign for RuntimeCapabilities {
     }
 }
 
-/// Append-only C ABI table passed to compiled code.
+/// C ABI table passed to compiled code.
+///
+/// The layout is fixed for a given [`RUNTIME_ABI_VERSION`]: a 24-byte header
+/// followed by 17 function pointers. Any change to the fields must bump the
+/// version; `akron-llvm` mirrors this layout as its `%RuntimeApi` IR type.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct RuntimeApi {
@@ -160,128 +166,20 @@ pub struct RuntimeApi {
     pub prepare_known_call: PrepareKnownCallFn,
     pub list_push: SpecializeInstructionFn,
     pub list_index: SpecializeInstructionFn,
-    pub task_suspend: TaskTransitionFn,
-    pub task_resume: TaskTransitionFn,
-    pub task_wake: TaskSignalFn,
-    pub task_cancel: TaskSignalFn,
 }
 
-#[repr(C)]
-struct RuntimeApiV1 {
-    magic: [u8; 8],
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: RuntimeCapabilities,
-    load_register: LoadRegisterFn,
-    store_register: StoreRegisterFn,
-    poll: PollFn,
-    raise_error: RaiseErrorFn,
-    interpreter_bailout: InterpreterBailoutFn,
-}
+/// Exact size of the version-[`RUNTIME_ABI_VERSION`] table.
+pub const RUNTIME_ABI_SIZE: u32 = size_of::<RuntimeApi>() as u32;
 
-pub const RUNTIME_ABI_V1_SIZE: u32 = size_of::<RuntimeApiV1>() as u32;
-
-#[repr(C)]
-struct RuntimeApiV2 {
-    magic: [u8; 8],
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: RuntimeCapabilities,
-    load_register: LoadRegisterFn,
-    store_register: StoreRegisterFn,
-    poll: PollFn,
-    raise_error: RaiseErrorFn,
-    interpreter_bailout: InterpreterBailoutFn,
-    register_window: RegisterWindowFn,
-    poll_block: PollBlockFn,
-    refund_block: RefundBlockFn,
-    execute_instruction: ExecuteInstructionFn,
-    prepare_call: PrepareCallFn,
-    finish_call: FinishCallFn,
-    poll_tier1_block: PollTier1BlockFn,
-    execution_window: ExecutionWindowFn,
-}
-
-pub const RUNTIME_ABI_V2_SIZE: u32 = size_of::<RuntimeApiV2>() as u32;
-
-#[repr(C)]
-struct RuntimeApiV3 {
-    magic: [u8; 8],
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: RuntimeCapabilities,
-    load_register: LoadRegisterFn,
-    store_register: StoreRegisterFn,
-    poll: PollFn,
-    raise_error: RaiseErrorFn,
-    interpreter_bailout: InterpreterBailoutFn,
-    register_window: RegisterWindowFn,
-    poll_block: PollBlockFn,
-    refund_block: RefundBlockFn,
-    execute_instruction: ExecuteInstructionFn,
-    prepare_call: PrepareCallFn,
-    finish_call: FinishCallFn,
-    poll_tier1_block: PollTier1BlockFn,
-    execution_window: ExecutionWindowFn,
-    poll_fast_block: PollFastBlockFn,
-}
-
-pub const RUNTIME_ABI_V3_SIZE: u32 = size_of::<RuntimeApiV3>() as u32;
-
-#[repr(C)]
-struct RuntimeApiV4 {
-    magic: [u8; 8],
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: RuntimeCapabilities,
-    load_register: LoadRegisterFn,
-    store_register: StoreRegisterFn,
-    poll: PollFn,
-    raise_error: RaiseErrorFn,
-    interpreter_bailout: InterpreterBailoutFn,
-    register_window: RegisterWindowFn,
-    poll_block: PollBlockFn,
-    refund_block: RefundBlockFn,
-    execute_instruction: ExecuteInstructionFn,
-    prepare_call: PrepareCallFn,
-    finish_call: FinishCallFn,
-    poll_tier1_block: PollTier1BlockFn,
-    execution_window: ExecutionWindowFn,
-    poll_fast_block: PollFastBlockFn,
-    prepare_known_call: PrepareKnownCallFn,
-}
-
-pub const RUNTIME_ABI_V4_SIZE: u32 = size_of::<RuntimeApiV4>() as u32;
-
-#[repr(C)]
-struct RuntimeApiV5 {
-    magic: [u8; 8],
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: RuntimeCapabilities,
-    load_register: LoadRegisterFn,
-    store_register: StoreRegisterFn,
-    poll: PollFn,
-    raise_error: RaiseErrorFn,
-    interpreter_bailout: InterpreterBailoutFn,
-    register_window: RegisterWindowFn,
-    poll_block: PollBlockFn,
-    refund_block: RefundBlockFn,
-    execute_instruction: ExecuteInstructionFn,
-    prepare_call: PrepareCallFn,
-    finish_call: FinishCallFn,
-    poll_tier1_block: PollTier1BlockFn,
-    execution_window: ExecutionWindowFn,
-    poll_fast_block: PollFastBlockFn,
-    prepare_known_call: PrepareKnownCallFn,
-    list_push: SpecializeInstructionFn,
-    list_index: SpecializeInstructionFn,
-}
-
-pub const RUNTIME_ABI_V5_SIZE: u32 = size_of::<RuntimeApiV5>() as u32;
-pub const RUNTIME_ABI_V6_SIZE: u32 = size_of::<RuntimeApi>() as u32;
+const _: () = assert!(
+    size_of::<RuntimeApi>() == 24 + 17 * size_of::<usize>(),
+    "RuntimeApi layout changed: bump RUNTIME_ABI_VERSION and the LLVM %RuntimeApi type"
+);
 
 impl RuntimeApi {
+    /// Check that this table is exactly the ABI a compiled artifact was built
+    /// against. Versions do not form a compatibility range: both older and
+    /// newer requirements are rejected, and the table size must match.
     pub fn validate(
         &self,
         required_version: u32,
@@ -291,13 +189,13 @@ impl RuntimeApi {
         if self.magic != *b"AKRTABI\0" {
             return Err(RuntimeAbiError::InvalidMagic);
         }
-        if required_version == 0 || self.abi_version < required_version {
+        if required_version == 0 || self.abi_version != required_version {
             return Err(RuntimeAbiError::Version {
                 required: required_version,
                 provided: self.abi_version,
             });
         }
-        if self.struct_size < required_size {
+        if self.struct_size != required_size {
             return Err(RuntimeAbiError::TableSize {
                 required: required_size,
                 provided: self.struct_size,
@@ -316,7 +214,7 @@ impl RuntimeApi {
 static RUNTIME_API: RuntimeApi = RuntimeApi {
     magic: *b"AKRTABI\0",
     abi_version: RUNTIME_ABI_VERSION,
-    struct_size: size_of::<RuntimeApi>() as u32,
+    struct_size: RUNTIME_ABI_SIZE,
     capabilities: RuntimeCapabilities::LLVM_TIER2,
     load_register,
     store_register,
@@ -335,10 +233,6 @@ static RUNTIME_API: RuntimeApi = RuntimeApi {
     prepare_known_call,
     list_push,
     list_index,
-    task_suspend,
-    task_resume,
-    task_wake,
-    task_cancel,
 };
 
 pub fn runtime_api() -> &'static RuntimeApi {
@@ -363,7 +257,7 @@ impl fmt::Display for RuntimeAbiError {
             ),
             Self::TableSize { required, provided } => write!(
                 formatter,
-                "runtime ABI table is too small: required {required}, provided {provided}"
+                "runtime ABI table size mismatch: required {required}, provided {provided}"
             ),
             Self::Capabilities { required, provided } => write!(
                 formatter,

@@ -42,9 +42,6 @@ pub enum TokenKind {
     Import,
     Export,
     As,
-    Concurrent,
-    Spawn,
-    Await,
 
     // Identifier
     Ident,
@@ -111,9 +108,6 @@ pub const KEYWORDS: &[(&str, TokenKind)] = &[
     ("import", TokenKind::Import),
     ("export", TokenKind::Export),
     ("as", TokenKind::As),
-    ("concurrent", TokenKind::Concurrent),
-    ("spawn", TokenKind::Spawn),
-    ("await", TokenKind::Await),
 ];
 
 pub fn keyword_kind(source: &str) -> Option<TokenKind> {

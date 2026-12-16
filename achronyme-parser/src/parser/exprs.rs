@@ -120,63 +120,6 @@ impl Parser {
                     span: self.span_to_prev(&sp),
                 })
             }
-            TokenKind::Await => {
-                let sp = self.span();
-                self.advance();
-                let task = self.parse_expr_bp(11)?;
-                let mode = if self.at(&TokenKind::As) {
-                    self.advance();
-                    let marker = self.advance().clone();
-                    if marker.kind != TokenKind::Ident
-                        || !matches!(marker.lexeme.as_str(), "outcome" | "race")
-                    {
-                        return Err(ParseError::new(
-                            "expected `outcome` or `race` after `as` in await expression",
-                            marker.span.line_start,
-                            marker.span.col_start,
-                        ));
-                    }
-                    if marker.lexeme == "race" {
-                        AwaitMode::Race
-                    } else {
-                        AwaitMode::Outcome
-                    }
-                } else {
-                    AwaitMode::Propagate
-                };
-                let id = self.alloc_expr_id();
-                Ok(Expr::Await {
-                    id,
-                    task: Box::new(task),
-                    mode,
-                    span: self.span_to_prev(&sp),
-                })
-            }
-            TokenKind::Spawn => {
-                let sp = self.span();
-                if self.concurrent_depth == 0 {
-                    return Err(ParseError::new(
-                        "`spawn` is only allowed inside a `concurrent` block",
-                        sp.line_start,
-                        sp.col_start,
-                    ));
-                }
-                self.advance();
-                let call = self.parse_expr_bp(11)?;
-                if !matches!(call, Expr::Call { .. }) {
-                    return Err(ParseError::new(
-                        "`spawn` operand must be a call expression",
-                        call.span().line_start,
-                        call.span().col_start,
-                    ));
-                }
-                let id = self.alloc_expr_id();
-                Ok(Expr::Spawn {
-                    id,
-                    call: Box::new(call),
-                    span: self.span_to_prev(&sp),
-                })
-            }
             _ => self.parse_atom(),
         }
     }
@@ -312,7 +255,6 @@ impl Parser {
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for(),
             TokenKind::Forever => self.parse_forever(),
-            TokenKind::Concurrent => self.parse_concurrent(),
             TokenKind::Fn => self.parse_fn_expr(),
             TokenKind::Prove => self.parse_prove(),
             _ => {

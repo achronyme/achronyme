@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use akron::{CompiledProgram, ValueOps, EXECUTABLE_FORMAT_VERSION, VM};
+use akron::{CompiledProgram, ValueOps, VM};
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::Cursor;
@@ -204,28 +204,9 @@ fn configured_vm(config: VmConfiguration<'_>) -> Result<(VM, Rc<DefaultProveHand
 
 fn execute_binary(path: &str, vm: &mut VM, engine: ExecutionEngine) -> Result<()> {
     let bytes = fs::read(path).context("Failed to open binary file")?;
-    let is_current = bytes.get(3).copied() == Some(EXECUTABLE_FORMAT_VERSION);
-    if is_current {
-        let program = CompiledProgram::read_executable(&mut Cursor::new(bytes))
-            .map_err(|error| anyhow::anyhow!("Loader error: {error}"))?;
-        return execute_program(vm, program, engine);
-    }
-
-    match engine {
-        ExecutionEngine::Jit => {
-            return Err(anyhow::anyhow!(
-                "LLVM JIT requires current ACHB format 0x{EXECUTABLE_FORMAT_VERSION:02x}"
-            ));
-        }
-        ExecutionEngine::Auto => {
-            eprintln!("LLVM JIT fallback: legacy ACHB images execute with the interpreter")
-        }
-        ExecutionEngine::Interpreter => {}
-    }
-    vm.load_executable(&mut Cursor::new(bytes))
+    let program = CompiledProgram::read_executable(&mut Cursor::new(bytes))
         .map_err(|error| anyhow::anyhow!("Loader error: {error}"))?;
-    let result = vm.interpret().map_err(ExecutionError::Runtime);
-    map_execution_result(vm, result)
+    execute_program(vm, program, engine)
 }
 
 fn execute_program(vm: &mut VM, program: CompiledProgram, engine: ExecutionEngine) -> Result<()> {

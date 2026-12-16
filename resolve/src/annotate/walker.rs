@@ -228,9 +228,6 @@ pub(super) fn walk_expr(ctx: &mut AnnotateCtx, expr: &Expr) {
             walk_block_scoped(ctx, body);
         }
         Expr::Forever { body, .. } => walk_block_scoped(ctx, body),
-        Expr::Concurrent { body, .. } => walk_block_scoped(ctx, body),
-        Expr::Spawn { call, .. } => walk_expr(ctx, call),
-        Expr::Await { task, .. } => walk_expr(ctx, task),
         Expr::Block { block, .. } => walk_block_scoped(ctx, block),
         Expr::FnExpr { params, body, .. } => {
             ctx.push_scope();

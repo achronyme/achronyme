@@ -6,10 +6,8 @@ use memory::Value;
 use crate::{RuntimeError, VM};
 
 use super::{
-    runtime_api, RuntimeCapabilities, RuntimeContext, ERROR_DIVISION_BY_ZERO, RUNTIME_ABI_V1_SIZE,
-    RUNTIME_ABI_V2_SIZE, RUNTIME_ABI_V3_SIZE, RUNTIME_ABI_V4_SIZE, RUNTIME_ABI_V5_SIZE,
-    RUNTIME_ABI_V6_SIZE, RUNTIME_ABI_VERSION, STATUS_INVALID_ARGUMENT, STATUS_OK,
-    STATUS_RUNTIME_ERROR,
+    runtime_api, RuntimeCapabilities, RuntimeContext, ERROR_DIVISION_BY_ZERO, RUNTIME_ABI_SIZE,
+    RUNTIME_ABI_VERSION, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_RUNTIME_ERROR,
 };
 use crate::opcode::instruction::{encode_abc, encode_abx};
 use crate::{CompiledProgram, OpCode};
@@ -26,125 +24,131 @@ mod specializations;
 fn runtime_api_header_is_self_describing() {
     let api = runtime_api();
     assert_eq!(api.magic, *b"AKRTABI\0");
-    assert_eq!(api.abi_version, 6);
+    assert_eq!(api.abi_version, 7);
     assert_eq!(api.abi_version, RUNTIME_ABI_VERSION);
     assert_eq!(api.struct_size as usize, size_of::<super::RuntimeApi>());
+    assert_eq!(api.struct_size, RUNTIME_ABI_SIZE);
+    // 24-byte header plus 17 runtime entry points; no retired task slots.
+    assert_eq!(size_of::<super::RuntimeApi>(), 24 + 17 * size_of::<usize>());
     assert!(api.capabilities.contains(RuntimeCapabilities::CORE));
-    assert!(api.capabilities.contains(RuntimeCapabilities::LLVM_TIER2));
     // Bit 14 (former structured-task service) is retired and never advertised.
     assert_eq!(api.capabilities, RuntimeCapabilities::LLVM_TIER2);
     assert_eq!(api.capabilities.bits() & (1 << 14), 0);
-    assert!(api
-        .validate(
+
+    for capabilities in [
+        RuntimeCapabilities::CORE,
+        RuntimeCapabilities::LLVM_BASELINE,
+        RuntimeCapabilities::LLVM_TIER1,
+        RuntimeCapabilities::LLVM_TIER1 | RuntimeCapabilities::FAST_POLL,
+        RuntimeCapabilities::LLVM_TIER2,
+    ] {
+        assert_eq!(
+            api.validate(RUNTIME_ABI_VERSION, RUNTIME_ABI_SIZE, capabilities),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn runtime_api_validation_requires_the_exact_version() {
+    let api = runtime_api();
+    // Artifacts built against the append-only V1..V6 tables, an unversioned
+    // requirement, and a future V8 must all fail against the V7 table.
+    for required in [0u32, 1, 2, 3, 4, 5, 6, RUNTIME_ABI_VERSION + 1] {
+        assert_eq!(
+            api.validate(required, RUNTIME_ABI_SIZE, RuntimeCapabilities::CORE),
+            Err(super::RuntimeAbiError::Version {
+                required,
+                provided: RUNTIME_ABI_VERSION,
+            }),
+            "required version {required}"
+        );
+    }
+
+    // A table advertising any other version does not satisfy a V7 artifact.
+    for provided in [1u32, 5, 6, RUNTIME_ABI_VERSION + 1] {
+        let mut other = *api;
+        other.abi_version = provided;
+        assert!(matches!(
+            other.validate(
+                RUNTIME_ABI_VERSION,
+                RUNTIME_ABI_SIZE,
+                RuntimeCapabilities::CORE
+            ),
+            Err(super::RuntimeAbiError::Version { .. })
+        ));
+    }
+}
+
+#[test]
+fn runtime_api_validation_requires_the_exact_table_size() {
+    let api = runtime_api();
+    let pointer = size_of::<usize>() as u32;
+
+    // The former V6 table carried four extra task slots; shorter prefixes
+    // were V1..V5. None of those sizes describe the fixed V7 layout.
+    for required in [
+        0,
+        RUNTIME_ABI_SIZE - pointer,
+        RUNTIME_ABI_SIZE + 4 * pointer,
+    ] {
+        assert_eq!(
+            api.validate(RUNTIME_ABI_VERSION, required, RuntimeCapabilities::CORE),
+            Err(super::RuntimeAbiError::TableSize {
+                required,
+                provided: RUNTIME_ABI_SIZE,
+            }),
+            "required size {required}"
+        );
+    }
+
+    let mut too_small = *api;
+    too_small.struct_size = RUNTIME_ABI_SIZE - pointer;
+    assert!(matches!(
+        too_small.validate(
             RUNTIME_ABI_VERSION,
-            size_of::<super::RuntimeApi>() as u32,
-            RuntimeCapabilities::CORE,
-        )
-        .is_ok());
+            RUNTIME_ABI_SIZE,
+            RuntimeCapabilities::CORE
+        ),
+        Err(super::RuntimeAbiError::TableSize { .. })
+    ));
+}
+
+#[test]
+fn runtime_api_validation_rejects_missing_capabilities_and_bad_magic() {
+    let api = runtime_api();
 
     let mut baseline_only = *api;
     baseline_only.capabilities = RuntimeCapabilities::LLVM_BASELINE;
     assert!(matches!(
         baseline_only.validate(
             RUNTIME_ABI_VERSION,
-            size_of::<super::RuntimeApi>() as u32,
+            RUNTIME_ABI_SIZE,
             RuntimeCapabilities::LLVM_TIER1,
         ),
         Err(super::RuntimeAbiError::Capabilities { .. })
     ));
-    assert!(api
-        .validate(
-            RUNTIME_ABI_VERSION + 1,
-            size_of::<super::RuntimeApi>() as u32,
-            RuntimeCapabilities::CORE,
-        )
-        .is_err());
-    assert!(api
-        .validate(1, RUNTIME_ABI_V1_SIZE, RuntimeCapabilities::LLVM_BASELINE,)
-        .is_ok());
-    let mut tier1_only = *api;
-    tier1_only.abi_version = 2;
-    tier1_only.struct_size = RUNTIME_ABI_V2_SIZE;
-    tier1_only.capabilities = RuntimeCapabilities::LLVM_TIER1;
-    assert!(tier1_only
-        .validate(2, RUNTIME_ABI_V2_SIZE, RuntimeCapabilities::LLVM_TIER1)
-        .is_ok());
-    assert!(tier1_only
-        .validate(
-            RUNTIME_ABI_VERSION,
-            size_of::<super::RuntimeApi>() as u32,
-            RuntimeCapabilities::LLVM_TIER2,
-        )
-        .is_err());
-    let mut fast_poll_only = *api;
-    fast_poll_only.abi_version = 3;
-    fast_poll_only.struct_size = RUNTIME_ABI_V3_SIZE;
-    fast_poll_only.capabilities = RuntimeCapabilities::LLVM_TIER1 | RuntimeCapabilities::FAST_POLL;
-    assert!(fast_poll_only
-        .validate(
-            3,
-            RUNTIME_ABI_V3_SIZE,
-            RuntimeCapabilities::LLVM_TIER1 | RuntimeCapabilities::FAST_POLL,
-        )
-        .is_ok());
-    assert!(fast_poll_only
-        .validate(
-            RUNTIME_ABI_VERSION,
-            size_of::<super::RuntimeApi>() as u32,
-            RuntimeCapabilities::LLVM_TIER2,
-        )
-        .is_err());
-    let mut known_calls_only = *api;
-    known_calls_only.abi_version = 4;
-    known_calls_only.struct_size = RUNTIME_ABI_V4_SIZE;
-    known_calls_only.capabilities = RuntimeCapabilities::LLVM_TIER1
-        | RuntimeCapabilities::FAST_POLL
-        | RuntimeCapabilities::KNOWN_CALLS;
-    assert!(known_calls_only
-        .validate(
-            4,
-            RUNTIME_ABI_V4_SIZE,
-            RuntimeCapabilities::LLVM_TIER1
-                | RuntimeCapabilities::FAST_POLL
-                | RuntimeCapabilities::KNOWN_CALLS,
-        )
-        .is_ok());
-    assert!(known_calls_only
-        .validate(
-            RUNTIME_ABI_VERSION,
-            size_of::<super::RuntimeApi>() as u32,
-            RuntimeCapabilities::LLVM_TIER2,
-        )
-        .is_err());
-    assert!(api
-        .validate(
-            RUNTIME_ABI_VERSION,
-            RUNTIME_ABI_V6_SIZE,
-            RuntimeCapabilities::LLVM_TIER2,
-        )
-        .is_ok());
-    assert!(api
-        .validate(
-            RUNTIME_ABI_VERSION,
-            RUNTIME_ABI_V6_SIZE,
-            RuntimeCapabilities::from_bits(RuntimeCapabilities::LLVM_TIER2.bits() | (1 << 14)),
-        )
-        .is_err());
 
-    let mut version_five = *api;
-    version_five.abi_version = 5;
-    version_five.struct_size = RUNTIME_ABI_V5_SIZE;
-    version_five.capabilities = RuntimeCapabilities::LLVM_TIER2;
-    assert!(version_five
-        .validate(5, RUNTIME_ABI_V5_SIZE, RuntimeCapabilities::LLVM_TIER2,)
-        .is_ok());
-    assert!(version_five
-        .validate(
+    // The retired structured-task capability can never be satisfied.
+    assert!(matches!(
+        api.validate(
             RUNTIME_ABI_VERSION,
-            RUNTIME_ABI_V6_SIZE,
-            RuntimeCapabilities::LLVM_TIER2,
-        )
-        .is_err());
+            RUNTIME_ABI_SIZE,
+            RuntimeCapabilities::from_bits(RuntimeCapabilities::LLVM_TIER2.bits() | (1 << 14)),
+        ),
+        Err(super::RuntimeAbiError::Capabilities { .. })
+    ));
+
+    let mut bad_magic = *api;
+    bad_magic.magic = *b"AKRTABI\x01";
+    assert_eq!(
+        bad_magic.validate(
+            RUNTIME_ABI_VERSION,
+            RUNTIME_ABI_SIZE,
+            RuntimeCapabilities::CORE
+        ),
+        Err(super::RuntimeAbiError::InvalidMagic)
+    );
 }
 
 #[test]
@@ -329,29 +333,4 @@ fn interpreter_bailout_resumes_at_exact_instruction_without_double_fuel() {
     assert!(vm.frames.is_empty());
     assert_eq!(vm.last_result.as_int(), Some(7));
     assert_eq!(Value::from_abi_bits(output), Some(Value::int(7)));
-}
-
-#[test]
-fn retired_task_abi_slots_reject_every_call() {
-    let api = runtime_api();
-    let mut output = 0u64;
-    unsafe {
-        assert_eq!(
-            (api.task_suspend)(std::ptr::null_mut(), 0, 0, &mut output),
-            STATUS_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            (api.task_resume)(std::ptr::null_mut(), 0, 0, &mut output),
-            STATUS_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            (api.task_wake)(std::ptr::null_mut(), 0),
-            STATUS_INVALID_ARGUMENT
-        );
-        assert_eq!(
-            (api.task_cancel)(std::ptr::null_mut(), 0),
-            STATUS_INVALID_ARGUMENT
-        );
-    }
-    assert_eq!(output, 0);
 }

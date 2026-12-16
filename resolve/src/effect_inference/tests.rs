@@ -115,20 +115,24 @@ fn dynamic_fn_targets_union_their_effects() {
 }
 
 #[test]
-fn retired_concurrency_syntax_carries_no_effect_and_no_diagnostic() {
+fn retired_concurrency_keywords_are_ordinary_function_names() {
     let (table, graph, resolved, effects) = analyze(
-        "fn work() { 1 }\n\
-         fn run() { concurrent { let task = spawn work(); await task } }",
+        "fn spawn() { time() }\n\
+         fn await(value) { value }\n\
+         fn concurrent() { await(spawn()) }",
     );
-    assert!(effects.functions[&table.lookup("run").unwrap()].is_empty());
-    assert!(effects.functions[&table.lookup("work").unwrap()].is_empty());
+    assert!(effects.functions[&table.lookup("spawn").unwrap()].contains(EffectSet::IO_CLOCK));
+    assert!(effects.functions[&table.lookup("await").unwrap()].is_empty());
+    assert!(effects.functions[&table.lookup("concurrent").unwrap()].contains(EffectSet::IO_CLOCK));
     assert!(validate_effects(&table, &graph, &resolved, &effects).is_empty());
 }
 
 #[test]
-fn host_effects_under_retired_concurrency_syntax_stay_forbidden_in_prove() {
-    let (table, graph, resolved, effects) =
-        analyze("fn work() { prove { concurrent { await time() } } }");
+fn host_effects_through_retired_keyword_names_stay_forbidden_in_prove() {
+    let (table, graph, resolved, effects) = analyze(
+        "fn await(value) { value }\n\
+         fn work() { prove { await(time()) } }",
+    );
     assert!(validate_effects(&table, &graph, &resolved, &effects)
         .iter()
         .any(|error| matches!(

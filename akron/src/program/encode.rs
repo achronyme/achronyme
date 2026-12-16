@@ -100,9 +100,6 @@ fn write_native_metadata<W: Write>(
         writer.write_u16::<LittleEndian>(index)?;
         writer.write_u32::<LittleEndian>(metadata.effects.bits())?;
         writer.write_u32::<LittleEndian>(metadata.capabilities.bits())?;
-        // Reserved: former behavior, cancellation, and resource
-        // (operation, kind) bytes. Always zero in the 0x0D container.
-        writer.write_all(&[0u8; 4])?;
     }
     Ok(())
 }

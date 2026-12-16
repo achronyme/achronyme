@@ -489,11 +489,33 @@ fn retired_concurrency_and_network_flags_are_rejected_by_the_binary() {
 }
 
 #[test]
-fn removed_structured_concurrency_syntax_is_a_compile_error() {
-    for source in [
-        "return concurrent { 1 }",
-        "fn answer() { 42 }\nreturn concurrent { let child = spawn answer(); await child }",
-        "fn answer() { 42 }\nreturn await answer()",
+fn retired_concurrency_keywords_run_as_ordinary_identifiers() {
+    let src = write_temp_source(
+        "let concurrent = 1; let spawn = 2; fn await(x) { x } print(await(concurrent + spawn))",
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ach"))
+        .arg("--no-config")
+        .arg("run")
+        .arg(src.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().next(), Some("3"), "{stdout}");
+}
+
+#[test]
+fn retired_structured_concurrency_syntax_no_longer_compiles() {
+    // Without the keywords these forms are an unbound identifier followed by
+    // an unrelated statement, so they fail before execution.
+    for (source, retired) in [
+        ("return concurrent { 1 }", "concurrent"),
+        ("fn answer() { 42 }\nreturn spawn answer()", "spawn"),
+        ("fn answer() { 42 }\nreturn await answer()", "await"),
     ] {
         let src = write_temp_source(source);
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ach"))
@@ -504,9 +526,9 @@ fn removed_structured_concurrency_syntax_is_a_compile_error() {
             .unwrap();
         assert!(!output.status.success(), "{source}");
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(retired), "{source}: {stderr}");
         assert!(
-            stderr
-                .contains("structured concurrency (`concurrent`/`spawn`/`await`) has been removed"),
+            !stderr.contains("structured concurrency"),
             "{source}: {stderr}"
         );
     }

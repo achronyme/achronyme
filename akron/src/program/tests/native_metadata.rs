@@ -198,8 +198,8 @@ fn retired_task_effect_bit_in_native_metadata_is_rejected() {
     let mut bytes = Vec::new();
     minimal_program().write_executable(&mut bytes).unwrap();
     // The native metadata table is the final section; each record is
-    // u16 index, u32 effects, u32 capabilities, 4 reserved bytes.
-    let effects = bytes.len() - 12;
+    // exactly u16 index, u32 effects, u32 capabilities.
+    let effects = bytes.len() - 8;
     bytes[effects] |= 1;
 
     let error = CompiledProgram::read_executable(&mut bytes.as_slice())
@@ -209,26 +209,23 @@ fn retired_task_effect_bit_in_native_metadata_is_rejected() {
 }
 
 #[test]
-fn native_metadata_reserved_bytes_are_written_as_zero_and_must_stay_zero() {
+fn native_metadata_entries_are_exactly_index_effects_capabilities() {
+    let program = minimal_program();
     let mut bytes = Vec::new();
-    minimal_program().write_executable(&mut bytes).unwrap();
-    let reserved = bytes.len() - 4;
-    assert_eq!(&bytes[reserved..], &[0u8; 4]);
-    CompiledProgram::read_executable(&mut bytes.as_slice()).unwrap();
+    program.write_executable(&mut bytes).unwrap();
 
-    // Former encodings: behavior (1 = blocking, 2 = suspending),
-    // cancellation, resource operation, resource kind.
-    for offset in 0..4 {
-        for value in [1u8, 2, 255] {
-            let mut tampered = bytes.clone();
-            tampered[reserved + offset] = value;
-            let error = CompiledProgram::read_executable(&mut tampered.as_slice())
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("retired behavior/cancellation/resource"),
-                "offset {offset} value {value}: {error}"
-            );
-        }
+    // Final section: u32 count followed by 10-byte records sorted by index.
+    let count = program.native_metadata.len();
+    let table = bytes.len() - count * 10;
+    assert_eq!(&bytes[table - 4..table], &(count as u32).to_le_bytes());
+
+    let mut indices: Vec<u16> = program.native_metadata.keys().copied().collect();
+    indices.sort_unstable();
+    for (slot, index) in indices.into_iter().enumerate() {
+        let record = &bytes[table + slot * 10..table + (slot + 1) * 10];
+        let metadata = program.native_metadata[&index];
+        assert_eq!(&record[..2], &index.to_le_bytes());
+        assert_eq!(&record[2..6], &metadata.effects.bits().to_le_bytes());
+        assert_eq!(&record[6..], &metadata.capabilities.bits().to_le_bytes());
     }
 }

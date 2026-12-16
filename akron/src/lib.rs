@@ -21,7 +21,7 @@ pub use machine::{
 pub use opcode::OpCode;
 pub use program::{
     CompiledProgram, ProgramCapabilities, ProgramNativeMetadata, BYTECODE_VERSION,
-    EXECUTABLE_FORMAT_VERSION, LEGACY_BYTECODE_VERSION, LEGACY_CANONICAL_FORMAT_VERSION,
+    EXECUTABLE_FORMAT_VERSION,
 };
 pub mod module;
 pub mod native;

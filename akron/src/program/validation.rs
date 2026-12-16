@@ -5,10 +5,9 @@ use crate::opcode::instruction::{decode_bx, decode_opcode};
 use crate::opcode::OpCode;
 
 use super::{
-    control_flow, CompiledProgram, BYTECODE_VERSION, EXECUTABLE_FORMAT_VERSION,
-    LEGACY_BYTECODE_VERSION, LEGACY_CANONICAL_FORMAT_VERSION, MAX_BIGINTS, MAX_BLOBS, MAX_BLOB_LEN,
-    MAX_BYTECODE, MAX_CIRCOM_ARGS, MAX_CIRCOM_HANDLES, MAX_CONSTANTS, MAX_FIELDS, MAX_FUNCTIONS,
-    MAX_NATIVE_METADATA, MAX_STRINGS, MAX_STRING_LEN, MAX_UPVALUES,
+    control_flow, CompiledProgram, BYTECODE_VERSION, EXECUTABLE_FORMAT_VERSION, MAX_BIGINTS,
+    MAX_BLOBS, MAX_BLOB_LEN, MAX_BYTECODE, MAX_CIRCOM_ARGS, MAX_CIRCOM_HANDLES, MAX_CONSTANTS,
+    MAX_FIELDS, MAX_FUNCTIONS, MAX_NATIVE_METADATA, MAX_STRINGS, MAX_STRING_LEN, MAX_UPVALUES,
 };
 
 impl CompiledProgram {
@@ -16,11 +15,11 @@ impl CompiledProgram {
     /// state is mutated.
     pub fn validate(&self) -> Result<(), LoaderError> {
         match (self.format_version, self.bytecode_version) {
-            (EXECUTABLE_FORMAT_VERSION, BYTECODE_VERSION)
-            | (LEGACY_CANONICAL_FORMAT_VERSION, LEGACY_BYTECODE_VERSION) => {}
+            (EXECUTABLE_FORMAT_VERSION, BYTECODE_VERSION) => {}
             (format, bytecode) => {
                 return Err(LoaderError::Format(format!(
-                    "unsupported format/bytecode pair 0x{format:02x}/{bytecode}"
+                    "unsupported format/bytecode pair 0x{format:02x}/{bytecode}; \
+                     expected 0x{EXECUTABLE_FORMAT_VERSION:02x}/{BYTECODE_VERSION}"
                 )));
             }
         }

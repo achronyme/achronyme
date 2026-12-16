@@ -317,34 +317,3 @@ pub(super) unsafe extern "C" fn interpreter_bailout(
         Ok(STATUS_INTERPRETER_COMPLETED)
     })
 }
-
-/// Retired structured-task ABI slots.
-///
-/// The `RuntimeApi` table is append-only, so the four task slots keep their
-/// positions and signatures; every entry now rejects the call without
-/// touching the VM.
-pub(super) unsafe extern "C" fn task_suspend(
-    _context: *mut c_void,
-    _frame_index: u32,
-    _instruction_index: u32,
-    _output: *mut u64,
-) -> RuntimeStatus {
-    STATUS_INVALID_ARGUMENT
-}
-
-pub(super) unsafe extern "C" fn task_resume(
-    _context: *mut c_void,
-    _frame_index: u32,
-    _instruction_index: u32,
-    _output: *mut u64,
-) -> RuntimeStatus {
-    STATUS_INVALID_ARGUMENT
-}
-
-pub(super) unsafe extern "C" fn task_wake(_context: *mut c_void, _task: u32) -> RuntimeStatus {
-    STATUS_INVALID_ARGUMENT
-}
-
-pub(super) unsafe extern "C" fn task_cancel(_context: *mut c_void, _task: u32) -> RuntimeStatus {
-    STATUS_INVALID_ARGUMENT
-}

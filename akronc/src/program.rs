@@ -159,22 +159,39 @@ mod tests {
     }
 
     #[test]
-    fn compile_program_rejects_removed_structured_concurrency_syntax() {
-        for source in [
-            "let result = concurrent { 1 }",
-            "fn answer() { 42 }\nlet value = concurrent { spawn answer() }",
-            "fn answer() { 42 }\nlet value = await answer()",
-            "fn answer() { 42 }\nfn run() { concurrent { let task = spawn answer(); await task } }",
+    fn retired_concurrency_keywords_compile_as_ordinary_identifiers() {
+        let mut compiler = Compiler::new();
+        let program = compiler
+            .compile_program(
+                "let concurrent = 1; let spawn = 2; fn await(x) { x } await(concurrent + spawn)",
+                &CompileOptions::default(),
+            )
+            .unwrap();
+        assert!(!program.main.chunk.is_empty());
+    }
+
+    #[test]
+    fn retired_concurrency_syntax_no_longer_compiles() {
+        // The retired forms now read as an unbound identifier followed by an
+        // unrelated statement, so they fail in name resolution.
+        for (source, retired) in [
+            ("let result = concurrent { 1 }", "concurrent"),
+            (
+                "fn answer() { 42 }\nfn run() { concurrent { let task = spawn answer(); task } }",
+                "concurrent",
+            ),
+            ("fn answer() { 42 }\nlet value = await answer()", "await"),
+            ("fn answer() { 42 }\nlet value = spawn answer()", "spawn"),
         ] {
             let mut compiler = Compiler::new();
             let error = compiler
                 .compile_program(source, &CompileOptions::default())
                 .expect_err(source);
+            let message = error.to_string();
+            assert!(message.contains(retired), "{source}: {message}");
             assert!(
-                error.to_string().contains(
-                    "structured concurrency (`concurrent`/`spawn`/`await`) has been removed"
-                ),
-                "{source}: {error}"
+                !message.contains("structured concurrency"),
+                "{source}: {message}"
             );
         }
     }
