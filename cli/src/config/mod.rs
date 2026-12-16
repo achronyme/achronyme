@@ -64,15 +64,6 @@ pub struct VmSection {
     pub gc_stats: Option<bool>,
     pub allow_read: Option<Vec<String>>,
     pub allow_write: Option<Vec<String>>,
-    pub max_tasks: Option<usize>,
-    pub max_resources: Option<usize>,
-    pub max_task_scopes: Option<usize>,
-    pub max_pending_native_requests: Option<usize>,
-    pub max_retained_task_results: Option<usize>,
-    pub max_channels: Option<usize>,
-    pub max_channel_operations: Option<usize>,
-    pub blocking_workers: Option<usize>,
-    pub blocking_queue_capacity: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,15 +112,6 @@ pub struct ProjectConfig {
     pub proving_key_source: proving::groth16::ProvingKeySource,
     pub allow_read: Vec<PathBuf>,
     pub allow_write: Vec<PathBuf>,
-    pub max_tasks: Option<usize>,
-    pub max_resources: Option<usize>,
-    pub max_task_scopes: Option<usize>,
-    pub max_pending_native_requests: Option<usize>,
-    pub max_retained_task_results: Option<usize>,
-    pub max_channels: Option<usize>,
-    pub max_channel_operations: Option<usize>,
-    pub blocking_workers: Option<usize>,
-    pub blocking_queue_capacity: Option<usize>,
     pub circom_lib_dirs: Vec<PathBuf>,
 }
 
@@ -311,6 +293,30 @@ libs = ["vendor/circomlib/circuits", "lib/custom"]
                 format!(
                     "[project]\nname = \"t\"\nversion = \"0.1.0\"\n\n[vm]\n{key} = [\"127.0.0.1:443\"]\n"
                 ),
+            )
+            .unwrap();
+            assert!(load_toml(&path).is_err(), "`{key}` must be rejected");
+        }
+    }
+
+    #[test]
+    fn removed_structured_concurrency_limit_keys_error() {
+        for key in [
+            "max_tasks",
+            "max_resources",
+            "max_task_scopes",
+            "max_pending_native_requests",
+            "max_retained_task_results",
+            "max_channels",
+            "max_channel_operations",
+            "blocking_workers",
+            "blocking_queue_capacity",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(TOML_FILENAME);
+            fs::write(
+                &path,
+                format!("[project]\nname = \"t\"\nversion = \"0.1.0\"\n\n[vm]\n{key} = 4\n"),
             )
             .unwrap();
             assert!(load_toml(&path).is_err(), "`{key}` must be rejected");

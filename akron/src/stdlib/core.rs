@@ -35,8 +35,7 @@ pub mod core_impl {
         name = "print",
         arity = -1,
         effects = "io.console",
-        capabilities = "console.write",
-        behavior = "blocking"
+        capabilities = "console.write"
     )]
     pub fn native_print(vm: &mut VM, args: &[Value]) -> Result<Value, RuntimeError> {
         for (i, arg) in args.iter().enumerate() {
@@ -85,13 +84,6 @@ pub mod core_impl {
             "Proof"
         } else if val.is_bytes() {
             "Bytes"
-        } else if val.is_task() {
-            "Task"
-        } else if let Some((kind, _)) = val.as_resource_handle() {
-            match kind {
-                memory::ValueResourceKind::File => "File",
-                memory::ValueResourceKind::Channel => "Channel",
-            }
         } else if val.is_function() || val.is_closure() {
             "Function"
         } else if val.is_native() {

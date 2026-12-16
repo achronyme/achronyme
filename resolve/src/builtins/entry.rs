@@ -1,5 +1,5 @@
 use crate::symbol::{Arity, Availability};
-use crate::{CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect};
+use crate::{CapabilitySet, EffectSet};
 
 use super::{BuiltinAuditError, ProveIrLowerHandle, VmFnHandle};
 
@@ -32,12 +32,6 @@ pub struct BuiltinEntry {
     pub effects: EffectSet,
     /// Host authority required before the builtin may execute.
     pub capabilities: CapabilitySet,
-    /// Whether the builtin completes immediately, blocks, or suspends.
-    pub behavior: NativeBehavior,
-    /// Cancellation behavior once the operation has been invoked.
-    pub cancellation: CancellationPolicy,
-    /// Owned resource created or consumed by the call.
-    pub resource: ResourceEffect,
 }
 
 /// Compiler-visible metadata for a VM native supplied by a host module.
@@ -51,12 +45,6 @@ pub struct NativeMeta {
     pub effects: EffectSet,
     /// Host authority required to invoke the function.
     pub capabilities: CapabilitySet,
-    /// Whether the function completes, blocks, or suspends.
-    pub behavior: NativeBehavior,
-    /// Cancellation contract.
-    pub cancellation: CancellationPolicy,
-    /// Owned resource created or consumed by the call.
-    pub resource: ResourceEffect,
 }
 
 impl BuiltinEntry {
@@ -97,9 +85,6 @@ impl BuiltinEntry {
                 declared: self.effects,
                 required: required_effects,
             });
-        }
-        if self.behavior == NativeBehavior::Suspending && !self.effects.contains(EffectSet::TASK) {
-            return Err(BuiltinAuditError::SuspendingWithoutTask { name: self.name });
         }
         if self.availability.includes_prove_ir()
             && self.effects.intersects(EffectSet::FORBIDDEN_IN_CIRCUIT)

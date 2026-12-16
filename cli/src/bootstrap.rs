@@ -59,15 +59,6 @@ pub(super) fn build_overrides(cli: &Cli) -> CliOverrides {
             trusted_key_dir: cli.trusted_key_dir.clone(),
             allow_read: cli.allow_read.clone(),
             allow_write: cli.allow_write.clone(),
-            max_tasks: cli.max_tasks,
-            max_resources: cli.max_resources,
-            max_task_scopes: cli.max_task_scopes,
-            max_pending_native_requests: cli.max_pending_native_requests,
-            max_retained_task_results: cli.max_retained_task_results,
-            max_channels: cli.max_channels,
-            max_channel_operations: cli.max_channel_operations,
-            blocking_workers: cli.blocking_workers,
-            blocking_queue_capacity: cli.blocking_queue_capacity,
         },
 
         Commands::Disassemble { path } => CliOverrides {
@@ -159,15 +150,6 @@ pub(super) fn build_overrides(cli: &Cli) -> CliOverrides {
             trusted_key_dir: cli.trusted_key_dir.clone(),
             allow_read: cli.allow_read.clone(),
             allow_write: cli.allow_write.clone(),
-            max_tasks: cli.max_tasks,
-            max_resources: cli.max_resources,
-            max_task_scopes: cli.max_task_scopes,
-            max_pending_native_requests: cli.max_pending_native_requests,
-            max_retained_task_results: cli.max_retained_task_results,
-            max_channels: cli.max_channels,
-            max_channel_operations: cli.max_channel_operations,
-            blocking_workers: cli.blocking_workers,
-            blocking_queue_capacity: cli.blocking_queue_capacity,
         },
 
         Commands::Circom {

@@ -9,7 +9,7 @@ use crate::annotate::{annotate_program, register_all, register_builtins};
 use crate::builtins::{BuiltinEntry, BuiltinRegistry, VmFnHandle};
 use crate::module_graph::{LoadedModule, ModuleSource};
 use crate::symbol::{Arity, Availability};
-use crate::{CancellationPolicy, CapabilitySet, NativeBehavior, ResourceEffect};
+use crate::CapabilitySet;
 
 #[derive(Default)]
 struct MockSource {
@@ -91,23 +91,6 @@ fn analyze(
     analyze_with_registry(source, BuiltinRegistry::default())
 }
 
-fn registry_with_sleep() -> BuiltinRegistry {
-    let mut registry = BuiltinRegistry::default();
-    registry.push(BuiltinEntry {
-        name: "sleep",
-        arity: Arity::Fixed(1),
-        availability: Availability::Vm,
-        vm_fn: Some(VmFnHandle(15)),
-        prove_ir_lower: None,
-        effects: EffectSet::TASK | EffectSet::IO_CLOCK,
-        capabilities: CapabilitySet::CLOCK,
-        behavior: NativeBehavior::Suspending,
-        cancellation: CancellationPolicy::Cooperative,
-        resource: ResourceEffect::None,
-    });
-    registry
-}
-
 #[test]
 fn effects_propagate_through_calls_and_recursion() {
     let (table, _, _, effects) = analyze(
@@ -118,16 +101,6 @@ fn effects_propagate_through_calls_and_recursion() {
         let symbol = table.lookup(name).unwrap();
         assert!(effects.functions[&symbol].contains(EffectSet::IO_CLOCK));
     }
-}
-
-#[test]
-fn concurrent_syntax_adds_task_effect() {
-    let (table, _, _, effects) = analyze(
-        "fn work() { 1 }\n\
-         fn run() { concurrent { let task = spawn work(); await task } }",
-    );
-    assert!(effects.functions[&table.lookup("run").unwrap()].contains(EffectSet::TASK));
-    assert!(effects.functions[&table.lookup("work").unwrap()].is_empty());
 }
 
 #[test]
@@ -142,71 +115,27 @@ fn dynamic_fn_targets_union_their_effects() {
 }
 
 #[test]
-fn suspending_call_requires_await() {
-    let (table, graph, resolved, effects) =
-        analyze_with_registry("fn wait() { sleep(1) }", registry_with_sleep());
-    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
-    assert!(matches!(
-        diagnostics.as_slice(),
-        [ResolveError::MissingAwait { .. }]
-    ));
-}
-
-#[test]
-fn awaited_and_spawned_suspending_calls_are_valid() {
-    let (table, graph, resolved, effects) = analyze_with_registry(
-        "fn waited() { await sleep(1) }\n\
-         fn started() { concurrent { spawn sleep(1) } }",
-        registry_with_sleep(),
-    );
-    assert!(validate_effects(&table, &graph, &resolved, &effects).is_empty());
-}
-
-#[test]
-fn explicit_cancel_check_is_task_effectful_but_does_not_require_await() {
-    let (table, graph, resolved, effects) = analyze("fn work() { cancel_check() }");
-    assert!(effects.functions[&table.lookup("work").unwrap()].contains(EffectSet::TASK));
-    assert!(validate_effects(&table, &graph, &resolved, &effects).is_empty());
-}
-
-#[test]
-fn cancel_check_identity_not_name_controls_the_await_exception() {
+fn retired_concurrency_syntax_carries_no_effect_and_no_diagnostic() {
     let (table, graph, resolved, effects) = analyze(
-        "fn tasky() { concurrent { 1 } }\n\
-         fn work() { let cancel_check = tasky; cancel_check() }",
+        "fn work() { 1 }\n\
+         fn run() { concurrent { let task = spawn work(); await task } }",
     );
-    assert!(matches!(
-        validate_effects(&table, &graph, &resolved, &effects).as_slice(),
-        [ResolveError::MissingAwait { .. }]
-    ));
-}
-
-#[test]
-fn explicit_cancel_check_remains_forbidden_in_prove() {
-    let (table, graph, resolved, effects) = analyze("fn work() { prove { cancel_check() } }");
-    assert!(matches!(
-        validate_effects(&table, &graph, &resolved, &effects).as_slice(),
-        [ResolveError::RestrictedEffect { .. }]
-    ));
-}
-
-#[test]
-fn suspending_calls_are_valid_race_entries_but_not_nested_arguments() {
-    let (table, graph, resolved, effects) = analyze_with_registry(
-        "fn valid() { concurrent { await [sleep(1), sleep(2)] as race } }",
-        registry_with_sleep(),
-    );
+    assert!(effects.functions[&table.lookup("run").unwrap()].is_empty());
+    assert!(effects.functions[&table.lookup("work").unwrap()].is_empty());
     assert!(validate_effects(&table, &graph, &resolved, &effects).is_empty());
+}
 
-    let (table, graph, resolved, effects) = analyze_with_registry(
-        "fn wrap(value) { value }\n\
-         fn invalid() { concurrent { await [wrap(sleep(1)), sleep(2)] as race } }",
-        registry_with_sleep(),
-    );
-    assert!(matches!(
-        validate_effects(&table, &graph, &resolved, &effects).as_slice(),
-        [ResolveError::MissingAwait { .. }]
-    ));
+#[test]
+fn host_effects_under_retired_concurrency_syntax_stay_forbidden_in_prove() {
+    let (table, graph, resolved, effects) =
+        analyze("fn work() { prove { concurrent { await time() } } }");
+    assert!(validate_effects(&table, &graph, &resolved, &effects)
+        .iter()
+        .any(|error| matches!(
+            error,
+            ResolveError::RestrictedEffect { context: "prove", effects, .. }
+                if effects.contains(EffectSet::IO_CLOCK)
+        )));
 }
 
 #[test]
@@ -295,27 +224,38 @@ fn effects_propagate_across_namespace_imports() {
 
 #[test]
 fn resolver_build_appends_effect_diagnostics() {
-    let mut source = MockSource::with_main("fn work() { concurrent { 1 } }\nwork()");
+    let mut source = MockSource::with_main("fn work() { prove { time() } }\nwork()");
     let state = crate::build_resolver_state("main", &mut source).unwrap();
 
     assert!(matches!(
         state.resolved.diagnostics.as_slice(),
-        [ResolveError::MissingAwait { .. }]
+        [ResolveError::RestrictedEffect {
+            context: "prove",
+            ..
+        }]
     ));
     assert!(
-        state.effects.functions[&state.table.lookup("work").unwrap()].contains(EffectSet::TASK)
+        state.effects.functions[&state.table.lookup("work").unwrap()].contains(EffectSet::PROVE)
     );
 }
 
 #[test]
 fn resolver_build_uses_external_native_metadata() {
-    let mut source = MockSource::with_main("sleep(1)");
-    let state =
-        crate::build_resolver_state_with_registry("main", &mut source, registry_with_sleep())
-            .unwrap();
+    let mut registry = BuiltinRegistry::default();
+    registry.push(BuiltinEntry {
+        name: "host_clock",
+        arity: Arity::Fixed(0),
+        availability: Availability::Vm,
+        vm_fn: Some(VmFnHandle(15)),
+        prove_ir_lower: None,
+        effects: EffectSet::IO_CLOCK,
+        capabilities: CapabilitySet::CLOCK,
+    });
+    let mut source = MockSource::with_main("prove { host_clock() }");
+    let state = crate::build_resolver_state_with_registry("main", &mut source, registry).unwrap();
 
     assert!(matches!(
         state.resolved.diagnostics.as_slice(),
-        [ResolveError::MissingAwait { effects, .. }] if effects.contains(EffectSet::IO_CLOCK)
+        [ResolveError::RestrictedEffect { effects, .. }] if effects.contains(EffectSet::IO_CLOCK)
     ));
 }

@@ -174,9 +174,6 @@ fn root_user_function_shadows_builtin_without_losing_builtin_metadata() {
         prove_ir_lower: None,
         effects: crate::EffectSet::empty(),
         capabilities: crate::CapabilitySet::empty(),
-        behavior: crate::NativeBehavior::Immediate,
-        cancellation: crate::CancellationPolicy::None,
-        resource: crate::ResourceEffect::None,
     });
     let mut table = SymbolTable::with_registry(registry).unwrap();
     register_builtins(&mut table);

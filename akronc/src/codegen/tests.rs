@@ -284,5 +284,153 @@ mod warning_tests {
     }
 }
 
+mod effect_diagnostic_tests {
+    use super::super::*;
+
+    #[test]
+    fn transitive_host_effect_is_rejected_before_prove_lowering() {
+        let mut compiler = Compiler::new();
+        let error = compiler
+            .compile("fn clocked() { time() }\nfn proof() { prove { clocked() } }")
+            .unwrap_err()
+            .to_diagnostic();
+
+        assert_eq!(error.code.as_deref(), Some("E022"));
+        assert!(error
+            .message
+            .contains("not allowed inside a `prove` context"));
+        assert!(error.notes.iter().any(|note| note.contains("clocked")));
+    }
+}
+
 #[cfg(test)]
-include!("tests/concurrency.rs");
+mod suggestion_tests {
+    use super::super::*;
+
+    fn compile_error_message(source: &str) -> String {
+        let mut compiler = Compiler::new();
+        match compiler.compile(source) {
+            Ok(_) => panic!("expected compilation to fail"),
+            Err(e) => format!("{e}"),
+        }
+    }
+
+    #[test]
+    fn suggests_similar_local_variable() {
+        let msg = compile_error_message("fn test() { let count = 5; cout }");
+        assert!(msg.contains("undefined variable"), "got: {msg}");
+    }
+
+    #[test]
+    fn suggests_similar_function_name() {
+        let msg = compile_error_message("fn compute() { 1 }\ncompue()");
+        assert!(msg.contains("undefined variable"), "got: {msg}");
+    }
+
+    #[test]
+    fn no_suggestion_for_completely_different_name() {
+        let msg = compile_error_message("fn test() { let x = 5; zzzzzz }");
+        assert!(msg.contains("undefined variable"), "got: {msg}");
+    }
+
+    #[test]
+    fn suggestion_in_diagnostic_error() {
+        let mut compiler = Compiler::new();
+        let err = compiler
+            .compile("fn test() { let count = 5; cout }")
+            .unwrap_err();
+        let diag = err.to_diagnostic();
+        assert!(diag.message.contains("undefined variable"));
+        // The suggestion should be structured data
+        assert!(
+            !diag.suggestions.is_empty(),
+            "diagnostic should have a suggestion from `cout` to `count`: {diag:?}"
+        );
+    }
+
+    #[test]
+    fn suggestion_for_one_char_typo() {
+        let msg = compile_error_message("fn test() { let value = 42; valye }");
+        assert!(msg.contains("undefined variable"), "got: {msg}");
+    }
+
+    #[test]
+    fn suggestion_for_assignment_target() {
+        let msg = compile_error_message("fn test() { mut total = 0; totol = 5; total }");
+        assert!(msg.contains("undefined variable"), "got: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod kwarg_validation_tests {
+    use super::super::*;
+
+    fn compile_error_message(source: &str) -> String {
+        let mut compiler = Compiler::new();
+        match compiler.compile(source) {
+            Ok(_) => panic!("expected compilation to fail"),
+            Err(e) => format!("{e}"),
+        }
+    }
+
+    fn compile_ok(source: &str) -> Vec<u32> {
+        let mut compiler = Compiler::new();
+        compiler.compile(source).expect("should compile")
+    }
+
+    #[test]
+    fn valid_kwargs_compile_ok() {
+        // Circuit with params, called with correct keyword args
+        let src = r#"
+            circuit adder(a: Public, b: Witness) {
+                assert_eq(a, b)
+            }
+            adder(a: 1, b: 2)
+        "#;
+        compile_ok(src);
+    }
+
+    #[test]
+    fn unknown_kwarg_errors() {
+        let src = r#"
+            circuit adder(a: Public, b: Witness) {
+                assert_eq(a, b)
+            }
+            adder(x: 1, b: 2)
+        "#;
+        let msg = compile_error_message(src);
+        assert!(msg.contains("unknown keyword argument `x`"), "got: {msg}");
+    }
+
+    #[test]
+    fn typo_kwarg_suggests_correct_name() {
+        let src = r#"
+            circuit eligibility(secret: Witness, threshold: Public) {
+                assert_eq(secret, threshold)
+            }
+            eligibility(secrt: 42, threshold: 100)
+        "#;
+        let msg = compile_error_message(src);
+        assert!(
+            msg.contains("unknown keyword argument `secrt`"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("did you mean `secret`"), "got: {msg}");
+    }
+
+    #[test]
+    fn completely_wrong_kwarg_no_suggestion() {
+        let src = r#"
+            circuit foo(a: Public, b: Witness) {
+                assert_eq(a, b)
+            }
+            foo(zzzzz: 1, b: 2)
+        "#;
+        let msg = compile_error_message(src);
+        assert!(
+            msg.contains("unknown keyword argument `zzzzz`"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("did you mean"), "got: {msg}");
+    }
+}

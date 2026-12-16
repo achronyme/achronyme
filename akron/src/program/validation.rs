@@ -1,12 +1,11 @@
 use memory::{Function, Value};
 
 use crate::loader::LoaderError;
-use crate::opcode::instruction::{decode_a, decode_b, decode_bx, decode_c, decode_opcode};
+use crate::opcode::instruction::{decode_bx, decode_opcode};
 use crate::opcode::OpCode;
-use crate::specs::{EffectSet, NativeBehavior};
 
 use super::{
-    control_flow, task_handles, CompiledProgram, BYTECODE_VERSION, EXECUTABLE_FORMAT_VERSION,
+    control_flow, CompiledProgram, BYTECODE_VERSION, EXECUTABLE_FORMAT_VERSION,
     LEGACY_BYTECODE_VERSION, LEGACY_CANONICAL_FORMAT_VERSION, MAX_BIGINTS, MAX_BLOBS, MAX_BLOB_LEN,
     MAX_BYTECODE, MAX_CIRCOM_ARGS, MAX_CIRCOM_HANDLES, MAX_CONSTANTS, MAX_FIELDS, MAX_FUNCTIONS,
     MAX_NATIVE_METADATA, MAX_STRINGS, MAX_STRING_LEN, MAX_UPVALUES,
@@ -89,13 +88,6 @@ impl CompiledProgram {
                     "native metadata {index} capabilities require effects `{required_effects}`"
                 )));
             }
-            if metadata.behavior == NativeBehavior::Suspending
-                && !metadata.effects.contains(EffectSet::TASK)
-            {
-                return Err(LoaderError::Format(format!(
-                    "suspending native metadata {index} is missing the task effect"
-                )));
-            }
         }
         Ok(())
     }
@@ -166,72 +158,10 @@ impl CompiledProgram {
                         "{context} jump target {bx} is outside bytecode at ip {ip}"
                     )));
                 }
-                OpCode::ScopeEnter | OpCode::ScopeExit | OpCode::CancelCheck
-                    if instruction & 0x00ff_ffff != 0 =>
-                {
-                    return Err(LoaderError::Format(format!(
-                        "{context} has non-zero operands for {opcode} at ip {ip}"
-                    )));
-                }
-                OpCode::TaskForget => {
-                    let task = decode_a(instruction) as usize;
-                    if decode_b(instruction) != 0
-                        || decode_c(instruction) != 0
-                        || task >= function.max_slots as usize
-                    {
-                        return Err(LoaderError::Format(format!(
-                            "{context} has invalid TaskForget operands at ip {ip}"
-                        )));
-                    }
-                }
-                OpCode::Spawn => {
-                    let destination = decode_a(instruction) as usize;
-                    let callee = decode_b(instruction) as usize;
-                    let argument_count = decode_c(instruction) as usize;
-                    let argument_end = callee
-                        .checked_add(1)
-                        .and_then(|start| start.checked_add(argument_count));
-                    if destination >= function.max_slots as usize
-                        || callee >= function.max_slots as usize
-                        || argument_end.is_none_or(|end| end > function.max_slots as usize)
-                    {
-                        return Err(LoaderError::Format(format!(
-                            "{context} has out-of-range Spawn registers at ip {ip}"
-                        )));
-                    }
-                }
-                OpCode::Await | OpCode::AwaitOutcome => {
-                    let destination = decode_a(instruction) as usize;
-                    let task = decode_b(instruction) as usize;
-                    if decode_c(instruction) != 0
-                        || destination >= function.max_slots as usize
-                        || task >= function.max_slots as usize
-                    {
-                        return Err(LoaderError::Format(format!(
-                            "{context} has invalid {opcode} operands at ip {ip}"
-                        )));
-                    }
-                }
-                OpCode::AwaitRace => {
-                    let destination = decode_a(instruction) as usize;
-                    let start = decode_b(instruction) as usize;
-                    let count = decode_c(instruction) as usize;
-                    let end = start.checked_add(count);
-                    if count < 2
-                        || destination >= function.max_slots as usize
-                        || end.is_none_or(|end| end > function.max_slots as usize)
-                        || end.is_some_and(|end| (start..end).contains(&destination))
-                    {
-                        return Err(LoaderError::Format(format!(
-                            "{context} has invalid AwaitRace operands at ip {ip}"
-                        )));
-                    }
-                }
                 _ => {}
             }
         }
         control_flow::validate_reachable_returns(function, context)?;
-        task_handles::validate_non_escaping(function, &self.functions, context)?;
         Ok(())
     }
 

@@ -31,9 +31,9 @@ fn runtime_api_header_is_self_describing() {
     assert_eq!(api.struct_size as usize, size_of::<super::RuntimeApi>());
     assert!(api.capabilities.contains(RuntimeCapabilities::CORE));
     assert!(api.capabilities.contains(RuntimeCapabilities::LLVM_TIER2));
-    assert!(api
-        .capabilities
-        .contains(RuntimeCapabilities::STRUCTURED_TASKS));
+    // Bit 14 (former structured-task service) is retired and never advertised.
+    assert_eq!(api.capabilities, RuntimeCapabilities::LLVM_TIER2);
+    assert_eq!(api.capabilities.bits() & (1 << 14), 0);
     assert!(api
         .validate(
             RUNTIME_ABI_VERSION,
@@ -120,9 +120,16 @@ fn runtime_api_header_is_self_describing() {
         .validate(
             RUNTIME_ABI_VERSION,
             RUNTIME_ABI_V6_SIZE,
-            RuntimeCapabilities::LLVM_TASKS,
+            RuntimeCapabilities::LLVM_TIER2,
         )
         .is_ok());
+    assert!(api
+        .validate(
+            RUNTIME_ABI_VERSION,
+            RUNTIME_ABI_V6_SIZE,
+            RuntimeCapabilities::from_bits(RuntimeCapabilities::LLVM_TIER2.bits() | (1 << 14)),
+        )
+        .is_err());
 
     let mut version_five = *api;
     version_five.abi_version = 5;
@@ -135,7 +142,7 @@ fn runtime_api_header_is_self_describing() {
         .validate(
             RUNTIME_ABI_VERSION,
             RUNTIME_ABI_V6_SIZE,
-            RuntimeCapabilities::LLVM_TASKS,
+            RuntimeCapabilities::LLVM_TIER2,
         )
         .is_err());
 }
@@ -322,4 +329,29 @@ fn interpreter_bailout_resumes_at_exact_instruction_without_double_fuel() {
     assert!(vm.frames.is_empty());
     assert_eq!(vm.last_result.as_int(), Some(7));
     assert_eq!(Value::from_abi_bits(output), Some(Value::int(7)));
+}
+
+#[test]
+fn retired_task_abi_slots_reject_every_call() {
+    let api = runtime_api();
+    let mut output = 0u64;
+    unsafe {
+        assert_eq!(
+            (api.task_suspend)(std::ptr::null_mut(), 0, 0, &mut output),
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            (api.task_resume)(std::ptr::null_mut(), 0, 0, &mut output),
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            (api.task_wake)(std::ptr::null_mut(), 0),
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            (api.task_cancel)(std::ptr::null_mut(), 0),
+            STATUS_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(output, 0);
 }

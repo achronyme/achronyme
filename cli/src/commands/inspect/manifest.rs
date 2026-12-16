@@ -35,11 +35,9 @@ pub fn inspect_manifest(
         program
     };
     let policy = runtime_security.host_policy()?;
-    let limits = runtime_security.runtime_limits()?;
     let manifest = manifest_value(
         &program,
         policy.granted(),
-        limits,
         runtime_security,
         proving_key_source,
     );
@@ -69,18 +67,6 @@ pub fn inspect_manifest(
             "allow-write: {}",
             display_paths(&runtime_security.allow_write)
         );
-        println!(
-            "limits: tasks={},resources={},task-scopes={},pending-native-requests={},retained-task-results={},channels={},channel-operations={},blocking-workers={},blocking-queue-capacity={}",
-            limits.max_tasks,
-            limits.max_resources,
-            limits.max_task_scopes,
-            limits.max_pending_native_requests,
-            limits.max_retained_task_results,
-            limits.max_channels,
-            limits.max_channel_operations,
-            limits.blocking_workers,
-            limits.blocking_queue_capacity
-        );
     }
     Ok(())
 }
@@ -88,7 +74,6 @@ pub fn inspect_manifest(
 fn manifest_value(
     program: &akron::CompiledProgram,
     granted: akron::specs::CapabilitySet,
-    limits: akron::RuntimeLimits,
     security: &RuntimeSecurity,
     proving_key_source: &proving::groth16::ProvingKeySource,
 ) -> serde_json::Value {
@@ -107,17 +92,6 @@ fn manifest_value(
         "grants": {
             "read_roots": security.allow_read.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
             "write_roots": security.allow_write.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-        },
-        "limits": {
-            "tasks": limits.max_tasks,
-            "resources": limits.max_resources,
-            "task_scopes": limits.max_task_scopes,
-            "pending_native_requests": limits.max_pending_native_requests,
-            "retained_task_results": limits.max_retained_task_results,
-            "channels": limits.max_channels,
-            "channel_operations": limits.max_channel_operations,
-            "blocking_workers": limits.blocking_workers,
-            "blocking_queue_capacity": limits.blocking_queue_capacity,
         }
     })
 }

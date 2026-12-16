@@ -1,8 +1,6 @@
 use std::ops::{BitOr, BitOrAssign};
 
-use crate::specs::{
-    CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, NativeMeta, ResourceEffect,
-};
+use crate::specs::{CapabilitySet, EffectSet, NativeMeta};
 
 /// Runtime services required by a program image.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,7 +13,7 @@ impl ProgramCapabilities {
     pub const NATIVE_CALLS: Self = Self(1 << 2);
     pub const FILE_IO: Self = Self(1 << 3);
     pub const VERIFY: Self = Self(1 << 4);
-    pub const TASKS: Self = Self(1 << 5);
+    // Bit 5 is retired (former structured-task service) and never reassigned.
     // Bit 6 is retired (former network I/O service) and never reassigned.
     pub const CONSOLE_IO: Self = Self(1 << 7);
     pub const CLOCK: Self = Self(1 << 8);
@@ -27,7 +25,6 @@ impl ProgramCapabilities {
         | Self::NATIVE_CALLS.0
         | Self::FILE_IO.0
         | Self::VERIFY.0
-        | Self::TASKS.0
         | Self::CONSOLE_IO.0
         | Self::CLOCK.0
         | Self::RANDOMNESS.0
@@ -51,9 +48,6 @@ impl ProgramCapabilities {
 
     pub(super) fn from_effects(effects: EffectSet) -> Self {
         let mut capabilities = Self::empty();
-        if effects.contains(EffectSet::TASK) {
-            capabilities |= Self::TASKS;
-        }
         if effects.contains(EffectSet::IO_FILE) {
             capabilities |= Self::FILE_IO;
         }
@@ -83,9 +77,6 @@ impl ProgramCapabilities {
 
     pub(super) fn inferred_effects(self) -> EffectSet {
         let mut effects = EffectSet::empty();
-        if self.contains(Self::TASKS) {
-            effects |= EffectSet::TASK;
-        }
         if self.contains(Self::FILE_IO) {
             effects |= EffectSet::IO_FILE;
         }
@@ -136,7 +127,6 @@ impl std::fmt::Display for ProgramCapabilities {
             (Self::NATIVE_CALLS, "native"),
             (Self::FILE_IO, "file"),
             (Self::VERIFY, "verify"),
-            (Self::TASKS, "task"),
             (Self::CONSOLE_IO, "console"),
             (Self::CLOCK, "clock"),
             (Self::RANDOMNESS, "random"),
@@ -166,12 +156,6 @@ pub struct ProgramNativeMetadata {
     pub effects: EffectSet,
     /// Host authority requested by the native.
     pub capabilities: CapabilitySet,
-    /// Whether the native completes, blocks, or suspends.
-    pub behavior: NativeBehavior,
-    /// Cancellation contract.
-    pub cancellation: CancellationPolicy,
-    /// Owned resource created or consumed by the call.
-    pub resource: ResourceEffect,
 }
 
 impl ProgramNativeMetadata {
@@ -179,17 +163,11 @@ impl ProgramNativeMetadata {
         Self {
             effects: meta.effects,
             capabilities: meta.capabilities,
-            behavior: meta.behavior,
-            cancellation: meta.cancellation,
-            resource: meta.resource,
         }
     }
 
     pub(super) fn program_capabilities(self) -> ProgramCapabilities {
         let mut capabilities = ProgramCapabilities::NATIVE_CALLS;
-        if self.effects.contains(EffectSet::TASK) {
-            capabilities |= ProgramCapabilities::TASKS;
-        }
         if self.effects.contains(EffectSet::IO_FILE)
             || self
                 .capabilities

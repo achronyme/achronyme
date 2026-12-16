@@ -8,7 +8,6 @@ pub struct EffectSet(pub(super) u32);
 
 /// Stable effect names for tooling and artifact inspection.
 pub const EFFECT_CATALOG: &[(&str, EffectSet)] = &[
-    ("task", EffectSet::TASK),
     ("io.console", EffectSet::IO_CONSOLE),
     ("io.file", EffectSet::IO_FILE),
     ("io.clock", EffectSet::IO_CLOCK),
@@ -20,8 +19,7 @@ pub const EFFECT_CATALOG: &[(&str, EffectSet)] = &[
 ];
 
 impl EffectSet {
-    /// Task creation, suspension, or structured task management.
-    pub const TASK: Self = Self(1 << 0);
+    // Bit 0 is retired (former structured-task effect) and never reassigned.
     /// Console input or output.
     pub const IO_CONSOLE: Self = Self(1 << 1);
     /// Filesystem input or output.
@@ -45,15 +43,10 @@ impl EffectSet {
         Self(Self::IO_CONSOLE.0 | Self::IO_FILE.0 | Self::IO_CLOCK.0 | Self::IO_RANDOM.0);
 
     /// Effects that are forbidden in proof and circuit bodies.
-    pub const FORBIDDEN_IN_CIRCUIT: Self =
-        Self(Self::TASK.0 | Self::HOST_IO.0 | Self::UNKNOWN_HOST.0);
+    pub const FORBIDDEN_IN_CIRCUIT: Self = Self(Self::HOST_IO.0 | Self::UNKNOWN_HOST.0);
 
-    const KNOWN_BITS: u32 = Self::TASK.0
-        | Self::HOST_IO.0
-        | Self::PROVE.0
-        | Self::VERIFY.0
-        | Self::CIRCUIT.0
-        | Self::UNKNOWN_HOST.0;
+    const KNOWN_BITS: u32 =
+        Self::HOST_IO.0 | Self::PROVE.0 | Self::VERIFY.0 | Self::CIRCUIT.0 | Self::UNKNOWN_HOST.0;
 
     /// Empty effect set.
     pub const fn empty() -> Self {

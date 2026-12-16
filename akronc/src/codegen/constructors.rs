@@ -72,7 +72,6 @@ impl Compiler {
             global_symbols,
             next_global_idx,
             native_count: vm_entries.len() as u16,
-            extra_native_metadata: extra.to_vec(),
             native_registry: registry,
             inferred_effects: resolve::EffectSet::empty(),
             interner: StringInterner::new(),

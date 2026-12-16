@@ -19,13 +19,10 @@ assert(total == 2666466670000)
 total
 "#;
 
-const CONCURRENT_SOURCE: &str = r#"
+const DYNAMIC_CALL_SOURCE: &str = r#"
 fn invoke(f) { f() }
 
-let value = concurrent {
-    let task = spawn invoke(time)
-    await task
-}
+let value = invoke(time)
 value
 "#;
 
@@ -51,11 +48,11 @@ fn repeated_compilation_produces_identical_executable_bytes() {
 }
 
 #[test]
-fn concurrent_compilation_and_metadata_are_deterministic() {
-    let (program, expected) = compile(CONCURRENT_SOURCE);
+fn dynamic_call_compilation_and_metadata_are_deterministic() {
+    let (program, expected) = compile(DYNAMIC_CALL_SOURCE);
     assert!(program
         .requested_effects()
-        .contains(akron::specs::EffectSet::TASK | akron::specs::EffectSet::UNKNOWN_HOST));
+        .contains(akron::specs::EffectSet::UNKNOWN_HOST));
     assert_eq!(
         program.requested_host_capabilities(),
         akron::specs::CapabilitySet::CLOCK
@@ -63,9 +60,9 @@ fn concurrent_compilation_and_metadata_are_deterministic() {
 
     for iteration in 1..64 {
         assert_eq!(
-            compile(CONCURRENT_SOURCE).1,
+            compile(DYNAMIC_CALL_SOURCE).1,
             expected,
-            "concurrent compilation {iteration} changed ACHB bytes"
+            "dynamic-call compilation {iteration} changed ACHB bytes"
         );
     }
 }

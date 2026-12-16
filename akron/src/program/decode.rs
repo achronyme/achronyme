@@ -7,9 +7,8 @@ use memory::{BigInt, BigIntWidth, CircomHandle, FieldElement, Function, Value, I
 
 use crate::loader::{validate_field_limbs, LoaderError};
 use crate::specs::{
-    CancellationPolicy, CapabilitySet, EffectSet, NativeBehavior, ResourceEffect, SER_TAG_BIGINT,
-    SER_TAG_BYTES, SER_TAG_CIRCOM_HANDLE, SER_TAG_FALSE, SER_TAG_FIELD, SER_TAG_INT, SER_TAG_NIL,
-    SER_TAG_STRING, SER_TAG_TRUE,
+    CapabilitySet, EffectSet, SER_TAG_BIGINT, SER_TAG_BYTES, SER_TAG_CIRCOM_HANDLE, SER_TAG_FALSE,
+    SER_TAG_FIELD, SER_TAG_INT, SER_TAG_NIL, SER_TAG_STRING, SER_TAG_TRUE,
 };
 
 use super::{
@@ -130,35 +129,23 @@ fn read_native_metadata<R: Read>(
                 "native metadata {index} has unknown capability bits 0x{capability_bits:x}"
             ))
         })?;
-        let behavior_byte = reader.read_u8()?;
-        let behavior = NativeBehavior::from_byte(behavior_byte).ok_or_else(|| {
-            LoaderError::Format(format!(
-                "native metadata {index} has unknown behavior {behavior_byte}"
-            ))
-        })?;
-        let cancellation_byte = reader.read_u8()?;
-        let cancellation = CancellationPolicy::from_byte(cancellation_byte).ok_or_else(|| {
-            LoaderError::Format(format!(
-                "native metadata {index} has unknown cancellation policy {cancellation_byte}"
-            ))
-        })?;
-        let resource_operation = reader.read_u8()?;
-        let resource_kind = reader.read_u8()?;
-        let resource =
-            ResourceEffect::from_bytes(resource_operation, resource_kind).ok_or_else(|| {
-                LoaderError::Format(format!(
-                    "native metadata {index} has invalid resource encoding \
-                     {resource_operation}/{resource_kind}"
-                ))
-            })?;
+        // Reserved: former behavior, cancellation, and resource
+        // (operation, kind) bytes. Zero was Immediate / None / None; any
+        // other value describes a retired suspending, blocking, cancellable,
+        // or resource-owning native, so fail closed.
+        let mut reserved = [0u8; 4];
+        reader.read_exact(&mut reserved)?;
+        if reserved != [0u8; 4] {
+            return Err(LoaderError::Format(format!(
+                "native metadata {index} uses retired behavior/cancellation/resource \
+                 encoding {reserved:?}"
+            )));
+        }
         let previous = metadata.insert(
             index,
             ProgramNativeMetadata {
                 effects,
                 capabilities,
-                behavior,
-                cancellation,
-                resource,
             },
         );
         if previous.is_some() {

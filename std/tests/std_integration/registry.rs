@@ -34,9 +34,10 @@ fn compiler_with_std_natives() {
         assert!(compiler.global_symbols.contains_key("read_file"));
     }
 
-    // Std natives should have indices >= 14
+    // Std natives start immediately after the VM builtins.
+    let vm_native_count = resolve::BuiltinRegistry::default().vm_native_count() as u16;
     let parse_int_idx = compiler.global_symbols["parse_int"].index;
-    assert!(parse_int_idx >= 14);
+    assert!(parse_int_idx >= vm_native_count);
 }
 
 /// End-to-end: compile code using std natives and run it.
@@ -128,6 +129,123 @@ fn e2e_std_natives() {
     });
 
     vm.interpret().expect("runtime error");
+}
+
+#[test]
+fn std_modules_count() {
+    let modules = achronyme_std::std_modules();
+    // conv + string_ext (+ synchronous I/O when `io` is enabled)
+    #[cfg(feature = "io")]
+    assert_eq!(modules.len(), 3);
+    #[cfg(not(feature = "io"))]
+    assert_eq!(modules.len(), 2);
+}
+
+#[test]
+fn std_native_table_matches_modules() {
+    let table = achronyme_std::std_native_table();
+    let modules = achronyme_std::std_modules();
+
+    let mut expected_names: Vec<&str> = Vec::new();
+    for module in &modules {
+        for def in module.natives() {
+            expected_names.push(def.name);
+        }
+    }
+
+    assert_eq!(table.len(), expected_names.len());
+    for (meta, expected) in table.iter().zip(expected_names.iter()) {
+        assert_eq!(meta.name, *expected);
+    }
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_native_metadata_is_precise() {
+    use akron::specs::{CapabilitySet, EffectSet};
+
+    let table = achronyme_std::std_native_table();
+    let read_line = table
+        .iter()
+        .find(|meta| meta.name == "read_line")
+        .expect("read_line metadata");
+    assert_eq!(read_line.effects, EffectSet::IO_CONSOLE);
+    assert_eq!(read_line.capabilities, CapabilitySet::CONSOLE_READ);
+
+    let read_file = table
+        .iter()
+        .find(|meta| meta.name == "read_file")
+        .expect("read_file metadata");
+    assert_eq!(read_file.effects, EffectSet::IO_FILE);
+    assert_eq!(read_file.capabilities, CapabilitySet::FILE_READ);
+
+    let write_file = table
+        .iter()
+        .find(|meta| meta.name == "write_file")
+        .expect("write_file metadata");
+    assert_eq!(write_file.effects, EffectSet::IO_FILE);
+    assert_eq!(write_file.capabilities, CapabilitySet::FILE_WRITE);
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn file_io_requires_an_explicit_root_grant() {
+    use achronyme_std::io::io_impl::{native_read_file, native_write_file};
+    use akron::RuntimeError;
+    use memory::Value;
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.txt");
+    let output = directory.path().join("output.txt");
+    std::fs::write(&input, "hello").unwrap();
+
+    let mut vm = akron::VM::new();
+    let input_handle = vm
+        .heap
+        .alloc_string(input.to_string_lossy().into_owned())
+        .unwrap();
+    assert!(matches!(
+        native_read_file(&mut vm, &[Value::string(input_handle)]),
+        Err(RuntimeError::CapabilityDenied(_))
+    ));
+
+    vm.host_policy.allow_read_root(directory.path()).unwrap();
+    vm.host_policy.allow_write_root(directory.path()).unwrap();
+    let read = native_read_file(&mut vm, &[Value::string(input_handle)]).unwrap();
+    assert_eq!(
+        vm.heap.get_string(read.as_handle().unwrap()).unwrap(),
+        "hello"
+    );
+
+    let output_handle = vm
+        .heap
+        .alloc_string(output.to_string_lossy().into_owned())
+        .unwrap();
+    let contents_handle = vm.heap.alloc_string("written".to_string()).unwrap();
+    native_write_file(
+        &mut vm,
+        &[Value::string(output_handle), Value::string(contents_handle)],
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "written");
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn compatibility_file_read_remains_a_sequential_call() {
+    use akron::specs::EffectSet;
+    use akronc::CompileOptions;
+
+    let table = achronyme_std::std_native_table();
+    let mut compiler = akronc::Compiler::with_extra_natives(&table);
+    let program = compiler
+        .compile_program(
+            "let contents = read_file(\"input.txt\")",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+
+    assert!(program.requested_effects().contains(EffectSet::IO_FILE));
 }
 
 fn remap_handles(constants: &mut [memory::Value], field_map: &[u32], bigint_map: &[u32]) {

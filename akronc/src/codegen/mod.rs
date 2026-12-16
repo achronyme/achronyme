@@ -36,7 +36,6 @@ use crate::interner::{
 use crate::module_loader::ModuleLoader;
 use achronyme_parser::ast::{ExprId, Span, Stmt};
 use achronyme_parser::Diagnostic;
-use akron::specs::NativeMeta;
 use resolve::{
     Availability, BuiltinRegistry, EffectSet, ModuleId, ResolvedProgram, SymbolId, SymbolTable,
 };
@@ -57,8 +56,6 @@ pub struct Compiler {
     /// Number of all registered native slots. User globals start at this
     /// index, which is derived from the registry at construction time.
     pub native_count: u16,
-    /// Metadata for native globals registered after the core builtins.
-    pub extra_native_metadata: Vec<NativeMeta>,
     /// Canonical registry shared by globals, resolution, and artifacts.
     pub native_registry: BuiltinRegistry,
     /// Union of effects inferred from the resolved source graph.

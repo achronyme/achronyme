@@ -2,22 +2,16 @@ use crate::error::RuntimeError;
 use crate::globals::GlobalEntry;
 use crate::host::HostPolicy;
 use crate::native::NativeObj;
-use crate::resource::ResourceTable;
 use memory::field::PrimeId;
 use memory::{Heap, Value};
 use std::collections::HashMap;
 
-use super::blocking_pool::BlockingPool;
-use super::channel_hub::ChannelHub;
 use super::circom::CircomWitnessHandler;
 use super::frame::CallFrame;
 use super::interpreter::InterpreterOps;
-use super::limits::RuntimeLimits;
 use super::native::NativeRegistry;
 use super::prototype::PrototypeRegistry;
 use super::prove::{ProveHandler, VerifyHandler};
-use super::task::TaskScheduler;
-use super::timer_reactor::TimerReactor;
 use super::upvalue::UpvalueOps;
 
 /// The Virtual Machine struct
@@ -43,9 +37,6 @@ pub struct VM {
     /// Execution stops with `RuntimeError::InstructionBudgetExhausted` when
     /// it reaches zero. `u64::MAX` means unlimited (no budget).
     pub instruction_budget: u64,
-
-    /// Explicit, inspectable bounds for task and resource growth.
-    pub runtime_limits: RuntimeLimits,
 
     // Passive Debug Symbols (Sidecar)
     pub debug_symbols: Option<HashMap<u16, String>>,
@@ -83,27 +74,8 @@ pub struct VM {
     /// Prime field loaded from bytecode header (v0x0B+). Defaults to BN254.
     pub prime_id: PrimeId,
 
-    /// Deterministic, single-lane structured task scheduler.
-    pub(crate) task_scheduler: TaskScheduler,
-
     /// Explicit authority granted by the embedding host.
     pub host_policy: HostPolicy,
-
-    /// Fixed-size worker pool used only by explicitly registered blocking
-    /// native adapters.
-    pub(crate) blocking_pool: BlockingPool,
-
-    /// Bounded, single-lane channel queues and waiters.
-    pub(crate) channel_hub: ChannelHub,
-
-    /// VM-owned opaque host resources. Handles are monotonic and never reused.
-    pub(crate) resources: ResourceTable,
-
-    /// One bounded timer service per VM, shared by every sleep and deadline.
-    pub(crate) timer_reactor: TimerReactor,
-
-    /// Prevents suspension from crossing a non-resumable Rust native frame.
-    pub(crate) native_call_depth: usize,
 }
 
 pub const STACK_MAX: usize = 65_536;
@@ -132,7 +104,6 @@ impl VM {
             open_upvalues: None,
             stress_mode: false,
             instruction_budget: u64::MAX,
-            runtime_limits: RuntimeLimits::default(),
             debug_symbols: None,
             prove_handler: None,
             verify_handler: None,
@@ -142,13 +113,7 @@ impl VM {
             native_roots: Vec::new(),
             prototype_registry: PrototypeRegistry::new(),
             prime_id: PrimeId::Bn254,
-            task_scheduler: TaskScheduler::default(),
             host_policy: HostPolicy::default(),
-            blocking_pool: BlockingPool::new(),
-            channel_hub: ChannelHub::default(),
-            resources: ResourceTable::default(),
-            timer_reactor: TimerReactor::new(),
-            native_call_depth: 0,
         };
 
         // Bootstrap native functions and prototype methods
@@ -293,7 +258,6 @@ impl VM {
         match self.run_until_frame_depth(saved_depth) {
             Ok(()) if saved_depth == 0 => Ok(self.last_result),
             Ok(()) => Ok(self.stack[dest_reg]),
-            Err(RuntimeError::TaskSuspended) => Err(RuntimeError::TaskSuspended),
             Err(e) => {
                 self.capture_error_location();
                 // Clean up any frames left by a failed closure (e.g. error mid-execution
@@ -331,10 +295,6 @@ impl VM {
         self.open_upvalues = None;
         self.last_result = Value::nil();
         self.last_error_location = None;
-        self.task_scheduler.reset();
-        self.native_call_depth = 0;
-        self.close_all_resources();
-        self.channel_hub = ChannelHub::default();
 
         // 3. Zero stack in debug builds to prevent stale values leaking
         #[cfg(debug_assertions)]
@@ -359,17 +319,7 @@ impl VM {
 
     /// Main interpretation loop
     pub fn interpret(&mut self) -> Result<(), RuntimeError> {
-        match self.interpret_inner() {
-            Ok(()) => {
-                self.close_resources_owned_by(None);
-                Ok(())
-            }
-            Err(e) => {
-                self.capture_error_location();
-                self.abort_all_task_scopes();
-                self.close_resources_owned_by(None);
-                Err(e)
-            }
-        }
+        self.interpret_inner()
+            .inspect_err(|_| self.capture_error_location())
     }
 }

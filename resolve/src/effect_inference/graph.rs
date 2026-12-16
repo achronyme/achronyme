@@ -272,18 +272,9 @@ fn collect_expr(
         Expr::Forever { body, .. } | Expr::Block { block: body, .. } => {
             collect_block(info, body, module, resolved)
         }
-        Expr::Concurrent { body, .. } => {
-            info.add_effect(EffectSet::TASK, "concurrent scope");
-            collect_block(info, body, module, resolved);
-        }
-        Expr::Spawn { call, .. } => {
-            info.add_effect(EffectSet::TASK, "spawn expression");
-            collect_expr(info, call, module, resolved);
-        }
-        Expr::Await { task, .. } => {
-            info.add_effect(EffectSet::TASK, "await expression");
-            collect_expr(info, task, module, resolved);
-        }
+        Expr::Concurrent { body, .. } => collect_block(info, body, module, resolved),
+        Expr::Spawn { call, .. } => collect_expr(info, call, module, resolved),
+        Expr::Await { task, .. } => collect_expr(info, task, module, resolved),
         Expr::Prove { .. } => info.add_effect(EffectSet::PROVE, "prove expression"),
         Expr::FnExpr { .. } => {}
         Expr::Array { elements, .. } => {

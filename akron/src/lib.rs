@@ -7,7 +7,6 @@ pub mod host;
 pub mod machine;
 pub mod opcode;
 pub mod program;
-pub mod resource;
 
 pub use error::RuntimeError;
 pub use globals::GlobalEntry;
@@ -17,8 +16,7 @@ pub use machine::prove::ProveError;
 pub use machine::value_ops::ValueOps;
 pub use machine::{
     CallFrame, CircomCallError, CircomCallResult, CircomOutputValue, CircomWitnessHandler,
-    ProveHandler, ProveResult, RuntimeLimits, TaskAwaitMode, TaskDiagnostic, TaskDiagnosticState,
-    TaskFailureDiagnostic, TaskWaitReason, VerifyHandler, MAX_FRAMES, VM,
+    ProveHandler, ProveResult, VerifyHandler, MAX_FRAMES, VM,
 };
 pub use opcode::OpCode;
 pub use program::{
@@ -28,11 +26,7 @@ pub use program::{
 pub mod module;
 pub mod native;
 pub use module::{NativeDef, NativeModule};
-pub use native::{
-    MethodFn, NativeAsyncOutput, NativeAsyncRequest, NativeAsyncStart, NativeAsyncWork,
-    NativeChannelRequest, NativeFn, NativeJob, NativeObj,
-};
-pub use resource::SharedFileResource;
+pub use native::{MethodFn, NativeFn, NativeObj};
 pub mod loader;
 pub mod specs;
 pub mod stdlib;

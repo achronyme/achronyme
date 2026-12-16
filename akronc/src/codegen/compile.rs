@@ -53,13 +53,6 @@ impl Compiler {
             return Err(resolve_diagnostic(error));
         }
 
-        let concurrency =
-            crate::concurrency_analysis::analyze(&program, &self.extra_native_metadata);
-        self.warnings.extend(concurrency.warnings);
-        if let Some(error) = concurrency.error {
-            return Err(CompilerError::DiagnosticError(error));
-        }
-
         let mut terminated = false;
         let mut unreachable_warned = false;
         for stmt in &program.stmts {
@@ -111,13 +104,6 @@ fn resolve_diagnostic(error: &ResolveError) -> CompilerError {
         ResolveError::ProveBlockUnsupportedShape { span, reason, .. } => {
             (span, "E020", Some((*reason).to_string()))
         }
-        ResolveError::MissingAwait {
-            span, effect_path, ..
-        } => (
-            span,
-            "E021",
-            (!effect_path.is_empty()).then(|| format!("effect path: {}", effect_path.join(" -> "))),
-        ),
         ResolveError::RestrictedEffect {
             span, effect_path, ..
         } => (

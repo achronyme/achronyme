@@ -24,15 +24,6 @@ pub struct CliOverrides {
     pub trusted_key_dir: Option<String>,
     pub allow_read: Vec<String>,
     pub allow_write: Vec<String>,
-    pub max_tasks: Option<usize>,
-    pub max_resources: Option<usize>,
-    pub max_task_scopes: Option<usize>,
-    pub max_pending_native_requests: Option<usize>,
-    pub max_retained_task_results: Option<usize>,
-    pub max_channels: Option<usize>,
-    pub max_channel_operations: Option<usize>,
-    pub blocking_workers: Option<usize>,
-    pub blocking_queue_capacity: Option<usize>,
 }
 
 /// Merge CLI overrides + TOML + defaults into a `ProjectConfig`.
@@ -211,31 +202,6 @@ pub fn resolve_config(
     let allow_read = resolve_grant_paths(&cli.allow_read, vm.and_then(|vm| vm.allow_read.as_ref()));
     let allow_write =
         resolve_grant_paths(&cli.allow_write, vm.and_then(|vm| vm.allow_write.as_ref()));
-    let max_tasks = cli.max_tasks.or_else(|| vm.and_then(|vm| vm.max_tasks));
-    let max_resources = cli
-        .max_resources
-        .or_else(|| vm.and_then(|vm| vm.max_resources));
-    let max_task_scopes = cli
-        .max_task_scopes
-        .or_else(|| vm.and_then(|vm| vm.max_task_scopes));
-    let max_pending_native_requests = cli
-        .max_pending_native_requests
-        .or_else(|| vm.and_then(|vm| vm.max_pending_native_requests));
-    let max_retained_task_results = cli
-        .max_retained_task_results
-        .or_else(|| vm.and_then(|vm| vm.max_retained_task_results));
-    let max_channels = cli
-        .max_channels
-        .or_else(|| vm.and_then(|vm| vm.max_channels));
-    let max_channel_operations = cli
-        .max_channel_operations
-        .or_else(|| vm.and_then(|vm| vm.max_channel_operations));
-    let blocking_workers = cli
-        .blocking_workers
-        .or_else(|| vm.and_then(|vm| vm.blocking_workers));
-    let blocking_queue_capacity = cli
-        .blocking_queue_capacity
-        .or_else(|| vm.and_then(|vm| vm.blocking_queue_capacity));
 
     // Circom libs: TOML circom.libs (resolved relative to project root)
     let circom_lib_dirs: Vec<PathBuf> = toml
@@ -277,15 +243,6 @@ pub fn resolve_config(
         proving_key_source,
         allow_read,
         allow_write,
-        max_tasks,
-        max_resources,
-        max_task_scopes,
-        max_pending_native_requests,
-        max_retained_task_results,
-        max_channels,
-        max_channel_operations,
-        blocking_workers,
-        blocking_queue_capacity,
         circom_lib_dirs,
     }
 }

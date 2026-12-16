@@ -4,8 +4,6 @@
 //! focused submodules for maintainability and scalability.
 
 mod arithmetic;
-mod blocking_pool;
-mod channel_hub;
 pub mod circom;
 mod closure;
 mod comparison;
@@ -18,7 +16,6 @@ mod gc;
 mod globals;
 mod interpreter;
 mod iterator;
-mod limits;
 mod method_call;
 pub mod methods;
 mod native;
@@ -27,8 +24,6 @@ pub mod prototype;
 pub mod prove;
 mod specialization;
 mod stack;
-mod task;
-mod timer_reactor;
 mod upvalue;
 pub mod value_ops;
 mod vm;
@@ -36,11 +31,7 @@ mod vm;
 // Public API
 pub use circom::{CircomCallError, CircomCallResult, CircomOutputValue, CircomWitnessHandler};
 pub use frame::CallFrame;
-pub use limits::RuntimeLimits;
 pub use prove::{ProveError, ProveHandler, ProveResult, VerifyHandler};
-pub use task::{
-    TaskAwaitMode, TaskDiagnostic, TaskDiagnosticState, TaskFailureDiagnostic, TaskWaitReason,
-};
 pub use vm::{MAX_FRAMES, VM};
 
 pub(crate) enum CompiledCallTarget {

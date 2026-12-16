@@ -119,7 +119,6 @@ impl AotCompiler {
 fn validate_host_capabilities(program: &CompiledProgram) -> Result<(), AotError> {
     let supported = ProgramCapabilities::NATIVE_CALLS.bits()
         | ProgramCapabilities::FILE_IO.bits()
-        | ProgramCapabilities::TASKS.bits()
         | ProgramCapabilities::CONSOLE_IO.bits()
         | ProgramCapabilities::CLOCK.bits()
         | ProgramCapabilities::RANDOMNESS.bits();
@@ -160,7 +159,7 @@ fn executable_ir(
     lowered_ir: &str,
     options: LlvmTierOptions,
 ) -> Result<String, AotError> {
-    let runtime = options.runtime_requirement_for(program);
+    let runtime = options.runtime_requirement();
     let mut image = Vec::new();
     program
         .write_executable(&mut image)

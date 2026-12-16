@@ -5,9 +5,6 @@ use std::process::{Command, Output, Stdio};
 use cli::commands::ErrorFormat;
 use memory::field::PrimeId;
 
-#[path = "engine_oracle/concurrency.rs"]
-mod concurrency;
-
 #[derive(Clone, Copy, Default)]
 struct OracleGrants<'a> {
     file_root: Option<&'a Path>,
@@ -89,14 +86,6 @@ fn assert_source_bytecode_parity_with_file_grants(
             file_root: Some(root),
         },
     )
-}
-
-fn assert_source_bytecode_parity_with_grants(
-    source: &Path,
-    stdin: &str,
-    grants: OracleGrants<'_>,
-) -> (Output, Output) {
-    assert_source_bytecode_parity_inner(source, stdin, grants)
 }
 
 fn assert_source_bytecode_parity_inner(

@@ -19,8 +19,7 @@ pub mod io_impl {
         name = "read_line",
         arity = 0,
         effects = "io.console",
-        capabilities = "console.read",
-        behavior = "blocking"
+        capabilities = "console.read"
     )]
     pub fn native_read_line(vm: &mut VM, _args: &[Value]) -> Result<Value, RuntimeError> {
         let mut input = String::new();
@@ -37,8 +36,7 @@ pub mod io_impl {
         name = "read_file",
         arity = 1,
         effects = "io.file",
-        capabilities = "file.read",
-        behavior = "blocking"
+        capabilities = "file.read"
     )]
     pub fn native_read_file(vm: &mut VM, args: &[Value]) -> Result<Value, RuntimeError> {
         if args.len() != 1 {
@@ -71,8 +69,7 @@ pub mod io_impl {
         name = "write_file",
         arity = 2,
         effects = "io.file",
-        capabilities = "file.write",
-        behavior = "blocking"
+        capabilities = "file.write"
     )]
     pub fn native_write_file(vm: &mut VM, args: &[Value]) -> Result<Value, RuntimeError> {
         if args.len() != 2 {
