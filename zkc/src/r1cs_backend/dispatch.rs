@@ -20,7 +20,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
 
     fn compile_instruction(
         &mut self,
-        ir_idx: usize,
+        _ir_idx: usize,
         inst: &IrInstruction<F>,
     ) -> Result<(), R1CSError>
     where
@@ -43,54 +43,47 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                 let var = match visibility {
                     IrVisibility::Public => {
                         let v = self.cs.alloc_input();
-                        if self.track_input_metadata {
-                            if self.compact_input_bindings {
-                                self.compact_input_names.extend_from_slice(name.as_bytes());
-                                let end = u32::try_from(self.compact_input_names.len())
-                                    .expect("compact input-name arena exceeded 4 GiB");
-                                let raw_var = u32::try_from(v.index())
-                                    .expect("wire index exceeded 31-bit compact limit");
-                                assert!(
-                                    raw_var & (1u32 << 31) == 0,
-                                    "wire index exceeded 31-bit compact limit"
-                                );
-                                self.compact_input_records
-                                    .push((end, raw_var | (1u32 << 31)));
-                                self.compact_pub_count += 1;
-                            } else {
-                                self.bindings.insert(name.clone(), v);
-                                self.public_inputs.push(name.clone());
-                            }
+                        if self.compact_input_bindings {
+                            self.compact_input_names.extend_from_slice(name.as_bytes());
+                            let end = u32::try_from(self.compact_input_names.len())
+                                .expect("compact input-name arena exceeded 4 GiB");
+                            let raw_var = u32::try_from(v.index())
+                                .expect("wire index exceeded 31-bit compact limit");
+                            assert!(
+                                raw_var & (1u32 << 31) == 0,
+                                "wire index exceeded 31-bit compact limit"
+                            );
+                            self.compact_input_records
+                                .push((end, raw_var | (1u32 << 31)));
+                            self.compact_pub_count += 1;
+                        } else {
+                            self.bindings.insert(name.clone(), v);
+                            self.public_inputs.push(name.clone());
                         }
                         v
                     }
                     IrVisibility::Witness => {
                         let v = self.cs.alloc_witness();
-                        if self.track_input_metadata {
-                            if self.compact_input_bindings {
-                                self.compact_input_names.extend_from_slice(name.as_bytes());
-                                let end = u32::try_from(self.compact_input_names.len())
-                                    .expect("compact input-name arena exceeded 4 GiB");
-                                let raw_var = u32::try_from(v.index())
-                                    .expect("wire index exceeded 31-bit compact limit");
-                                assert!(
-                                    raw_var & (1u32 << 31) == 0,
-                                    "wire index exceeded 31-bit compact limit"
-                                );
-                                self.compact_input_records.push((end, raw_var));
-                                self.compact_wit_count += 1;
-                            } else {
-                                self.bindings.insert(name.clone(), v);
-                                self.witnesses.push(name.clone());
-                            }
+                        if self.compact_input_bindings {
+                            self.compact_input_names.extend_from_slice(name.as_bytes());
+                            let end = u32::try_from(self.compact_input_names.len())
+                                .expect("compact input-name arena exceeded 4 GiB");
+                            let raw_var = u32::try_from(v.index())
+                                .expect("wire index exceeded 31-bit compact limit");
+                            assert!(
+                                raw_var & (1u32 << 31) == 0,
+                                "wire index exceeded 31-bit compact limit"
+                            );
+                            self.compact_input_records.push((end, raw_var));
+                            self.compact_wit_count += 1;
+                        } else {
+                            self.bindings.insert(name.clone(), v);
+                            self.witnesses.push(name.clone());
                         }
                         v
                     }
                 };
                 self.cache_lc(*result, LinearCombination::from_variable(var));
-                if matches!(visibility, IrVisibility::Witness) && !self.track_input_metadata {
-                    self.fresh_unconstrained_ssa.insert(*result);
-                }
             }
             IrInstruction::Add { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
@@ -111,15 +104,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
             IrInstruction::Mul { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
-                if self.peephole_mul_assert_eq
-                    && !self.direct_linear_mul
-                    && !self.track_constraint_origins
-                {
-                    self.multiply_lcs_deferred(*result, &a, &b);
-                } else {
-                    let out = self.multiply_lcs(&a, &b);
-                    self.cache_lc(*result, out);
-                }
+                self.multiply_lcs_deferred(*result, &a, &b);
             }
             IrInstruction::Div { result, lhs, rhs } => {
                 let a = self.lookup_lc(lhs)?;
@@ -165,11 +150,9 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                         None
                     };
                     if let Some(other_ssa) = matched_other {
-                        let other_lc = self.lookup_lc_untracked(&other_ssa)?;
+                        let other_lc = self.lookup_lc(&other_ssa)?;
                         if is_zero_rhs(&other_lc) {
                             let pending = self.pending_mul.take().unwrap();
-                            self.mark_ssa_used(*lhs);
-                            self.mark_ssa_used(*rhs);
                             let rhs_canon = match other_lc.terms() {
                                 [(_, c)] if c.is_zero() => LinearCombination::zero(),
                                 _ => other_lc,
@@ -180,8 +163,7 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                             // (proven in `mulAssertEq_downstream_equisatisfiable`).
                             self.cache_lc(pending.result, rhs_canon.clone());
                             self.cache_lc(*result, rhs_canon);
-                            // Early-return skips the fallback AssertEq path; note
-                            // track_constraint_origins is always false when pending_mul is set.
+                            // Early-return skips the fallback AssertEq path.
                             let constraints_after = self.cs.num_constraints();
                             record_r1cs_kind_profile(inst, constraints_after - constraints_before);
                             return Ok(());
@@ -190,27 +172,12 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     self.flush_pending_mul();
                 }
 
-                let lhs_was_used = self.is_ssa_used(*lhs);
-                let lhs_is_fresh_private = self.fresh_unconstrained_ssa.remove(*lhs);
-                let a = self.lookup_lc_untracked(lhs)?;
+                let a = self.lookup_lc(lhs)?;
                 let b = self.lookup_lc(rhs)?;
-                if self.forward_assert_eq_collapse
-                    && !lhs_was_used
-                    && lhs_is_fresh_private
-                    && a.as_single_variable()
-                        .map(|var| var.index() > self.cs.num_pub_inputs())
-                        .unwrap_or(false)
-                {
-                    self.mark_ssa_used(*lhs);
-                    self.cache_lc(*lhs, b.clone());
-                } else if self.peephole_mul_assert_eq
-                    && a.constant_value().is_some()
-                    && a.constant_value() == b.constant_value()
-                {
-                    // Trivial constant tautology `c == c` (`0 == 0`): 0 constraints.
-                    self.mark_ssa_used(*lhs);
-                } else {
-                    self.mark_ssa_used(*lhs);
+                // Trivial constant tautology `c == c` (`0 == 0`): 0 constraints.
+                let trivial =
+                    a.constant_value().is_some() && a.constant_value() == b.constant_value();
+                if !trivial {
                     self.cs.enforce_equal(a, b.clone());
                 }
                 self.cache_lc(*result, b);
@@ -629,7 +596,6 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
                     let out_var = self.cs.alloc_witness();
                     output_vars.push(out_var);
                     self.cache_lc(*out_ssa, LinearCombination::from_variable(out_var));
-                    self.fresh_unconstrained_ssa.insert(*out_ssa);
                 }
                 let interned = self.intern_artik_program(&call.program_bytes);
                 self.push_witness_op(WitnessOp::ArtikCall(Box::new(
@@ -644,18 +610,6 @@ impl<F: FieldBackend> constraints::ConstraintBackend<F> for R1CSCompiler<F> {
 
         let constraints_after = self.cs.num_constraints();
         record_r1cs_kind_profile(inst, constraints_after - constraints_before);
-
-        // Record which IR instruction generated each new constraint, when
-        // the compiler was constructed in tracking mode.
-        if self.track_constraint_origins {
-            let result_var = inst.result_var();
-            for _ in constraints_before..constraints_after {
-                self.constraint_origins.push(ConstraintOrigin {
-                    ir_index: ir_idx,
-                    result_var,
-                });
-            }
-        }
 
         Ok(())
     }

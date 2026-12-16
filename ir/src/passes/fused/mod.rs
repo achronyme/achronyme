@@ -93,7 +93,6 @@ pub enum FusedInstructionStream<F: FieldBackend> {
         watermark: u64,
         next_var: u64,
         var_names: HashMap<SsaVar, String>,
-        var_spans: HashMap<SsaVar, SpanRange>,
         input_spans: HashMap<String, SpanRange>,
         slot_catalog: Option<Arc<ir_core::SlotCatalog>>,
     },
@@ -553,7 +552,6 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 watermark,
                 next_var,
                 var_names,
-                var_spans,
                 input_spans,
                 ..
             } => {
@@ -576,7 +574,6 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                 program.set_instructions(instructions);
                 program.set_next_var(watermark.max(next_var));
                 program.var_names = var_names;
-                program.var_spans = var_spans;
                 program.input_spans = input_spans;
                 program
             }
@@ -615,7 +612,6 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
         next_var,
         var_names,
         var_types,
-        var_spans,
         input_spans,
         slot_catalog,
     } = bundle;
@@ -625,7 +621,7 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
         return reference_fallback_stream(
             interner,
             next_var,
-            (var_names, var_types, var_spans, input_spans),
+            (var_names, var_types, input_spans),
             slot_catalog.as_deref(),
         );
     }
@@ -635,7 +631,7 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
             return reference_fallback_stream(
                 interner,
                 next_var,
-                (var_names, var_types, var_spans, input_spans),
+                (var_names, var_types, input_spans),
                 slot_catalog.as_deref(),
             )
         }
@@ -657,7 +653,7 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
         return reference_fallback_stream(
             interner,
             next_var,
-            (var_names, var_types, var_spans, input_spans),
+            (var_names, var_types, input_spans),
             slot_catalog.as_deref(),
         );
     }
@@ -722,7 +718,6 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
             watermark,
             next_var,
             var_names,
-            var_spans,
             input_spans,
             slot_catalog: slot_catalog.clone(),
         },
@@ -736,7 +731,6 @@ pub fn optimize_lean_sink_streaming<F: FieldBackend>(
 type MetadataMaps = (
     std::collections::HashMap<ir_core::SsaVar, String>,
     std::collections::HashMap<ir_core::SsaVar, ir_core::IrType>,
-    std::collections::HashMap<ir_core::SsaVar, diagnostics::SpanRange>,
     std::collections::HashMap<String, diagnostics::SpanRange>,
 );
 
@@ -746,7 +740,7 @@ type MetadataMaps = (
 fn reference_fallback_stream<F: FieldBackend>(
     interner: NodeInterner<F>,
     next_var: u64,
-    (var_names, var_types, var_spans, input_spans): MetadataMaps,
+    (var_names, var_types, input_spans): MetadataMaps,
     slot_catalog: Option<&ir_core::SlotCatalog>,
 ) -> FusedStreamOutcome<F> {
     let mut instructions = materialize_interner(interner);
@@ -777,7 +771,6 @@ fn reference_fallback_stream<F: FieldBackend>(
     // Post-Lysis SSA vars are renumbered by the interner; never attach
     // pre-interner `var_types` onto the renumbered `IrProgram`.
     let _ = var_types;
-    program.var_spans = var_spans;
     program.input_spans = input_spans;
     let stats = crate::passes::optimize(&mut program);
     FusedStreamOutcome {

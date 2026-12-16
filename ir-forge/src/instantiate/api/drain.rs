@@ -49,7 +49,6 @@ pub(crate) fn lower_extended_with_chunk_drain<F: FieldBackend>(
         next_var,
         var_names,
         var_types,
-        var_spans,
         input_spans,
     } = extended;
     let trace = lysis_drain_trace_enabled();
@@ -66,7 +65,6 @@ pub(crate) fn lower_extended_with_chunk_drain<F: FieldBackend>(
     }
     drop(var_names);
     drop(var_types);
-    drop(var_spans);
     drop(input_spans);
 
     // Debug builds may override the window / chunk capacity through

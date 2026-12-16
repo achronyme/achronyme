@@ -31,7 +31,7 @@
 //!   call.
 //!
 //! `ir::Instruction<F>` stays exactly as it is. R1CS, the optimizer,
-//! `Display`, the inspector, and every `impl<F>` on `Instruction<F>`
+//! `Display`, and every `impl<F>` on `Instruction<F>`
 //! keep working unchanged. The two types coexist through
 //! [`ExtendedInstruction::Plain`] and the `From<Instruction<F>>`
 //! conversion in the companion commit.

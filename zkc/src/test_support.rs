@@ -25,7 +25,8 @@
 use std::collections::HashMap;
 
 use constraints::poseidon::PoseidonParamsProvider;
-use constraints::r1cs::{Constraint, LinearCombination};
+use constraints::r1cs::{Constraint, ConstraintSystem, LinearCombination};
+use constraints::r1cs_optimize::SubstitutionMap;
 use ir::IrLowering;
 use ir_core::{Instruction, IrProgram, Visibility};
 use memory::{FieldBackend, FieldElement};
@@ -53,47 +54,12 @@ pub fn compile_and_solve(
     public: &[(&str, FieldElement)],
     witness_inputs: &[(&str, FieldElement)],
 ) -> (R1CSCompiler, Vec<FieldElement>) {
-    compile_and_solve_with(false, source, public, witness_inputs)
-}
-
-/// Like [`compile_and_solve`] but drives the incremental-collapse
-/// compiler (`new_incremental`): linear elimination is folded into
-/// constraint emission. The returned `cs` is the collapse-survivor
-/// system (before any finalize pass); the witness is generated on the
-/// full op trace (collapse does not prune ops) and verified against the
-/// survivors. Call `optimize_r1cs()` to finalize, then
-/// [`apply_substitutions`] — the stored map is then the composed
-/// collapse∘finalize map, and re-deriving from the full witness is a
-/// consistent no-op.
-///
-/// This is the Flow-A witness path (full witness first, optimize second,
-/// re-fill third), the only flow any production caller uses. A
-/// regenerate-after-optimize flow would replay pruned ops and is *not*
-/// what this exercises.
-pub fn compile_and_solve_incremental(
-    source: &str,
-    public: &[(&str, FieldElement)],
-    witness_inputs: &[(&str, FieldElement)],
-) -> (R1CSCompiler, Vec<FieldElement>) {
-    compile_and_solve_with(true, source, public, witness_inputs)
-}
-
-fn compile_and_solve_with(
-    incremental: bool,
-    source: &str,
-    public: &[(&str, FieldElement)],
-    witness_inputs: &[(&str, FieldElement)],
-) -> (R1CSCompiler, Vec<FieldElement>) {
     let pub_names: Vec<&str> = public.iter().map(|(n, _)| *n).collect();
     let wit_names: Vec<&str> = witness_inputs.iter().map(|(n, _)| *n).collect();
     let mut program = IrLowering::lower_circuit(source, &pub_names, &wit_names).unwrap();
     ir::passes::optimize(&mut program);
 
-    let mut compiler = if incremental {
-        R1CSCompiler::new_incremental()
-    } else {
-        R1CSCompiler::new()
-    };
+    let mut compiler = R1CSCompiler::new();
     compiler.compile_ir(&program).unwrap();
 
     let wg = WitnessGenerator::from_compiler(&compiler);
@@ -108,6 +74,62 @@ fn compile_and_solve_with(
         .expect("emitted R1CS must verify on solved witness");
 
     (compiler, w)
+}
+
+/// Drive [`IncrementalCollapse`] over an already-emitted constraint
+/// system, folding each row in emission order exactly as an
+/// emission-time collapse hook would.
+///
+/// Returns the collapse-survivor system (same wire numbering and public
+/// input count as `cs`) together with the collapse substitution map. To
+/// finalize, run `optimize_linear` / `optimize_o2` on the survivor
+/// system and fold the two maps with
+/// [`constraints::r1cs_optimize::compose_substitution_maps`] (collapse
+/// first, finalize second) — see [`collapse_and_finalize`].
+///
+/// [`IncrementalCollapse`]: constraints::r1cs_optimize::IncrementalCollapse
+pub fn incremental_collapse<F: FieldBackend>(
+    cs: &ConstraintSystem<F>,
+) -> (ConstraintSystem<F>, SubstitutionMap<F>) {
+    let num_pub = cs.num_pub_inputs();
+    let mut collapse = constraints::r1cs_optimize::IncrementalCollapse::<F>::new(num_pub);
+    let mut survivors = ConstraintSystem::<F>::new();
+    for _ in 0..num_pub {
+        survivors.alloc_input();
+    }
+    while survivors.num_variables() < cs.num_variables() {
+        survivors.alloc_witness();
+    }
+    for constraint in cs.constraints() {
+        if let Some(survivor) = collapse.fold(constraint.clone()) {
+            survivors.enforce(survivor.a, survivor.b, survivor.c);
+        }
+    }
+    (survivors, collapse.into_substitution_map())
+}
+
+/// [`incremental_collapse`] followed by a batch O1 finalize
+/// (`optimize_linear`) on the survivors. Returns the finalized system
+/// and the composed collapse∘finalize substitution map, which
+/// reconstructs every eliminated wire in one fixup pass.
+pub fn collapse_and_finalize<F: FieldBackend>(
+    cs: &ConstraintSystem<F>,
+) -> (ConstraintSystem<F>, SubstitutionMap<F>) {
+    let (mut survivors, collapse_subs) = incremental_collapse(cs);
+    let (finalize_subs, _) = survivors.optimize_linear();
+    let composed =
+        constraints::r1cs_optimize::compose_substitution_maps(collapse_subs, &finalize_subs);
+    (survivors, composed)
+}
+
+/// Re-derive every wire in `subs` from its replacement LC, in place.
+pub fn apply_substitution_map<F: FieldBackend>(
+    subs: &SubstitutionMap<F>,
+    witness: &mut [FieldElement<F>],
+) {
+    for (var, lc) in subs {
+        witness[*var] = lc.evaluate(witness).expect("substitution LC must evaluate");
+    }
 }
 
 /// Apply the compiler's `substitution_map` to a witness vector,

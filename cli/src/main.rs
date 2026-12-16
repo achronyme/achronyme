@@ -234,52 +234,31 @@ fn main() -> Result<()> {
             )
         }
 
-        Commands::Inspect {
-            inputs,
-            input_file,
-            prove,
-            port,
-            bind,
-            no_open,
-            manifest,
-            ..
-        } => {
+        Commands::Inspect { .. } => {
             let path = cfg.entry.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("no input file specified and no `entry` in achronyme.toml")
             })?;
-            if *manifest {
-                let runtime_security = cli::commands::runtime::RuntimeSecurity {
-                    allow_read: cfg.allow_read.clone(),
-                    allow_write: cfg.allow_write.clone(),
-                    allow_connect: cfg.allow_connect.clone(),
-                    allow_listen: cfg.allow_listen.clone(),
-                    max_tasks: cfg.max_tasks,
-                    max_resources: cfg.max_resources,
-                    max_task_scopes: cfg.max_task_scopes,
-                    max_pending_native_requests: cfg.max_pending_native_requests,
-                    max_retained_task_results: cfg.max_retained_task_results,
-                    max_channels: cfg.max_channels,
-                    max_channel_operations: cfg.max_channel_operations,
-                    blocking_workers: cfg.blocking_workers,
-                    blocking_queue_capacity: cfg.blocking_queue_capacity,
-                };
-                return cli::commands::inspect::inspect_manifest(
-                    path,
-                    prime_id,
-                    &cfg.circom_lib_dirs,
-                    &runtime_security,
-                    &cfg.proving_key_source,
-                    ef,
-                );
-            }
-            cli::commands::inspect::inspect_command(
+            let runtime_security = cli::commands::runtime::RuntimeSecurity {
+                allow_read: cfg.allow_read.clone(),
+                allow_write: cfg.allow_write.clone(),
+                allow_connect: cfg.allow_connect.clone(),
+                allow_listen: cfg.allow_listen.clone(),
+                max_tasks: cfg.max_tasks,
+                max_resources: cfg.max_resources,
+                max_task_scopes: cfg.max_task_scopes,
+                max_pending_native_requests: cfg.max_pending_native_requests,
+                max_retained_task_results: cfg.max_retained_task_results,
+                max_channels: cfg.max_channels,
+                max_channel_operations: cfg.max_channel_operations,
+                blocking_workers: cfg.blocking_workers,
+                blocking_queue_capacity: cfg.blocking_queue_capacity,
+            };
+            cli::commands::inspect::inspect_manifest(
                 path,
-                inputs.as_deref(),
-                input_file.as_deref(),
-                prove.as_deref(),
-                *port,
-                bind,
-                *no_open,
+                prime_id,
+                &cfg.circom_lib_dirs,
+                &runtime_security,
+                &cfg.proving_key_source,
                 ef,
             )
         }

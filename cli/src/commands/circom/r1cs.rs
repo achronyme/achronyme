@@ -51,21 +51,15 @@ where
         + crate::commands::circuit::bn254::Bn254Ops,
     H: FnOnce(&mut artik::ArtikMemo<F>) -> Result<HintOutput<F>>,
 {
-    // When R1CS optimization runs, `optimize_r1cs()` unconditionally clears
-    // `constraint_origins`; skip populating that parallel Vec during emission.
-    let mut compiler = if !no_optimize {
-        let mut c = R1CSCompiler::<F>::new_prover();
-        c.enable_compact_input_bindings();
-        c.cs.enable_compact_pool();
-        c
-    } else {
-        R1CSCompiler::<F>::new()
-    };
+    let mut compiler = R1CSCompiler::<F>::new();
+    if !no_optimize {
+        compiler.enable_compact_input_bindings();
+        compiler.cs.enable_compact_pool();
+    }
     compiler.prime_id = prime_id;
     compiler.set_proven_boolean_dense(proven);
-    // The explicit `cs.verify` below validates the witness (with
-    // constraint-origin diagnostics), so the costly up-front IR
-    // evaluation inside the witness fill is redundant.
+    // The explicit `cs.verify` below validates the witness, so the costly
+    // up-front IR evaluation inside the witness fill is redundant.
     compiler.set_skip_eval_validation(true);
 
     // Emit constraints, then shed everything later stages do not read.
@@ -81,29 +75,21 @@ where
     #[cfg(not(debug_assertions))]
     let stage_prof = false;
     let t_emit = std::time::Instant::now();
-    let mut program: Option<ir::IrProgram<F>> = match source {
+    match source {
         R1csSource::Program(prog) => {
             compiler
                 .compile_ir(&prog)
                 .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
-            if release_optimized_program && !no_optimize {
-                None
-            } else {
-                Some(prog)
-            }
         }
         R1csSource::Stream(stream, slot_catalog) => {
             compiler
                 .compile_fused_stream(stream, slot_catalog)
                 .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
-            None
         }
-    };
+    }
     let (n_public, n_witness) = compiler.input_counts();
     compiler.release_emission_state();
-    // Ensure diagnostic-only program is dropped if not needed.
     if release_optimized_program && !no_optimize {
-        program = None;
         trim_allocator_if_large(compiler.cs.num_constraints());
     }
     if stage_prof {
@@ -231,41 +217,14 @@ where
 
         let t_ver = std::time::Instant::now();
         if let Err(e) = compiler.cs.verify(&witness_vec) {
-            let mut msg = format!("witness verification failed: {e}");
-            if let constraints::r1cs::ConstraintError::ConstraintUnsatisfied(idx) = &e {
-                if let (Some(origin), Some(program)) =
-                    (compiler.constraint_origins.get(*idx), program.as_ref())
-                {
-                    let inst = &program.instructions()[origin.ir_index];
-                    msg = format!("constraint {idx} unsatisfied in: {inst}");
-                    if let Some(name) = program.get_name(origin.result_var) {
-                        msg.push_str(&format!("  (variable: {name})"));
-                    }
-                    if let Some(span) = program.get_span(origin.result_var) {
-                        let file = span
-                            .file
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        msg.push_str(&format!(
-                            "\n    --> {}:{}:{}",
-                            file, span.line_start, span.col_start
-                        ));
-                    }
-                    match inst {
-                        ir::Instruction::AssertEq {
-                            message: Some(m), ..
-                        }
-                        | ir::Instruction::Assert {
-                            message: Some(m), ..
-                        } => {
-                            msg.push_str(&format!("\n    message: {m}"));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            return Err(anyhow::anyhow!("{msg}"));
+            return Err(anyhow::anyhow!(
+                "{}",
+                crate::commands::r1cs_proof::witness_verification_failure(
+                    &compiler.cs,
+                    &e,
+                    no_optimize,
+                )
+            ));
         }
         if stage_prof {
             eprintln!("[STAGE] cs.verify: {:.3}s", t_ver.elapsed().as_secs_f64());
@@ -283,7 +242,6 @@ where
     // the witness; the compiler's remaining working set (witness-op trace,
     // Artik caches, substitution map, name tables) is shed here, before the
     // memory-heavy SNARK setup.
-    drop(program);
     let cs = compiler.into_constraint_system();
 
     // Stream `.r1cs` and `.wtns` directly to disk via buffered writers so

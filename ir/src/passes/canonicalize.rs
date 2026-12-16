@@ -11,7 +11,7 @@
 //! and assign each defined SsaVar a fresh id in visitation order. Then
 //! rebuild the program with every SsaVar — both definition sites and
 //! operand reads — substituted via the renamer. Side-band metadata
-//! keyed by SsaVar (`var_names`, `var_types`, `var_spans`) gets its
+//! keyed by SsaVar (`var_names`, `var_types`) gets its
 //! keys remapped; `input_spans` is keyed by name and copies as-is.
 //!
 //! Properties (validated by tests below):
@@ -65,11 +65,6 @@ pub fn canonicalize_ssa<F: FieldBackend>(p: &IrProgram<F>) -> IrProgram<F> {
     for (old_var, ty) in &p.var_types {
         if let Some(&new_var) = renamer.get(old_var) {
             out.var_types.insert(new_var, *ty);
-        }
-    }
-    for (old_var, span) in &p.var_spans {
-        if let Some(&new_var) = renamer.get(old_var) {
-            out.var_spans.insert(new_var, span.clone());
         }
     }
 

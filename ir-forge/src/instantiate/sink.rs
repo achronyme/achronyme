@@ -49,8 +49,9 @@ pub(crate) trait InstrSink<F: FieldBackend> {
     fn fresh_var(&mut self) -> SsaVar;
 
     /// Append an instruction. Returns its result var (the same one
-    /// the caller put in `inst.result_var()`). If `span` is `Some`,
-    /// attaches it to the result var's span side-channel.
+    /// the caller put in `inst.result_var()`). `span` is the source
+    /// span of the emitting node; sinks that keep no per-instruction
+    /// span record ignore it.
     fn push_inst(&mut self, inst: Instruction<F>, span: Option<&SpanRange>) -> SsaVar;
 
     /// Emit a slotted internal input (`InputSlot`) directly into the sink
@@ -67,7 +68,7 @@ pub(crate) trait InstrSink<F: FieldBackend> {
 
     /// Bind a source-level name to an SSA var (mostly for input
     /// declarations and named bindings — used by error messages and
-    /// the inspector).
+    /// `--dump-ir`).
     fn set_name(&mut self, var: SsaVar, name: String);
 
     /// Whether this sink retains source-name/span side channels.
@@ -164,12 +165,12 @@ pub(crate) trait InstrSink<F: FieldBackend> {
 
 /// Routes every sink call so the instruction stream lands in a
 /// `Vec<ExtendedInstruction<F>>` (each push wrapped as `Plain(_)`)
-/// while name/type/span metadata is recorded in a parallel
+/// while name/type/input-span metadata is recorded in a parallel
 /// [`IrProgram<F>`] skeleton kept in `metadata`.
 ///
 /// The `metadata` skeleton's `instructions` Vec stays empty for the
 /// whole emission walk — only `next_var`, `var_names`, `var_types`,
-/// `var_spans`, and `input_spans` are populated. This lets us reuse
+/// and `input_spans` are populated. This lets us reuse
 /// the IrProgram API for the metadata channels without duplicating
 /// HashMap bookkeeping.
 ///
@@ -188,9 +189,8 @@ pub(crate) struct ExtendedSink<'a, F: FieldBackend> {
     /// stack entry, or `body` if the stack is now empty).
     loop_stack: Vec<Vec<ExtendedInstruction<F>>>,
     metadata: &'a mut IrProgram<F>,
-    /// When `false`, [`set_name`], [`set_input_span`], and the span
-    /// side-channel write inside [`push_inst`] are no-ops. These three
-    /// channels are write-only during emission — nothing inside
+    /// When `false`, [`set_name`] and [`set_input_span`] are no-ops.
+    /// These channels are write-only during emission — nothing inside
     /// `instantiate/{scaffold,exprs,stmts,bits}.rs` ever reads them
     /// back — so a caller that intends to discard them downstream
     /// (chunk-drain + streaming-sink paths) saves the HashMap growth
@@ -216,7 +216,7 @@ impl<'a, F: FieldBackend> ExtendedSink<'a, F> {
         }
     }
 
-    /// Same as [`Self::new`] but the name / input-span / per-var-span
+    /// Same as [`Self::new`] but the name / input-span
     /// side-channels are dropped at the sink boundary. The downstream
     /// callers (chunk-drain + streaming-sink) free the maps the
     /// instant they take ownership of the `ExtendedIrProgram`, so
@@ -250,13 +250,8 @@ impl<'a, F: FieldBackend> InstrSink<F> for ExtendedSink<'a, F> {
         self.metadata.fresh_var()
     }
 
-    fn push_inst(&mut self, inst: Instruction<F>, span: Option<&SpanRange>) -> SsaVar {
+    fn push_inst(&mut self, inst: Instruction<F>, _span: Option<&SpanRange>) -> SsaVar {
         let var = inst.result_var();
-        if self.keep_metadata {
-            if let Some(s) = span {
-                self.metadata.set_span(var, s.clone());
-            }
-        }
         self.push_into_active(ExtendedInstruction::Plain(inst));
         var
     }

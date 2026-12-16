@@ -5,19 +5,24 @@
 
 use zkc::test_support::FrozenBaseline;
 
+// Re-pinned when `R1CSCompiler::new()` absorbed the former `new_prover()`
+// behavior: the zero-fill-in `Mul + AssertEq(m, 0)` peephole now collapses
+// 8 `out[i] * (out[i] - 1) === 0` rows: pre-O1 25 -> 17, variables 26 -> 18;
+// post-O1 count and hash unchanged.
+// Verified identical to the pre-unification tree compiled with `new_prover()`.
 pub(crate) fn pin_num2bits_8() -> FrozenBaseline {
     FrozenBaseline {
         pre_o1_hash: [
-            22, 170, 64, 81, 90, 153, 56, 218, 110, 128, 40, 166, 159, 78, 229, 120, 101, 110, 239,
-            140, 108, 198, 91, 188, 157, 170, 125, 164, 110, 92, 133, 175,
+            201, 69, 209, 79, 82, 146, 200, 38, 107, 166, 75, 137, 251, 7, 238, 169, 58, 126, 54,
+            129, 145, 216, 118, 17, 181, 179, 230, 12, 252, 111, 170, 175,
         ],
-        pre_o1_count: 25,
+        pre_o1_count: 17,
         post_o1_hash: [
             9, 27, 54, 13, 204, 78, 211, 178, 34, 132, 195, 10, 254, 69, 169, 64, 236, 223, 211,
             119, 35, 12, 234, 41, 4, 22, 42, 67, 202, 9, 243, 245,
         ],
         post_o1_count: 9,
-        num_variables: 26,
+        num_variables: 18,
         public_inputs: vec![
             "in".into(),
             "out_0".into(),
@@ -49,19 +54,24 @@ pub(crate) fn pin_iszero() -> FrozenBaseline {
     }
 }
 
+// Re-pinned when `R1CSCompiler::new()` absorbed the former `new_prover()`
+// behavior: the zero-fill-in `Mul + AssertEq(m, 0)` peephole now collapses
+// 9 Num2Bits(9) bit rows: pre-O1 30 -> 21, variables 33 -> 24; post-O1 count
+// unchanged (post-O1 hash moves with the wire renumbering).
+// Verified identical to the pre-unification tree compiled with `new_prover()`.
 pub(crate) fn pin_lessthan_8() -> FrozenBaseline {
     FrozenBaseline {
         pre_o1_hash: [
-            138, 141, 86, 1, 5, 122, 166, 228, 14, 119, 185, 236, 203, 20, 255, 226, 102, 13, 193,
-            224, 19, 177, 162, 120, 225, 55, 93, 56, 43, 154, 31, 248,
+            144, 119, 42, 8, 246, 53, 248, 235, 31, 90, 58, 207, 58, 125, 50, 220, 163, 36, 20, 59,
+            159, 189, 45, 248, 191, 194, 232, 228, 50, 188, 45, 225,
         ],
-        pre_o1_count: 30,
+        pre_o1_count: 21,
         post_o1_hash: [
-            176, 242, 80, 176, 11, 255, 89, 7, 147, 126, 242, 169, 79, 161, 179, 147, 34, 211, 10,
-            69, 145, 106, 245, 103, 229, 89, 160, 115, 186, 173, 89, 126,
+            243, 87, 248, 254, 224, 62, 28, 228, 162, 54, 68, 7, 55, 30, 137, 116, 41, 161, 39,
+            105, 232, 235, 1, 142, 206, 106, 60, 10, 112, 182, 36, 31,
         ],
         post_o1_count: 9,
-        num_variables: 33,
+        num_variables: 24,
         public_inputs: vec!["in_0".into(), "in_1".into(), "out".into()],
     }
 }
@@ -185,19 +195,24 @@ pub(crate) fn pin_pedersen_old_8() -> FrozenBaseline {
     }
 }
 
+// Re-pinned when `R1CSCompiler::new()` absorbed the former `new_prover()`
+// behavior: the zero-fill-in `Mul + AssertEq(m, 0)` peephole now collapses
+// 785 rows: pre-O1 10411 -> 9626, variables 10410 -> 9625; post-O1 count
+// unchanged. Shape-only pin (hashes are not compared).
+// Verified identical to the pre-unification tree compiled with `new_prover()`.
 pub(crate) fn pin_eddsaposeidon() -> FrozenBaseline {
     FrozenBaseline {
         pre_o1_hash: [
-            205, 164, 14, 83, 127, 75, 235, 208, 88, 13, 65, 121, 136, 115, 1, 106, 149, 125, 129,
-            207, 163, 79, 191, 109, 237, 101, 251, 144, 251, 235, 76, 194,
+            239, 217, 222, 34, 19, 35, 41, 168, 173, 6, 163, 92, 83, 84, 107, 131, 93, 52, 181,
+            139, 43, 64, 156, 122, 29, 193, 8, 179, 207, 64, 147, 108,
         ],
-        pre_o1_count: 10411,
+        pre_o1_count: 9626,
         post_o1_hash: [
-            20, 185, 155, 127, 202, 44, 251, 86, 0, 240, 246, 36, 156, 218, 5, 4, 109, 218, 220,
-            125, 80, 181, 189, 218, 107, 124, 10, 113, 206, 224, 198, 175,
+            38, 238, 82, 2, 150, 224, 91, 98, 220, 131, 145, 201, 183, 82, 115, 51, 128, 214, 105,
+            73, 246, 64, 8, 81, 58, 150, 150, 95, 21, 118, 103, 123,
         ],
         post_o1_count: 3965,
-        num_variables: 10410,
+        num_variables: 9625,
         public_inputs: vec!["dummy".into()],
     }
 }

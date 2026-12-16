@@ -18,7 +18,7 @@ impl ProveEngine {
         mut inputs: HashMap<String, FieldElement<F>>,
         circuit_stats: Option<ir::stats::CircuitStats>,
     ) -> Result<CompiledR1cs<F>, ProveError> {
-        let mut r1cs = R1CSCompiler::<F>::new_prover();
+        let mut r1cs = R1CSCompiler::<F>::new();
         let proven = ir::passes::bool_prop::compute_proven_boolean(&program);
         r1cs.set_proven_boolean(proven);
         r1cs.set_skip_eval_validation(true);

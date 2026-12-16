@@ -16,7 +16,7 @@ use super::{
 /// A pre-compiled circuit template, ready for instantiation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProveIR {
-    /// Optional name for profiler/inspector identification.
+    /// Optional name for profiler identification.
     pub name: Option<String>,
     /// Variables the verifier knows (explicitly declared by user).
     pub public_inputs: Vec<ProveInputDecl>,

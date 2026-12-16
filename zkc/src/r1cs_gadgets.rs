@@ -39,22 +39,20 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         if let Some(var) = lc.as_single_variable() {
             return var;
         }
-        if self.peephole_mul_assert_eq {
-            if let Some(c) = lc.constant_value() {
-                if let Some(&existing) = self.const_witness_wires.get(&c) {
-                    return existing;
-                }
-                let var = self.cs.alloc_witness();
-                let canon_lc = LinearCombination::from_constant(c);
-                self.push_witness_op(WitnessOp::AssignLC {
-                    target: var,
-                    lc: canon_lc.clone(),
-                });
-                self.cs
-                    .enforce_equal(canon_lc, LinearCombination::from_variable(var));
-                self.const_witness_wires.insert(c, var);
-                return var;
+        if let Some(c) = lc.constant_value() {
+            if let Some(&existing) = self.const_witness_wires.get(&c) {
+                return existing;
             }
+            let var = self.cs.alloc_witness();
+            let canon_lc = LinearCombination::from_constant(c);
+            self.push_witness_op(WitnessOp::AssignLC {
+                target: var,
+                lc: canon_lc.clone(),
+            });
+            self.cs
+                .enforce_equal(canon_lc, LinearCombination::from_variable(var));
+            self.const_witness_wires.insert(c, var);
+            return var;
         }
         let var = self.cs.alloc_witness();
         self.push_witness_op(WitnessOp::AssignLC {
@@ -151,29 +149,6 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         if let Some(scalar) = b.constant_value() {
             return a.clone() * scalar;
         }
-        if self.direct_linear_mul {
-            if !self.record_witness_ops {
-                if let Some(out) = self.cs.try_count_only_non_linear_mul() {
-                    return LinearCombination::from_variable(out);
-                }
-            }
-            let out = self.cs.mul_lc(a, b);
-            if let (Some(av), Some(bv)) = (a.as_single_variable(), b.as_single_variable()) {
-                self.push_witness_op(WitnessOp::MulVars {
-                    target: out,
-                    a: av,
-                    b: bv,
-                });
-            } else {
-                self.push_witness_op(WitnessOp::Multiply(Box::new(crate::witness::MultiplyOp {
-                    target: out,
-                    a: a.clone(),
-                    b: b.clone(),
-                })));
-            }
-            return LinearCombination::from_variable(out);
-        }
-
         // Materialize multi-term operands before multiplying.
         //
         // Without this, (n-term LC) × (m-term LC) produces n×m quadratic

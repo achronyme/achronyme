@@ -2,7 +2,6 @@ pub use ir_core::{error, slot_catalog, types, SlotCatalog, SlotId};
 pub use ir_forge::{module_loader, resolver_adapter};
 
 pub mod eval;
-pub mod inspector;
 pub mod lower;
 pub mod passes;
 pub mod stats;

@@ -21,7 +21,7 @@ use super::*;
 /// `cargo test --release ecdsa_verify_boss_fight -- --ignored
 /// --nocapture` to capture wall-clock + constraint shape.
 #[test]
-#[ignore = "ECDSAVerify(64, 4) is the heaviest probe in this file (>1.5M post-O1 constraints). Under an 11 GiB virtual-memory sandbox the chunk-drain consumer seals 24 chunks of ~365K witness ops each (cs.num_constraints ≈ 12.7M, witness_ops.len ≈ 9.0M at the end of chunk 24, RSS ≈ 10.5 GB / 91% of sandbox) before chunk 25 fails on a small-byte allocation (~70 KB at sandbox saturation) that no specific container is responsible for — the wall is the cumulative steady-state slope (~0.3 KB / IR-inst) rather than any single doubling transient. Per-chunk RSS growth is ~300 MB steady-state across the late chunks. Setup leaves RSS at ~3.7 GB (instantiate-extended on the lean path skips the `var_names`/`var_spans`/`input_spans` HashMaps because the chunk-drain caller would drop them anyway; only `var_types` is built since the ternary type-propagation reads it during emission). `constraint_origins` is skipped here via the lean compiler constructor — the inspector / CLI provenance readers are not exercised by this prove path. The R1CS backend also content-interns Artik bytecode payloads, so the ~99% byte-weighted dedup across the few unique witness-program templates does not cumulatively occupy `witness_ops`. `witness_ops` is a `SegmentedVec<WitnessOp<F>>` so the per-allocation cost is bounded by `SegmentedVec::DEFAULT_SEGMENT_MAX * size_of::<WitnessOp<F>>()` (~64 MB at the current layout) — the old `Vec` doubling-to-1 GiB failure class is gone. The `lc_map` operand cache is a `Vec<Option<LinearCombination<F>>>` indexed by `SsaVar.0` (the streaming path's contiguous dedup-canonical emission gives density 1.0, so `Option<LinearCombination<F>>` at 24 B/slot via the `Vec` `NonNull` niche replaces the prior 33 B/slot `HashMap<SsaVar, LinearCombination<F>>` — no rehash transient, smaller steady-state inline). Closing the boss-fight from here requires reducing the lysis-side residual (NodeInterner / ChunkDrainingSink / executor state) that dominates the unaccounted portion of RSS at chunk 22 (~4-5 GB at slope ~120-140 B/IR-inst), or moving `cs.constraints` off-heap entirely. The per-instruction enum layout is already at its minimum (`Box<WitnessCallBody>` keeps both `Instruction` and `InstructionKind` at 56 bytes, pinned by `instruction_size_pinned` and `instruction_kind_size_pinned`). The lysis-side closures remain pinned by `secp256k1_addunequal_loop_nested_lysis_frame_fit`, `witness_call_routes_to_heap_when_cold_inputs_would_overflow_classic`, `load_const_idx_survives_when_const_pool_exceeds_u16_ceiling`, `heap_slots_stay_distinct_when_spill_count_exceeds_u16_ceiling`, `heap_slot_above_u16_ceiling_round_trips_the_right_value`, `tail_chain_runs_in_constant_stack_past_max_call_depth`, `fresh_node_id_advances_past_u32_max`, and the cross-chunk operand refs by `compile_instructions_streaming_resolves_operands_across_batches`. The lean-instantiate contract (chunk-drain entry never populates `var_names`/`var_spans`/`input_spans`) is pinned by `lean_instantiate_extended_skips_name_and_span_maps` and `lean_instantiate_with_outputs_extended_skips_name_and_span_maps`. The lean-compiler contract (`new_lean` never populates `constraint_origins`) is pinned by `lean_compiler_skips_constraint_origins` and `lean_compiler_matches_eager_on_everything_except_origins`. The Artik content-interning contract is pinned by `artik_intern_shares_arc_for_identical_payloads`, `artik_intern_keeps_distinct_arcs_for_different_payloads`, and `artik_intern_survives_across_streaming_batches` (the last one guards the cross-chunk path this fixture uses). The `SegmentedVec` design contract is pinned by 13 unit tests in `zkc::segmented_vec::tests` covering segment-boundary push, retain compaction across segments, pre-allocation of subsequent segments, and natural-growth of the first segment. The `lc_map` direct-indexed container contract is pinned by `lc_map_get_returns_none_for_unknown_var`, `lc_map_insert_at_contiguous_indices_round_trips`, `lc_map_clear_drops_all_entries_and_keeps_get_safe`, `lc_map_insert_overwrites_existing_idx`, `lc_map_insert_at_high_idx_fills_intermediate_with_none`, and `streaming_path_emits_contiguous_ssavar_ids_pin`. Run with --ignored only."]
+#[ignore = "ECDSAVerify(64, 4) is the heaviest probe in this file (>1.5M post-O1 constraints). Under an 11 GiB virtual-memory sandbox the chunk-drain consumer seals 24 chunks of ~365K witness ops each (cs.num_constraints ≈ 12.7M, witness_ops.len ≈ 9.0M at the end of chunk 24, RSS ≈ 10.5 GB / 91% of sandbox) before chunk 25 fails on a small-byte allocation (~70 KB at sandbox saturation) that no specific container is responsible for — the wall is the cumulative steady-state slope (~0.3 KB / IR-inst) rather than any single doubling transient. Per-chunk RSS growth is ~300 MB steady-state across the late chunks. Setup leaves RSS at ~3.7 GB (instantiate-extended on the lean path skips the `var_names`/`input_spans` HashMaps because the chunk-drain caller would drop them anyway; only `var_types` is built since the ternary type-propagation reads it during emission). The R1CS backend also content-interns Artik bytecode payloads, so the ~99% byte-weighted dedup across the few unique witness-program templates does not cumulatively occupy `witness_ops`. `witness_ops` is a `SegmentedVec<WitnessOp<F>>` so the per-allocation cost is bounded by `SegmentedVec::DEFAULT_SEGMENT_MAX * size_of::<WitnessOp<F>>()` (~64 MB at the current layout) — the old `Vec` doubling-to-1 GiB failure class is gone. The `lc_map` operand cache is a `Vec<Option<LinearCombination<F>>>` indexed by `SsaVar.0` (the streaming path's contiguous dedup-canonical emission gives density 1.0, so `Option<LinearCombination<F>>` at 24 B/slot via the `Vec` `NonNull` niche replaces the prior 33 B/slot `HashMap<SsaVar, LinearCombination<F>>` — no rehash transient, smaller steady-state inline). Closing the boss-fight from here requires reducing the lysis-side residual (NodeInterner / ChunkDrainingSink / executor state) that dominates the unaccounted portion of RSS at chunk 22 (~4-5 GB at slope ~120-140 B/IR-inst), or moving `cs.constraints` off-heap entirely. The per-instruction enum layout is already at its minimum (`Box<WitnessCallBody>` keeps both `Instruction` and `InstructionKind` at 56 bytes, pinned by `instruction_size_pinned` and `instruction_kind_size_pinned`). The lysis-side closures remain pinned by `secp256k1_addunequal_loop_nested_lysis_frame_fit`, `witness_call_routes_to_heap_when_cold_inputs_would_overflow_classic`, `load_const_idx_survives_when_const_pool_exceeds_u16_ceiling`, `heap_slots_stay_distinct_when_spill_count_exceeds_u16_ceiling`, `heap_slot_above_u16_ceiling_round_trips_the_right_value`, `tail_chain_runs_in_constant_stack_past_max_call_depth`, `fresh_node_id_advances_past_u32_max`, and the cross-chunk operand refs by `compile_instructions_streaming_resolves_operands_across_batches`. The lean-instantiate contract (chunk-drain entry never populates `var_names`/`input_spans`) is pinned by `lean_instantiate_extended_skips_name_and_span_maps` and `lean_instantiate_with_outputs_extended_skips_name_and_span_maps`. The Artik content-interning contract is pinned by `artik_intern_shares_arc_for_identical_payloads`, `artik_intern_keeps_distinct_arcs_for_different_payloads`, and `artik_intern_survives_across_streaming_batches` (the last one guards the cross-chunk path this fixture uses). The `SegmentedVec` design contract is pinned by 13 unit tests in `zkc::segmented_vec::tests` covering segment-boundary push, retain compaction across segments, pre-allocation of subsequent segments, and natural-growth of the first segment. The `lc_map` direct-indexed container contract is pinned by `lc_map_get_returns_none_for_unknown_var`, `lc_map_insert_at_contiguous_indices_round_trips`, `lc_map_clear_drops_all_entries_and_keeps_get_safe`, `lc_map_insert_overwrites_existing_idx`, `lc_map_insert_at_high_idx_fills_intermediate_with_none`, and `streaming_path_emits_contiguous_ssavar_ids_pin`. Run with --ignored only."]
 fn ecdsa_verify_boss_fight() {
     use std::time::Instant;
 
@@ -65,14 +65,13 @@ fn ecdsa_verify_boss_fight() {
         if std::env::var("ACH_BOSS_TRACE_R1CS_STATS").as_deref() == Ok("1") {
             let stats = rc.retained_stats();
             eprintln!(
-                "[ECDSAVerify] [chunk {chunk_idx:>4}] r1cs-retained lc_empty={} lc_zero={} lc_unit_var={} lc_single_term={} lc_multi_term={} lc_stored_terms={} used_ssa_words={} proven_boolean={} bool_enforced={} range_bounds={} divmod_cache={} artik_programs={}",
+                "[ECDSAVerify] [chunk {chunk_idx:>4}] r1cs-retained lc_empty={} lc_zero={} lc_unit_var={} lc_single_term={} lc_multi_term={} lc_stored_terms={} proven_boolean={} bool_enforced={} range_bounds={} divmod_cache={} artik_programs={}",
                 stats.lc_empty_slots,
                 stats.lc_zero_entries,
                 stats.lc_unit_variable_entries,
                 stats.lc_single_term_entries,
                 stats.lc_multi_term_entries,
                 stats.lc_stored_terms,
-                stats.used_ssa_words,
                 stats.proven_boolean_len,
                 stats.bool_enforced_len,
                 stats.range_bounds_len,
@@ -235,48 +234,13 @@ fn ecdsa_verify_boss_fight() {
     // the consumer absorbs them into a side-channel that this fixture
     // checks once the executor returns.
     let t1 = Instant::now();
-    // Opt into incremental linear collapse (fold elimination into emission so
-    // the constraint set never fully materializes) with
-    // ACH_INCREMENTAL_COLLAPSE=1. Default off keeps the lean baseline so
-    // cross-run measurements stay comparable. With collapse on, the post-build
-    // count below is the collapse-survivor count (the emission-resident
-    // bound), and optimize_r1cs finalizes it to the same fixpoint as baseline.
-    let collapse_on = std::env::var("ACH_INCREMENTAL_COLLAPSE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let direct_mul_on = std::env::var("ACH_DIRECT_LINEAR_MUL")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let compile_only_on = std::env::var("ACH_COMPILE_ONLY_R1CS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
     let count_only_on = std::env::var("ACH_BOSS_COUNT_ONLY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if zkc::r1cs_backend::r1cs_kind_profile_enabled() {
         zkc::r1cs_backend::reset_r1cs_kind_profile();
     }
-    let mut rc = if compile_only_on {
-        R1CSCompiler::<Bn254Fr>::new_compile_only_direct_linear_mul()
-    } else if direct_mul_on {
-        R1CSCompiler::<Bn254Fr>::new_direct_linear_mul()
-    } else if collapse_on {
-        R1CSCompiler::<Bn254Fr>::new_incremental()
-    } else {
-        R1CSCompiler::<Bn254Fr>::new_lean()
-    };
-    eprintln!(
-        "[ECDSAVerify] [collapse]     {}",
-        if compile_only_on {
-            "COMPILE-ONLY DIRECT-LC-MUL (skip witness-op retention)"
-        } else if direct_mul_on {
-            "DIRECT-LC-MUL (emit post-O1-style LC products)"
-        } else if collapse_on {
-            "ON (incremental linear collapse during emission)"
-        } else {
-            "OFF (lean baseline)"
-        }
-    );
+    let mut rc = R1CSCompiler::<Bn254Fr>::new();
     let drain_err: std::cell::RefCell<Option<zkc::error::R1CSError>> =
         std::cell::RefCell::new(None);
     let mut chunk_idx = 0usize;
@@ -367,19 +331,10 @@ fn ecdsa_verify_boss_fight() {
     let t3 = Instant::now();
     let pre_o1 = rc.cs.num_constraints();
     eprintln!(
-        "[ECDSAVerify] [r1cs build done] {:?}  constraints={pre_o1}{}",
+        "[ECDSAVerify] [r1cs build done] {:?}  constraints={pre_o1}",
         t3.elapsed(),
-        if collapse_on {
-            " (collapse survivors; emission-resident bound)"
-        } else {
-            ""
-        }
     );
     boss_trace_r1cs_kind_profile();
-    if compile_only_on {
-        eprintln!("[ECDSAVerify] [total]        {:?}", total.elapsed());
-        return;
-    }
 
     let t4 = Instant::now();
     let stats = rc.optimize_r1cs();

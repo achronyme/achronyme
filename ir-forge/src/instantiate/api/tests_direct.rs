@@ -181,7 +181,6 @@ fn direct_core_matches_cable_on_desugared_forms() {
             var_names: HashMap::new(),
             var_types: HashMap::new(),
             input_spans: HashMap::new(),
-            var_spans: HashMap::new(),
         })
         .expect("cable lowering");
 
