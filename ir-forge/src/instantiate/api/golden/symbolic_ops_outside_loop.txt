@@ -1,0 +1,16 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Input { result: SsaVar(1), name: "s0", visibility: Witness }
+Const { result: SsaVar(2), value: Field(1) }
+Add { result: SsaVar(3), lhs: SsaVar(2), rhs: SsaVar(2) }
+Input { result: SsaVar(4), name: "__lysis_sym_slot_21", visibility: Witness }
+Input { result: SsaVar(5), name: "__lysis_sym_slot_22", visibility: Witness }
+AssertEq { result: SsaVar(6), lhs: SsaVar(5), rhs: SsaVar(0), message: None }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(7), SsaVar(8), SsaVar(9), SsaVar(10), SsaVar(11)], operand: SsaVar(0), num_bits: 5 }
+Const { result: SsaVar(12), value: Field(2) }
+Mul { result: SsaVar(13), lhs: SsaVar(10), rhs: SsaVar(12) }
+Add { result: SsaVar(14), lhs: SsaVar(9), rhs: SsaVar(13) }
+Const { result: SsaVar(15), value: Field(4) }
+Mul { result: SsaVar(16), lhs: SsaVar(11), rhs: SsaVar(15) }
+Add { result: SsaVar(17), lhs: SsaVar(14), rhs: SsaVar(16) }
+AssertEq { result: SsaVar(18), lhs: SsaVar(17), rhs: SsaVar(4), message: None }

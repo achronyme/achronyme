@@ -1,0 +1,33 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Input { result: SsaVar(1), name: "s0", visibility: Witness }
+Input { result: SsaVar(2), name: "s1", visibility: Witness }
+Const { result: SsaVar(3), value: Field(0) }
+Const { result: SsaVar(4), value: Field(1) }
+Add { result: SsaVar(5), lhs: SsaVar(3), rhs: SsaVar(4) }
+Mul { result: SsaVar(6), lhs: SsaVar(2), rhs: SsaVar(0) }
+AssertEq { result: SsaVar(7), lhs: SsaVar(1), rhs: SsaVar(6), message: None }
+Input { result: SsaVar(8), name: "__lysis_sym_slot_30", visibility: Witness }
+AssertEq { result: SsaVar(9), lhs: SsaVar(8), rhs: SsaVar(2), message: None }
+Add { result: SsaVar(10), lhs: SsaVar(4), rhs: SsaVar(4) }
+Input { result: SsaVar(11), name: "__lysis_sym_slot_22", visibility: Witness }
+Mul { result: SsaVar(12), lhs: SsaVar(11), rhs: SsaVar(0) }
+AssertEq { result: SsaVar(13), lhs: SsaVar(2), rhs: SsaVar(12), message: None }
+Input { result: SsaVar(14), name: "__lysis_sym_slot_31", visibility: Witness }
+AssertEq { result: SsaVar(15), lhs: SsaVar(14), rhs: SsaVar(11), message: None }
+Const { result: SsaVar(16), value: Field(2) }
+Add { result: SsaVar(17), lhs: SsaVar(16), rhs: SsaVar(4) }
+Input { result: SsaVar(18), name: "__lysis_sym_slot_23", visibility: Witness }
+Mul { result: SsaVar(19), lhs: SsaVar(18), rhs: SsaVar(0) }
+AssertEq { result: SsaVar(20), lhs: SsaVar(11), rhs: SsaVar(19), message: None }
+Input { result: SsaVar(21), name: "__lysis_sym_slot_32", visibility: Witness }
+AssertEq { result: SsaVar(22), lhs: SsaVar(21), rhs: SsaVar(18), message: None }
+Const { result: SsaVar(23), value: Field(3) }
+Add { result: SsaVar(24), lhs: SsaVar(23), rhs: SsaVar(4) }
+Input { result: SsaVar(25), name: "__lysis_sym_slot_24", visibility: Witness }
+Mul { result: SsaVar(26), lhs: SsaVar(25), rhs: SsaVar(0) }
+AssertEq { result: SsaVar(27), lhs: SsaVar(18), rhs: SsaVar(26), message: None }
+Input { result: SsaVar(28), name: "__lysis_sym_slot_33", visibility: Witness }
+AssertEq { result: SsaVar(29), lhs: SsaVar(28), rhs: SsaVar(25), message: None }
+AssertEq { result: SsaVar(30), lhs: SsaVar(25), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(31), lhs: SsaVar(28), rhs: SsaVar(28), message: None }

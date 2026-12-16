@@ -14,7 +14,20 @@
 //! divergence between `Instantiator` and `walk_hints`, and `arr[0]` vs
 //! `"arr_0"` textual equivalence all resolve to the exact same `SlotId(u32)`.
 
-use lysis_types::SlotId;
+/// Compact 32-bit handle for a synthetic internal signal/hint slot registered
+/// in a `SlotCatalog` (eliminating millions of heap-allocated 70-90 byte
+/// mangled component `String`s across the interner, Fused IR, R1CSCompiler, and
+/// witness hint replay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct SlotId(pub u32);
+
+impl SlotId {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// Root component ID (`main`, empty prefix).
 pub const ROOT_COMP: u32 = u32::MAX;

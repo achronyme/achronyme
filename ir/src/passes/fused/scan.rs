@@ -14,7 +14,7 @@
 //! fused parity tests. The same contract binds `facts.rs` (bool_prop
 //! / bit_pattern / bound_inference mirrors) and `dce.rs` (liveness).
 
-use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
+use ir_core::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -126,7 +126,7 @@ impl<F: FieldBackend> Scan<F> {
     }
 }
 
-fn idx(id: lysis::intern::NodeId) -> u64 {
+fn idx(id: ir_core::intern::NodeId) -> u64 {
     id.index() as u64
 }
 
@@ -152,7 +152,7 @@ fn fold_pure<F: FieldBackend>(
     is_const: &DenseVarSet,
     uncond_bool: &DenseVarSet,
 ) -> Option<FieldElement<F>> {
-    let get = |v: &lysis::intern::NodeId| {
+    let get = |v: &ir_core::intern::NodeId| {
         let id = idx(*v);
         if is_const.contains(SsaVar(id)) {
             constants.get(&id).copied()
@@ -160,7 +160,7 @@ fn fold_pure<F: FieldBackend>(
             None
         }
     };
-    let is_uncond_bool = |v: &lysis::intern::NodeId| uncond_bool.contains(SsaVar(idx(*v)));
+    let is_uncond_bool = |v: &ir_core::intern::NodeId| uncond_bool.contains(SsaVar(idx(*v)));
     let one = FieldElement::<F>::one();
     let zero = FieldElement::<F>::zero();
     let is_bool = |v: FieldElement<F>| v.is_zero() || v == one;

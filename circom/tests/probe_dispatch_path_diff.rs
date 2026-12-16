@@ -21,13 +21,6 @@
 //! cargo test --release -p circom --test probe_dispatch_path_diff -- --ignored --nocapture
 //! ```
 //!
-//! Add `LYSIS_WALKER_TRACE=1` to capture the slot/cost numbers on the
-//! failing path:
-//!
-//! ```bash
-//! LYSIS_WALKER_TRACE=1 cargo test --release -p circom --test probe_dispatch_path_diff -- --ignored --nocapture
-//! ```
-//!
 //! Both probes are `#[ignore]`-gated to keep CI green; this file is
 //! observation-only and produces no assertions beyond bare smoke
 //! checks. The output is the deliverable.

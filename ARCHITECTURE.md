@@ -13,8 +13,8 @@ below covers the dispatch architecture, the dependency-cycle break, and the
 scope limitations of the current (beta.20) implementation.
 
 > **Extended public reference.** This file is the in-tree contributor map. The
-> full, exhaustive architecture reference — grammar, AST, ProveIR, all three
-> VMs (Akron / Artik / Lysis), opcodes, runtime model, constraint backends —
+> full, exhaustive architecture reference — grammar, AST, ProveIR, the VMs
+> (Akron / Artik), opcodes, runtime model, constraint backends —
 > lives at <https://achrony.me/docs/architecture/pipeline/> and is mirrored in
 > Spanish at <https://achrony.me/es/docs/architecture/pipeline/>. The web
 > reference is sourced from `achronyme-web/src/content/docs-{en,es}/architecture/`.
@@ -44,9 +44,9 @@ Source (.ach)                    Source (.circom)
 ┌──────────┐  ProveIrCompiler        │
 │ ProveIR  │  ir-forge/src/ast_lower │  ProveIR
 └────┬─────┘                         │
-     │  instantiate_lysis()          ▼
-     │◄──────────── instantiate_lysis_with_outputs()
-     │  IrProgram (SSA)
+     │  ProveIR::instantiate()       ▼
+     │◄──────────── ProveIR::instantiate_sink()
+     │  IrProgram (SSA) / SinkBundle
      ▼
 ┌──────────┐    optimize()
 │  Passes  │    ir/src/passes/mod.rs
@@ -66,7 +66,9 @@ Source (.ach)                    Source (.circom)
 
 The workspace contains **19 crates** after the structural cleanup closed on
 2026-04-24 (renames `vm → akron`, `witness → artik`, `compiler → akronc`; new
-crates `ir-core`, `ir-forge`, `zkc`, `resolve`, `lysis`, `lysis-types`).
+crates `ir-core`, `ir-forge`, `zkc`, `resolve`). The Lysis bytecode VM crates
+(`lysis`, `lysis-types`) have since been removed: the instantiate walk interns
+directly, and the hash-consing interner lives in `ir-core::intern`.
 
 | Crate | Path | Purpose | Key Types |
 |-------|------|---------|-----------|
@@ -75,16 +77,14 @@ crates `ir-core`, `ir-forge`, `zkc`, `resolve`, `lysis`, `lysis-types`).
 | `ach-macros` | `ach-macros/` | Proc-macros: `#[ach_native]`, `#[ach_module]` | — |
 | `achronyme-parser` | `achronyme-parser/` | Lexer, Pratt + recursive descent parser, AST | `Program`, `Stmt`, `Expr`, `Block`, `ExprId` |
 | `resolve` | `resolve/` | Symbol table, builtin registry, unified dispatch resolver (Movimiento 2) | `SymbolId`, `CallableKind`, `Availability`, `BuiltinRegistry`, `ModuleGraph` |
-| `lysis-types` | `lysis-types/` | Vocabulary leaf shared with the Lysis VM | `InstructionKind<F>`, `NodeId`, `Visibility` |
 | `constraints` | `constraints/` | R1CS + Plonkish systems, Poseidon, binary export | `ConstraintSystem`, `Variable`, `LinearCombination`, `PlonkishSystem` |
-| `ir-core` | `ir-core/` | SSA primitives (leaf, breaks `ir`/`ir-forge` cycle) | `Instruction<F>`, `SsaVar`, `IrType` |
-| `ir-forge` | `ir-forge/` | ProveIR templates, AST→ProveIR compiler, Lysis lift walker | `ProveIR`, `CircuitExpr`, `CircuitNode`, `ProveIrCompiler`, `ExtendedInstruction` |
+| `ir-core` | `ir-core/` | SSA primitives (leaf, breaks `ir`/`ir-forge` cycle) + hash-consing interner (`intern`) | `Instruction<F>`, `SsaVar`, `IrType`, `NodeInterner`, `InterningSink`, `IrSink`, `InstructionKind<F>`, `NodeId` |
+| `ir-forge` | `ir-forge/` | ProveIR templates, AST→ProveIR compiler, direct-interning instantiate | `ProveIR`, `CircuitExpr`, `CircuitNode`, `ProveIrCompiler`, `SinkBundle`, `InstantiateError` |
 | `ir` | `ir/` | IR passes (DCE/CSE/const-fold/taint), evaluator, module loader, ProveIR orchestration | `IrProgram`, `CircomLibraryHandle`, `CircomCallable` |
-| `zkc` | `zkc/` | Constraint compiler: R1CS backend, Plonkish backend, witness ops, oracle scaffold | `R1CSCompiler`, `PlonkishCompiler`, `WitnessOp`, `lysis_oracle` |
+| `zkc` | `zkc/` | Constraint compiler: R1CS backend, Plonkish backend, witness ops | `R1CSCompiler`, `PlonkishCompiler`, `WitnessOp` |
 | `akronc` | `akronc/` | Bytecode compiler for the Akron VM | `Compiler`, `CircomHandleInterner`, `CircomLibraryRegistry` |
 | `akron` | `akron/` | Register-based general-purpose bytecode VM (tagged values, tri-color GC) | `Vm`, `CircomWitnessHandler`, `CircomCallResult` |
 | `artik` | `artik/` | Witness-computation SSA VM (no heap, no GC) | `ArtikContext`, `Program`, `execute_with_budget` |
-| `lysis` | `lysis/` | Third VM: structural template instantiator with hash-consing interner; sole production path for `instantiate_lysis*` | `lysis::execute`, `IrSink`, `InterningSink` |
 | `circom` | `circom/` | Circom 2.x frontend: lexer, parser, analysis, lowering, library-mode template API | `parse_circom`, `compile_to_prove_ir`, `compile_file`, `compile_template_library`, `instantiate_template_into`, `evaluate_template_witness` |
 | `proving` | `proving/` | Groth16 (arkworks), PlonK (halo2-KZG), Solidity verifier | `groth16_prove`, `halo2_prove` |
 | `achronyme-std` | `std/` | Standard library via `NativeModule` trait | `StdModule` |
@@ -93,7 +93,7 @@ crates `ir-core`, `ir-forge`, `zkc`, `resolve`, `lysis`, `lysis-types`).
 ### Dependency Graph
 
 ```
-Tier 0 (zero workspace deps): diagnostics · memory · ach-macros · lysis-types
+Tier 0 (zero workspace deps): diagnostics · memory · ach-macros
 
 Tier 1 (vocabulary):
     achronyme-parser → diagnostics
@@ -102,7 +102,7 @@ Tier 1 (vocabulary):
     ir-core          → memory, diagnostics
 
 Tier 2 (IR + circuit compilation):
-    ir-forge → ir-core, achronyme-parser, resolve, diagnostics, lysis-types, circom
+    ir-forge → ir-core, achronyme-parser, resolve, diagnostics, circom
     ir       → ir-core, ir-forge, resolve
     zkc      → ir-core, constraints, memory
     circom   → achronyme-parser, diagnostics, ir-forge, resolve
@@ -111,15 +111,14 @@ Tier 3 (bytecode + VMs):
     akronc → achronyme-parser, resolve, diagnostics
     akron  → memory, constraints, ir, ir-forge
     artik  → memory
-    lysis  → memory, artik, lysis-types
 
 Tier 4 (top-level):
     proving       → constraints, memory
     achronyme-std → akron, memory, ach-macros
     cli           → akron, akronc, ir, ir-forge, zkc, circom, proving, resolve, achronyme-std
 
-The Lysis walker lives in `ir-forge::lysis_lift`; the oracle scaffold lives in
-`zkc::lysis_oracle`. Artik is dispatched from R1CS witness-gen via
+The instantiate walk (`ir-forge::instantiate`) interns straight into
+`ir-core::intern`. Artik is dispatched from R1CS witness-gen via
 `WitnessOp::ArtikCall` (side-channel through `ir_core::Instruction::WitnessCall`).
 ```
 
@@ -174,14 +173,20 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
 // ir-forge/src/instantiate/api.rs
 impl ProveIR {
-    pub fn instantiate_lysis<F: FieldBackend>(&self, captures: &HashMap<String, FieldElement<F>>)
-        -> Result<IrProgram<F>, LysisInstantiateError>
+    pub fn instantiate<F: FieldBackend>(&self, captures: &HashMap<String, FieldElement<F>>,
+        output_names: Option<&HashSet<String>>)
+        -> Result<IrProgram<F>, InstantiateError>
+    pub fn instantiate_sink<F: FieldBackend>(&self, captures: &HashMap<String, FieldElement<F>>,
+        output_names: Option<&HashSet<String>>, slotted: bool)
+        -> Result<SinkBundle<F>, InstantiateError>
 }
 ```
 
 `ProveIrCompiler` walks the AST into a `ProveIR` template (`fn` calls are
-inlined at each call site with a recursion guard); `instantiate_lysis` then
-lowers the template through Lysis into flat SSA instructions. `if/else`
+inlined at each call site with a recursion guard); `instantiate` then walks
+the template once, hash-consing every emission through `ir_core::intern`, and
+materializes flat SSA instructions (`instantiate_sink` hands back the populated
+interner for the streaming backends instead). `if/else`
 becomes `Mux`, `for` loops are unrolled, and `!` / `&&` / `||` / `!=` / `<=` /
 `assert` are desugared to arithmetic, `IsEq` / `IsLt`, and `AssertEq`.
 
@@ -263,7 +268,7 @@ Produces binary files directly consumable by `snarkjs r1cs info` and
 | `ProveIR` | `ir-forge` | Pre-compiled circuit template: `public_inputs`, `witness_inputs`, `captures`, `body: Vec<CircuitNode>`. Format version v5 |
 | `CircuitExpr` / `CircuitNode` | `ir-forge` | ProveIR expression and statement nodes |
 | `ProveIrCompiler` | `ir-forge` | AST→ProveIR compiler. Entry: `compile_prove_block(block, outer_scope, resolver_state)` |
-| `ExtendedInstruction<F>` | `ir-forge` | Bridge to Lysis: `Plain`/`TemplateBody`/`TemplateCall`/`LoopUnroll` |
+| `ExtendedInstruction<F>` | `ir-forge` | Rolled (pre-interner) walk shape, test-support only: `Plain`/`LoopUnroll`/symbolic ops |
 | `FieldConst` | `ir-forge` | Field-erased `[u8;32]` constant. Reconstructed to `FieldElement<F>` at instantiation |
 
 ### zkc
@@ -273,7 +278,6 @@ Produces binary files directly consumable by `snarkjs r1cs info` and
 | `R1CSCompiler<F>` | IR→R1CS: maps `SsaVar` to `LinearCombination<F>`, emits constraints |
 | `PlonkishCompiler<F>` | IR→Plonkish: deferred add/sub, cell-based with arith rows |
 | `WitnessOp<F>` | Trace entry for witness generation replay (incl. `ArtikCall`) |
-| `lysis_oracle::*` | Phase 3.C oracle scaffolding: SSA canonicalisation + semantic equivalence |
 
 ### akronc
 

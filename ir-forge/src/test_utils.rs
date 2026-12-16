@@ -15,7 +15,7 @@ use ir_core::IrProgram;
 use memory::{Bn254Fr, FieldBackend};
 
 use crate::types::{ArraySize, ProveInputDecl};
-use crate::{ExtendedIrProgram, LysisInstantiateError, ProveIR, ProveIrCompiler, ProveIrError};
+use crate::{ExtendedIrProgram, InstantiateError, ProveIR, ProveIrCompiler, ProveIrError};
 
 /// Error returned by the `lower_*` test helpers.
 ///
@@ -26,17 +26,17 @@ use crate::{ExtendedIrProgram, LysisInstantiateError, ProveIR, ProveIrCompiler, 
 pub enum LowerError {
     /// AST → ProveIR compilation failed.
     Compile(ProveIrError),
-    /// ProveIR → SSA IR instantiation (or the Lysis lowering) failed.
-    Instantiate(LysisInstantiateError),
+    /// ProveIR → SSA IR instantiation (walk or interning) failed.
+    Instantiate(InstantiateError),
 }
 
 impl LowerError {
     /// The underlying [`ProveIrError`], whichever stage raised it.
-    /// `None` only for Lysis-side (walker / bytecode / executor) failures.
+    /// `None` only for interning-side ([`crate::DirectLowerError`]) failures.
     pub fn prove_ir_error(&self) -> Option<&ProveIrError> {
         match self {
-            Self::Compile(e) | Self::Instantiate(LysisInstantiateError::Instantiate(e)) => Some(e),
-            Self::Instantiate(LysisInstantiateError::Lysis(_)) => None,
+            Self::Compile(e) | Self::Instantiate(InstantiateError::Instantiate(e)) => Some(e),
+            Self::Instantiate(InstantiateError::Lower(_)) => None,
         }
     }
 }
@@ -45,8 +45,8 @@ impl LowerError {
     /// Owned counterpart of [`Self::prove_ir_error`], for by-value matches.
     pub fn into_prove_ir_error(self) -> Option<ProveIrError> {
         match self {
-            Self::Compile(e) | Self::Instantiate(LysisInstantiateError::Instantiate(e)) => Some(e),
-            Self::Instantiate(LysisInstantiateError::Lysis(_)) => None,
+            Self::Compile(e) | Self::Instantiate(InstantiateError::Instantiate(e)) => Some(e),
+            Self::Instantiate(InstantiateError::Lower(_)) => None,
         }
     }
 }
@@ -54,10 +54,10 @@ impl LowerError {
 impl fmt::Display for LowerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Compile(e) | Self::Instantiate(LysisInstantiateError::Instantiate(e)) => {
+            Self::Compile(e) | Self::Instantiate(InstantiateError::Instantiate(e)) => {
                 write!(f, "{e}")
             }
-            Self::Instantiate(e @ LysisInstantiateError::Lysis(_)) => write!(f, "{e}"),
+            Self::Instantiate(e @ InstantiateError::Lower(_)) => write!(f, "{e}"),
         }
     }
 }
@@ -70,8 +70,8 @@ impl From<ProveIrError> for LowerError {
     }
 }
 
-impl From<LysisInstantiateError> for LowerError {
-    fn from(e: LysisInstantiateError) -> Self {
+impl From<InstantiateError> for LowerError {
+    fn from(e: InstantiateError) -> Self {
         Self::Instantiate(e)
     }
 }
@@ -291,7 +291,7 @@ fn compile_wrapped<F: FieldBackend>(
     )?)
 }
 
-/// Lower through the materialized Lysis path (`ProveIR::instantiate`), which
+/// Lower through the materialized path (`ProveIR::instantiate`), which
 /// keeps `var_names` / `input_spans` populated.
 fn instantiate<F: FieldBackend>(prove_ir: &ProveIR) -> Result<IrProgram<F>, LowerError> {
     Ok(prove_ir.instantiate::<F>(&HashMap::new(), None)?)
@@ -320,11 +320,10 @@ pub fn lower_circuit_with_base<F: FieldBackend>(
     instantiate(&compile_wrapped::<F>(&wrapped, Some(&base_dir))?)
 }
 
-/// Run the instantiate walk and stop *before* the Lysis boundary,
-/// returning the [`ExtendedIrProgram<F>`] (rolled `LoopUnroll` nodes,
-/// populated `var_names` / `var_types` / `input_spans`) the lifter
-/// would consume. Test-only window onto the internal stepping stone
-/// behind [`ProveIR::instantiate`]; `output_names` follows the same
+/// Run the instantiate walk and stop *before* the interner,
+/// returning the rolled [`ExtendedIrProgram<F>`] (`LoopUnroll` nodes,
+/// populated `var_names` / `var_types` / `input_spans`). Test-only
+/// window onto the walk behind [`ProveIR::instantiate`]; `output_names` follows the same
 /// contract (`None` and an empty set are equivalent).
 pub fn instantiate_extended<F: FieldBackend>(
     prove_ir: &ProveIR,
@@ -334,8 +333,8 @@ pub fn instantiate_extended<F: FieldBackend>(
     prove_ir.instantiate_extended_inner::<F>(captures, output_names, false)
 }
 
-/// Extended-IR variant of [`lower_circuit`]: stops before the Lysis
-/// boundary, so `var_types` is still populated.
+/// Extended-IR variant of [`lower_circuit`]: stops before the
+/// interner, so `var_types` is still populated.
 pub fn lower_circuit_extended<F: FieldBackend>(
     source: &str,
     pubs: &[&str],
@@ -344,7 +343,7 @@ pub fn lower_circuit_extended<F: FieldBackend>(
     let wrapped = wrap_flat_to_circuit_with_inputs(source, pubs, wits);
     let prove_ir = compile_wrapped::<F>(&wrapped, None)?;
     Ok(instantiate_extended::<F>(&prove_ir, &HashMap::new(), None)
-        .map_err(LysisInstantiateError::Instantiate)?)
+        .map_err(InstantiateError::Instantiate)?)
 }
 
 /// Lower a self-contained source (in-source `public` / `witness`
@@ -379,7 +378,7 @@ pub fn lower_self_contained_with_base<F: FieldBackend>(
 }
 
 /// Extended-IR variant of [`lower_self_contained`]: stops before the
-/// Lysis boundary (which intentionally clears `var_types`), so type
+/// interner (past which `var_types` is never attached), so type
 /// metadata is observable.
 #[allow(clippy::type_complexity)]
 pub fn lower_self_contained_extended<F: FieldBackend>(
@@ -387,7 +386,7 @@ pub fn lower_self_contained_extended<F: FieldBackend>(
 ) -> Result<(Vec<String>, Vec<String>, ExtendedIrProgram<F>), LowerError> {
     let prove_ir = compile_wrapped::<F>(&wrap_flat_to_circuit(source), None)?;
     let program = instantiate_extended::<F>(&prove_ir, &HashMap::new(), None)
-        .map_err(LysisInstantiateError::Instantiate)?;
+        .map_err(InstantiateError::Instantiate)?;
     Ok((
         expand_input_names(&prove_ir.public_inputs),
         expand_input_names(&prove_ir.witness_inputs),

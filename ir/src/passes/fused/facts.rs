@@ -13,7 +13,7 @@
 //! fold pass's in-flight map, which also carries `RangeCheck`
 //! propagations).
 
-use lysis::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
+use ir_core::intern::{EmissionEventRef, NodeInterner, NodeKey, SideEffect};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
 

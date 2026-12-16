@@ -1,8 +1,8 @@
-//! Differential pins for the direct path's symbolic replay: each
-//! body is driven through [`InterningDirectSink`] via the `InstrSink`
-//! surface the Instantiator uses, and the materialized stream (or the
-//! error) is compared against the Walker → bytecode → executor cable
-//! on the same body.
+//! Golden pins for the direct path's symbolic replay: each body is
+//! driven through [`InterningDirectSink`] via the `InstrSink` surface
+//! the Instantiator uses, and the materialized stream (or the error)
+//! is asserted exactly. See [`super::golden`] for where the expected
+//! streams come from.
 
 use std::collections::HashMap;
 
@@ -10,17 +10,16 @@ use ir_core::{Instruction, IrProgram, SsaVar, Visibility};
 use memory::{Bn254Fr, FieldElement};
 
 use crate::extended::{ExtendedInstruction, IndexedEffectKind, ShiftDirection};
-use crate::extended_program::ExtendedIrProgram;
-use crate::lysis_lift::WalkError;
-use crate::lysis_roundtrip::RoundTripError;
 use crate::test_utils::compile_circuit;
 
+use ir_core::intern::InterningSink;
+
 use super::super::InstrSink;
-use super::bundles::LysisSinkBundle;
+use super::bundles::SinkBundle;
 use super::direct_core::DirectInternState;
 use super::direct_sink::InterningDirectSink;
-use super::errors::LysisInstantiateError;
-use super::lowering::lower_extended_to_sink;
+use super::errors::DirectLowerError;
+use super::golden::{assert_golden, golden};
 
 type F = Bn254Fr;
 type Ext = ExtendedInstruction<F>;
@@ -221,18 +220,18 @@ fn drive(sink: &mut dyn InstrSink<F>, body: &[Ext]) {
     }
 }
 
-fn direct(body: &[Ext]) -> Result<IrProgram<F>, WalkError> {
-    let mut interner = lysis::InterningSink::<F>::without_span_tracking();
+fn direct(body: &[Ext]) -> Result<IrProgram<F>, DirectLowerError> {
+    let mut interner = InterningSink::<F>::without_span_tracking();
     let mut state = DirectInternState::new();
     let mut next_var = NEXT_VAR;
     {
-        let mut sink = InterningDirectSink::new(&mut state, &mut interner, &mut next_var);
+        let mut sink = InterningDirectSink::new(&mut state, &mut interner, &mut next_var, None);
         drive(&mut sink, body);
     }
     if let Some(err) = state.take_error() {
         return Err(err);
     }
-    Ok(LysisSinkBundle {
+    Ok(SinkBundle {
         sink: interner,
         next_var,
         var_names: HashMap::new(),
@@ -243,49 +242,18 @@ fn direct(body: &[Ext]) -> Result<IrProgram<F>, WalkError> {
     .into_program())
 }
 
-fn cable(body: &[Ext]) -> Result<IrProgram<F>, WalkError> {
-    let lowered = lower_extended_to_sink::<F>(
-        ExtendedIrProgram {
-            body: body.to_vec(),
-            next_var: NEXT_VAR,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-            input_spans: HashMap::new(),
-        },
-        false,
-    );
-    match lowered {
-        Ok(bundle) => Ok(bundle.into_program()),
-        Err(LysisInstantiateError::Lysis(RoundTripError::Walk(err))) => Err(err),
-        Err(other) => panic!("cable failed outside the walker: {other}"),
-    }
-}
-
-fn stream(program: &IrProgram<F>) -> Vec<String> {
-    program
-        .instructions
-        .iter()
-        .map(|inst| format!("{inst:?}"))
-        .collect()
-}
-
-/// Both paths succeed with the identical stream and watermark.
-/// Returns the stream for shape assertions.
+/// The direct path lowers `body` to exactly the golden stream and
+/// watermark. Returns the stream for shape assertions.
 #[track_caller]
-fn assert_parity(body: &[Ext]) -> Vec<String> {
-    let reference = cable(body).expect("cable lowers the body");
-    let subject = direct(body).expect("direct path lowers the body");
-    let (subject_stream, reference_stream) = (stream(&subject), stream(&reference));
-    assert_eq!(subject_stream, reference_stream);
-    assert_eq!(subject.next_var, reference.next_var);
-    subject_stream
+fn assert_stream(body: &[Ext], golden: &str) -> Vec<String> {
+    let program = direct(body).expect("direct path lowers the body");
+    assert_golden(&program, golden)
 }
 
-/// Both paths fail with the identical `WalkError`.
+/// The direct path rejects `body` with exactly `expected`.
 #[track_caller]
-fn assert_error_parity(body: &[Ext], expected: WalkError) {
-    assert_eq!(cable(body).err(), Some(expected.clone()), "cable error");
-    assert_eq!(direct(body).err(), Some(expected), "direct error");
+fn assert_error(body: &[Ext], expected: DirectLowerError) {
+    assert_eq!(direct(body).err(), Some(expected));
 }
 
 fn count(stream: &[String], needle: &str) -> usize {
@@ -295,8 +263,8 @@ fn count(stream: &[String], needle: &str) -> usize {
 // ---------------------------------------------------------------- loops
 
 #[test]
-fn plain_loop_matches_cable() {
-    // No body var escapes, so the cable lifts the loop into a template.
+fn plain_loop_matches_golden() {
+    // No body var escapes the loop.
     let sealed = vec![
         input(0, "a"),
         loop_unroll(
@@ -307,7 +275,7 @@ fn plain_loop_matches_cable() {
         ),
         add(5, 0, 0),
     ];
-    assert_parity(&sealed);
+    assert_stream(&sealed, golden!("plain_loop_sealed"));
 
     // A body var read after the loop keeps the final iteration's value.
     let escaping = vec![
@@ -316,11 +284,11 @@ fn plain_loop_matches_cable() {
         add(4, 3, 0),
         assert_eq_inst(5, 4, 0),
     ];
-    assert_parity(&escaping);
+    assert_stream(&escaping, golden!("plain_loop_escaping"));
 }
 
 #[test]
-fn loop_needing_one_const_matches_cable() {
+fn loop_needing_one_const_matches_golden() {
     // `Const(1)` must intern ahead of the first iteration's `Const(i)`.
     let body = vec![
         input(0, "a"),
@@ -328,11 +296,11 @@ fn loop_needing_one_const_matches_cable() {
         loop_unroll(1, 0, 3, vec![mul(2, 0, 1), is_neq(3, 2, 0), not(4, 3)]),
         not(5, 0),
     ];
-    assert_parity(&body);
+    assert_stream(&body, golden!("loop_needing_one_const"));
 }
 
 #[test]
-fn empty_loops_match_cable() {
+fn empty_loops_match_golden() {
     // Rolled shape: `Const(1)` is eagerized even though nothing runs.
     let rolled = vec![
         input(0, "a"),
@@ -340,7 +308,7 @@ fn empty_loops_match_cable() {
         konst(5, 9),
         not(6, 0),
     ];
-    let out = assert_parity(&rolled);
+    let out = assert_stream(&rolled, golden!("empty_loop_rolled"));
     assert_eq!(count(&out, "Const"), 2);
 
     // No `one` user in the body: nothing interned at all.
@@ -349,19 +317,19 @@ fn empty_loops_match_cable() {
         loop_unroll(1, 5, 2, vec![mul(2, 0, 1)]),
         konst(5, 9),
     ];
-    let out = assert_parity(&inert);
+    let out = assert_stream(&inert, golden!("empty_loop_inert"));
     assert_eq!(count(&out, "Const"), 1);
 
-    // Symbolic body: the per-iteration unroll returns before `one`.
+    // Symbolic body: an empty range returns before `one` interns.
     let symbolic = vec![
         input(0, "a"),
         loop_unroll(1, 3, 3, vec![is_neq(2, 0, 1), read(3, slots(20..24), 1)]),
         konst(5, 9),
         not(6, 0),
     ];
-    assert_parity(&symbolic);
+    assert_stream(&symbolic, golden!("empty_loop_symbolic"));
 
-    // Too wide for a rolled opcode: per-iteration as well.
+    // Body past the width cap: same early return.
     let wide = vec![
         input(0, "a"),
         loop_unroll(
@@ -377,11 +345,11 @@ fn empty_loops_match_cable() {
         konst(5, 9),
         not(6, 0),
     ];
-    assert_parity(&wide);
+    assert_stream(&wide, golden!("empty_loop_wide"));
 }
 
 #[test]
-fn nested_loops_match_cable() {
+fn nested_loops_match_golden() {
     let body = vec![
         input(0, "a"),
         loop_unroll(
@@ -401,7 +369,7 @@ fn nested_loops_match_cable() {
         ),
         add(8, 0, 0),
     ];
-    assert_parity(&body);
+    assert_stream(&body, golden!("nested_loops_plain"));
 
     // Inner symbolic index mixes both iteration vars.
     let symbolic = vec![
@@ -425,20 +393,18 @@ fn nested_loops_match_cable() {
                 ],
             )],
         ),
-        // Reading an inner-body var here keeps the cable from sealing
-        // the inner loop in a template (see
-        // `direct_path_lowers_bodies_the_cable_rejects`).
+        // An inner-body var read after both loops keeps the final
+        // iteration's binding.
         assert_eq_inst(8, 6, 0),
     ];
-    let out = assert_parity(&symbolic);
+    let out = assert_stream(&symbolic, golden!("nested_loops_symbolic"));
     assert_eq!(count(&out, "__lysis_sym_slot_"), 4);
 }
 
 #[test]
-fn wide_loop_body_matches_cable() {
-    // Each iteration overflows a walker frame, forcing mid-iteration
-    // splits and heap spills on the cable; the lazily synthesized slot
-    // must still be the same wire in every iteration.
+fn wide_loop_body_matches_golden() {
+    // A body far wider than the 255-entry width cap; the lazily
+    // synthesized slot must still be the same wire in every iteration.
     let body = vec![
         input(0, "a"),
         loop_unroll(
@@ -458,14 +424,14 @@ fn wide_loop_body_matches_cable() {
         ),
         assert_eq_inst(9, 40, 0),
     ];
-    let out = assert_parity(&body);
+    let out = assert_stream(&body, golden!("wide_loop_body"));
     assert_eq!(count(&out, "__lysis_sym_slot_40"), 1);
 }
 
 // ------------------------------------------------- reads and effects
 
 #[test]
-fn symbolic_reads_and_effects_match_cable() {
+fn symbolic_reads_and_effects_match_golden() {
     // slots 20..22 are input-backed; 22..25 are lazy. Each iteration
     // reads slot[i + 1] before the next iteration constrains it.
     let body = vec![
@@ -491,7 +457,7 @@ fn symbolic_reads_and_effects_match_cable() {
         assert_eq_inst(8, 24, 0),
         assert_eq_inst(9, 33, 6),
     ];
-    let out = assert_parity(&body);
+    let out = assert_stream(&body, golden!("symbolic_reads_and_effects"));
     // slots 22, 23, 24 and 30..34: one witness wire each.
     assert_eq!(count(&out, "__lysis_sym_slot_"), 7);
     for slot in [22, 23, 24, 30, 31, 32, 33] {
@@ -500,7 +466,7 @@ fn symbolic_reads_and_effects_match_cable() {
 }
 
 #[test]
-fn lazy_slot_synthesized_by_a_write_matches_cable() {
+fn lazy_slot_synthesized_by_a_write_matches_golden() {
     let body = vec![
         input(0, "a"),
         loop_unroll(
@@ -515,15 +481,18 @@ fn lazy_slot_synthesized_by_a_write_matches_cable() {
         ),
         assert_eq_inst(4, 22, 0),
     ];
-    let out = assert_parity(&body);
+    let out = assert_stream(&body, golden!("lazy_slot_synthesized_by_write"));
     assert_eq!(count(&out, "__lysis_sym_slot_"), 3);
 }
 
 // --------------------------------------------------------------- shifts
 
 #[test]
-fn symbolic_shifts_match_cable() {
-    for direction in [ShiftDirection::Right, ShiftDirection::Left] {
+fn symbolic_shifts_match_golden() {
+    for (direction, golden) in [
+        (ShiftDirection::Right, golden!("symbolic_shift_right")),
+        (ShiftDirection::Left, golden!("symbolic_shift_left")),
+    ] {
         // shift = i over 0..7 with 4 bits: 0, in range, and >= num_bits.
         let body = vec![
             input(0, "a"),
@@ -535,7 +504,7 @@ fn symbolic_shifts_match_cable() {
             ),
             add(4, 2, 0),
         ];
-        let out = assert_parity(&body);
+        let out = assert_stream(&body, golden);
         assert_eq!(count(&out, "Decompose"), 4);
     }
 }
@@ -562,7 +531,7 @@ fn symbolic_shift_amount_folds_in_loop_arithmetic() {
             ],
         ),
     ];
-    assert_parity(&body);
+    assert_stream(&body, golden!("symbolic_shift_amount_folds"));
 }
 
 #[test]
@@ -583,18 +552,17 @@ fn pre_loop_constants_resolve_inside_the_loop() {
                 shift(3, 0, 2, 8, ShiftDirection::Right),
                 read(4, slots(18..26), 2),
                 assert_eq_inst(5, 3, 4),
-                // Escapes, so the cable keeps the loop in the parent
-                // frame where its const table still knows `k`.
+                // Escapes the loop.
                 add(6, 3, 0),
             ],
         ),
         add(7, 6, 0),
     ];
-    assert_parity(&body);
+    assert_stream(&body, golden!("pre_loop_constants"));
 }
 
 #[test]
-fn symbolic_ops_outside_a_loop_match_cable() {
+fn symbolic_ops_outside_a_loop_match_golden() {
     let body = vec![
         input(0, "a"),
         input(20, "s0"),
@@ -605,17 +573,18 @@ fn symbolic_ops_outside_a_loop_match_cable() {
         shift(4, 0, 2, 5, ShiftDirection::Right),
         assert_eq_inst(5, 4, 3),
     ];
-    assert_parity(&body);
+    assert_stream(&body, golden!("symbolic_ops_outside_loop"));
 }
 
 // ---------------------------------------------------------- direct only
 
 #[test]
 fn direct_path_lowers_bodies_the_cable_rejects() {
-    // The cable lifts a loop whose vars never escape into a template
-    // frame. That frame starts with an empty const table and takes
-    // every referenced slot as a capture, so two shapes the direct
-    // replay handles are walker errors there.
+    // Two sealed-loop shapes (no body var escapes) that the retired
+    // bytecode-VM pipeline rejected — it lifted such loops into a
+    // template frame with an empty const table and capture-only slots —
+    // and the direct replay lowers. Their goldens pin the direct
+    // path's own output.
 
     // Inner index depends on the outer iteration var.
     let mixed_index = vec![
@@ -639,11 +608,7 @@ fn direct_path_lowers_bodies_the_cable_rejects() {
             )],
         ),
     ];
-    assert_eq!(
-        cable(&mixed_index).err(),
-        Some(WalkError::SymbolicArrayReadNotEmittable)
-    );
-    let out = stream(&direct(&mixed_index).expect("direct path lowers the body"));
+    let out = assert_stream(&mixed_index, golden!("direct_only_mixed_outer_inner_index"));
     assert_eq!(count(&out, "__lysis_sym_slot_"), 3);
     assert_eq!(count(&out, "AssertEq"), 4);
 
@@ -657,11 +622,7 @@ fn direct_path_lowers_bodies_the_cable_rejects() {
             vec![effect(IndexedEffectKind::Let, slots(20..23), 1, Some(0))],
         ),
     ];
-    assert_eq!(
-        cable(&sealed_lazy_slots).err(),
-        Some(WalkError::UndefinedSsaVar(v(20)))
-    );
-    let out = stream(&direct(&sealed_lazy_slots).expect("direct path lowers the body"));
+    let out = assert_stream(&sealed_lazy_slots, golden!("direct_only_sealed_lazy_slots"));
     assert_eq!(count(&out, "__lysis_sym_slot_"), 3);
     assert_eq!(count(&out, "AssertEq"), 3);
 }
@@ -669,22 +630,28 @@ fn direct_path_lowers_bodies_the_cable_rejects() {
 // --------------------------------------------------------------- errors
 
 #[test]
-fn negative_loop_bound_matches_cable() {
+fn negative_loop_bound_is_rejected() {
     let body = vec![input(0, "a"), loop_unroll(1, -1, 3, vec![mul(2, 0, 1)])];
-    assert_error_parity(&body, WalkError::NegativeLoopBound { start: -1, end: 3 });
+    assert_error(
+        &body,
+        DirectLowerError::NegativeLoopBound { start: -1, end: 3 },
+    );
     let body = vec![input(0, "a"), loop_unroll(1, 0, -2, vec![mul(2, 0, 1)])];
-    assert_error_parity(&body, WalkError::NegativeLoopBound { start: 0, end: -2 });
+    assert_error(
+        &body,
+        DirectLowerError::NegativeLoopBound { start: 0, end: -2 },
+    );
 }
 
 #[test]
-fn out_of_range_symbolic_index_matches_cable() {
+fn out_of_range_symbolic_index_is_rejected() {
     let body = vec![
         input(0, "a"),
         loop_unroll(1, 0, 4, vec![read(2, slots(20..23), 1)]),
     ];
-    assert_error_parity(
+    assert_error(
         &body,
-        WalkError::SymbolicArrayReadIndexOutOfRange { idx: 3, len: 3 },
+        DirectLowerError::SymbolicArrayReadIndexOutOfRange { idx: 3, len: 3 },
     );
 
     let body = vec![
@@ -696,9 +663,9 @@ fn out_of_range_symbolic_index_matches_cable() {
             vec![effect(IndexedEffectKind::Let, slots(20..22), 1, Some(0))],
         ),
     ];
-    assert_error_parity(
+    assert_error(
         &body,
-        WalkError::SymbolicIndexedEffectIndexOutOfRange { idx: 2, len: 2 },
+        DirectLowerError::SymbolicIndexedEffectIndexOutOfRange { idx: 2, len: 2 },
     );
 
     // A negative index is out of range, not "not emittable".
@@ -711,14 +678,14 @@ fn out_of_range_symbolic_index_matches_cable() {
             vec![konst(2, 1), sub(3, 1, 2), read(4, slots(20..23), 3)],
         ),
     ];
-    assert_error_parity(
+    assert_error(
         &body,
-        WalkError::SymbolicArrayReadIndexOutOfRange { idx: -1, len: 3 },
+        DirectLowerError::SymbolicArrayReadIndexOutOfRange { idx: -1, len: 3 },
     );
 }
 
 #[test]
-fn negative_shift_amount_matches_cable() {
+fn negative_shift_amount_is_rejected() {
     let body = vec![
         input(0, "a"),
         loop_unroll(
@@ -732,16 +699,19 @@ fn negative_shift_amount_matches_cable() {
             ],
         ),
     ];
-    assert_error_parity(&body, WalkError::SymbolicShiftNegativeAmount { shift: -3 });
+    assert_error(
+        &body,
+        DirectLowerError::SymbolicShiftNegativeAmount { shift: -3 },
+    );
 }
 
 #[test]
-fn non_constant_symbolic_operands_match_cable() {
+fn non_constant_symbolic_operands_are_rejected() {
     let body = vec![
         input(0, "a"),
         loop_unroll(1, 0, 2, vec![read(2, slots(20..23), 0)]),
     ];
-    assert_error_parity(&body, WalkError::SymbolicArrayReadNotEmittable);
+    assert_error(&body, DirectLowerError::SymbolicArrayReadNotEmittable);
 
     let body = vec![
         input(0, "a"),
@@ -755,7 +725,7 @@ fn non_constant_symbolic_operands_match_cable() {
             ],
         ),
     ];
-    assert_error_parity(&body, WalkError::SymbolicIndexedEffectNotEmittable);
+    assert_error(&body, DirectLowerError::SymbolicIndexedEffectNotEmittable);
 
     let body = vec![
         input(0, "a"),
@@ -766,11 +736,11 @@ fn non_constant_symbolic_operands_match_cable() {
             vec![add(2, 0, 1), shift(3, 0, 2, 8, ShiftDirection::Left)],
         ),
     ];
-    assert_error_parity(&body, WalkError::SymbolicShiftNotEmittable);
+    assert_error(&body, DirectLowerError::SymbolicShiftNotEmittable);
 }
 
 #[test]
-fn malformed_symbolic_ops_match_cable() {
+fn malformed_symbolic_ops_are_rejected() {
     let body = vec![
         input(0, "a"),
         loop_unroll(
@@ -780,15 +750,15 @@ fn malformed_symbolic_ops_match_cable() {
             vec![effect(IndexedEffectKind::Let, slots(20..23), 1, None)],
         ),
     ];
-    assert_error_parity(&body, WalkError::SymbolicIndexedEffectMissingValue);
+    assert_error(&body, DirectLowerError::SymbolicIndexedEffectMissingValue);
 
     let body = vec![
         input(0, "a"),
         loop_unroll(1, 0, 2, vec![shift(2, 0, 1, 300, ShiftDirection::Right)]),
     ];
-    assert_error_parity(
+    assert_error(
         &body,
-        WalkError::OperandOutOfRange {
+        DirectLowerError::OperandOutOfRange {
             kind: "SymbolicShift.num_bits",
             limit: 255,
             got: 300,
@@ -799,19 +769,28 @@ fn malformed_symbolic_ops_match_cable() {
         input(0, "a"),
         loop_unroll(1, 0, 2, vec![shift(2, 99, 1, 8, ShiftDirection::Right)]),
     ];
-    assert_error_parity(&body, WalkError::UndefinedSsaVar(v(99)));
+    assert_error(&body, DirectLowerError::UndefinedSsaVar(v(99)));
 }
 
 // ------------------------------------------------------ source fixtures
 
 #[test]
-fn sink_entry_handles_symbolic_loops_slotted_and_unslotted() {
-    let sources = [
-        "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], arr[i]) }\nassert(out == out)",
-        "public out\nwitness arr[4]\nfor i in 0..2 { for j in 0..4 { assert_eq(arr[j], out) } }",
-        "public out\nwitness arr[4]\nfor i in 0..0 { assert_eq(arr[i], out) }\nassert(out == out)",
+fn both_entries_handle_symbolic_loops_slotted_and_unslotted() {
+    let fixtures = [
+        (
+            "public out\nwitness arr[4]\nfor i in 0..4 { assert_eq(arr[i], arr[i]) }\nassert(out == out)",
+            golden!("fixture_single_loop"),
+        ),
+        (
+            "public out\nwitness arr[4]\nfor i in 0..2 { for j in 0..4 { assert_eq(arr[j], out) } }",
+            golden!("fixture_nested_loops"),
+        ),
+        (
+            "public out\nwitness arr[4]\nfor i in 0..0 { assert_eq(arr[i], out) }\nassert(out == out)",
+            golden!("fixture_empty_loop"),
+        ),
     ];
-    for source in sources {
+    for (source, golden) in fixtures {
         let prove_ir = compile_circuit(source).expect("compile_circuit");
         let extended = prove_ir
             .instantiate_extended_inner::<F>(&HashMap::new(), None, false)
@@ -820,17 +799,27 @@ fn sink_entry_handles_symbolic_loops_slotted_and_unslotted() {
             !extended.is_fully_plain(),
             "fixture precondition: the walk must emit a symbolic loop"
         );
+        // Materialized entry: golden stream, metadata identical to what
+        // the walk records (`var_types` never crosses the interner).
         let full = prove_ir
             .instantiate::<F>(&HashMap::new(), None)
             .expect("instantiate");
+        assert_golden(&full, golden);
+        assert_eq!(full.var_names, extended.var_names);
+        assert_eq!(full.input_spans, extended.input_spans);
+        assert!(!full.var_names.is_empty());
+        assert!(full.var_types.is_empty());
+        // Streaming entry: the same stream slotted and unslotted, no
+        // metadata.
         for slotted in [false, true] {
             let bundle = prove_ir
                 .instantiate_sink::<F>(&HashMap::new(), None, slotted)
                 .expect("instantiate_sink");
             assert_eq!(bundle.slot_catalog.is_some(), slotted);
-            let lean = bundle.into_program();
-            assert_eq!(stream(&lean), stream(&full));
-            assert_eq!(lean.next_var, full.next_var);
+            assert!(bundle.var_names.is_empty());
+            assert!(bundle.var_types.is_empty());
+            assert!(bundle.input_spans.is_empty());
+            assert_golden(&bundle.into_program(), golden);
         }
     }
 }

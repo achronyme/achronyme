@@ -4,14 +4,14 @@
 
 use std::collections::HashMap;
 
-use lysis::execute::IrSink;
-use lysis::intern::{InstructionKind, NodeId, Visibility, WitnessCallBody};
-use lysis::InterningSink;
+use ir_core::intern::InterningSink;
+use ir_core::intern::IrSink;
+use ir_core::intern::{InstructionKind, NodeId, Visibility, WitnessCallBody};
 use memory::field::Bn254Fr;
 use memory::FieldElement;
 
-use ir_forge::instantiate::LysisSinkBundle;
-use ir_forge::lysis_materialize::materialize_interning_sink;
+use ir_core::intern::materialize_interning_sink;
+use ir_forge::instantiate::SinkBundle;
 
 use crate::passes::optimize;
 use crate::types::IrProgram;
@@ -25,8 +25,8 @@ fn fe(n: u64) -> Fe {
     Fe::from_u64(n)
 }
 
-fn bundle(sink: InterningSink<F>) -> LysisSinkBundle<F> {
-    LysisSinkBundle {
+fn bundle(sink: InterningSink<F>) -> SinkBundle<F> {
+    SinkBundle {
         sink,
         next_var: 0,
         var_names: HashMap::new(),

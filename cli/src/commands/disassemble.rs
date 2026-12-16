@@ -65,7 +65,7 @@ fn disassemble_circuit(
             ),
             Err(e) => {
                 let rendered = match &e {
-                    ir_forge::LysisInstantiateError::Instantiate(inner) => {
+                    ir_forge::InstantiateError::Instantiate(inner) => {
                         super::render_diagnostic(&inner.to_diagnostic(), source, error_format)
                     }
                     other => other.to_string(),
@@ -102,7 +102,7 @@ fn lower_circuit_decls(
     ast: &Program,
 ) -> Vec<(
     String,
-    std::result::Result<LoweredCircuit, ir_forge::LysisInstantiateError>,
+    std::result::Result<LoweredCircuit, ir_forge::InstantiateError>,
 )> {
     let decls: Vec<(&str, std::ops::Range<usize>)> = ast
         .stmts
@@ -155,7 +155,7 @@ fn blank_ranges(source: &str, ranges: impl Iterator<Item = std::ops::Range<usize
 fn lower_single_circuit(
     path: &str,
     source: &str,
-) -> std::result::Result<LoweredCircuit, ir_forge::LysisInstantiateError> {
+) -> std::result::Result<LoweredCircuit, ir_forge::InstantiateError> {
     let prove_ir = ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(
         source,
         Some(std::path::Path::new(path)),

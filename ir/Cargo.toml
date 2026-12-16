@@ -15,7 +15,6 @@ memory = { path = "../memory" }
 constraints = { path = "../constraints" }
 diagnostics = { path = "../diagnostics" }
 artik = { path = "../artik" }
-lysis = { path = "../lysis" }
 ir-core = { path = "../ir-core" }
 ir-forge = { path = "../ir-forge" }
 smallvec = "1"

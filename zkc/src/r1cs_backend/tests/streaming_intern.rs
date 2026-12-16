@@ -430,7 +430,7 @@ fn compile_instructions_streaming_resolves_operands_across_batches() {
     // Pin: `compile_instructions_streaming` does NOT clear the
     // per-program operand-lookup caches between calls, so an
     // operand defined in an earlier batch remains resolvable in a
-    // later batch. The chunk-draining lysis-to-R1CS bridge relies
+    // later batch. A chunked interner-to-R1CS bridge relies
     // on this: a `Mul` (or any operand-taking instruction) sealed
     // into chunk N may reference an SsaVar first emitted in chunk
     // M<N when the interner's dedup tiers return a cross-chunk

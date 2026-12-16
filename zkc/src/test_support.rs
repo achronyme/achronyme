@@ -19,8 +19,7 @@
 //!    hash + `FrozenBaseline` snapshot used by the cross-path
 //!    baseline tests. The `canonicalize_constraint` / `lc_to_terms` /
 //!    `constraint_multiset` / `extract_public_inputs` primitives are
-//!    shared with `lysis_oracle::compare` so both consumers see the
-//!    same canonicalization logic.
+//!    the canonicalization layer under it.
 
 use std::collections::HashMap;
 
@@ -147,7 +146,7 @@ pub fn apply_substitutions(compiler: &R1CSCompiler, witness: &[FieldElement]) ->
 }
 
 // ============================================================================
-// Canonicalization primitives (shared with lysis_oracle::compare)
+// Canonicalization primitives
 // ============================================================================
 
 /// Canonical positional key for a single `A * B = C` constraint.

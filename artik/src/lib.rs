@@ -63,8 +63,8 @@ pub use ir::{ElemT, Instr, IntBinOp, IntW, OpTag, Reg, RegType};
 pub use memo::{execute_into, ArtikMemo};
 pub use program::{FieldConstEntry, Program, Subprogram};
 
-/// Disambiguating aliases. `Program` and `ProgramBuilder` collide
-/// with `lysis::Program` / `lysis::ProgramBuilder` when both crates
-/// are imported into the same scope. Prefer these names in new code.
+/// Disambiguating aliases for scopes where the bare `Program` /
+/// `ProgramBuilder` names would be ambiguous. Prefer these names in
+/// new code.
 pub type ArtikProgram = Program;
 pub type ArtikProgramBuilder = ProgramBuilder;

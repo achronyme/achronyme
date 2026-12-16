@@ -1,6 +1,6 @@
 [package]
 name = "zkc"
-description = "ZK constraint compiler: lowers SSA IR to R1CS / Plonkish constraint systems, manages witness generation, and dispatches the Lysis-vs-classic oracle. Sits between `ir`/`ir-forge` (frontend SSA) and `proving` (snark proofs)."
+description = "ZK constraint compiler: lowers SSA IR to R1CS / Plonkish constraint systems and manages witness generation. Sits between `ir`/`ir-forge` (frontend SSA) and `proving` (snark proofs)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

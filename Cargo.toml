@@ -16,8 +16,6 @@ members = [
     "circom",
     "resolve",
     "artik",
-    "lysis",
-    "lysis-types",
     "ir-core",
     "ir-forge",
     "zkc",

@@ -1,0 +1,4 @@
+Input { result: SsaVar(0), name: "x", visibility: Witness }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(1), SsaVar(2)], operand: SsaVar(0), num_bits: 2 }
+Add { result: SsaVar(3), lhs: SsaVar(0), rhs: SsaVar(1) }
+AssertEq { result: SsaVar(4), lhs: SsaVar(3), rhs: SsaVar(0), message: None }

@@ -1,16 +1,15 @@
 //! Public entry points for ProveIR instantiation.
 //!
-//! One pipeline, two canonical entry points:
+//! One pipeline, two canonical entry points, both a single walk that
+//! interns directly (see [`direct_sink`]): Plain emissions go straight
+//! to the interner, and symbolic loops (with their dynamic shifts /
+//! indexed reads and effects) are buffered and replayed per iteration.
 //!
 //! **Streaming** — [`ProveIR::instantiate_sink`] returns a
-//! [`LysisSinkBundle<F>`]: the populated interning sink, ready for
+//! [`SinkBundle<F>`]: the populated interning sink, ready for
 //! `ir::passes::fused::optimize_lean_sink{,_streaming}` and the R1CS
 //! backend, without ever materializing a `Vec<Instruction<F>>`. The
-//! walk interns directly in a single pass (see [`direct_sink`]):
-//! Plain emissions go straight to the interner, and symbolic loops
-//! (with their dynamic shifts / indexed reads and effects) are
-//! buffered and replayed per iteration. The bundle carries no name /
-//! span metadata.
+//! bundle carries no name / span metadata.
 //!
 //! **Materialized** — [`ProveIR::instantiate`] returns a flat
 //! [`IrProgram<F>`] with `var_names` / `input_spans` preserved, for
@@ -29,16 +28,13 @@
 
 mod bundles;
 mod direct_core;
-#[cfg(test)]
-mod direct_plain;
 mod direct_sink;
 mod direct_symbolic;
 mod errors;
-mod lowering;
-#[cfg(debug_assertions)]
-mod profile;
 mod walk;
 
+#[cfg(test)]
+mod golden;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -50,19 +46,13 @@ use std::collections::{HashMap, HashSet};
 
 use memory::{FieldBackend, FieldElement};
 
-use super::ExtendedSink;
-use crate::error::ProveIrError;
-use crate::extended::ExtendedInstruction;
-use crate::extended_program::ExtendedIrProgram;
 use crate::types::ProveIR;
 use ir_core::IrProgram;
 
-pub use bundles::LysisSinkBundle;
-pub use errors::LysisInstantiateError;
+pub use bundles::SinkBundle;
+pub use errors::{DirectLowerError, InstantiateError};
 
 use direct_sink::instantiate_direct_sink;
-use lowering::lower_extended_through_lysis;
-use walk::{assemble_extended, run_walk};
 
 /// `Some(empty)` and `None` select the same walk: no public-output
 /// projection.
@@ -71,25 +61,29 @@ fn normalize_outputs(output_names: Option<&HashSet<String>>) -> Option<&HashSet<
 }
 
 impl ProveIR {
-    /// Run the instantiate walk into an [`ExtendedSink`] and assemble
-    /// the [`ExtendedIrProgram<F>`] the Lysis lifter consumes.
-    /// Compile-time-known loops emit a single
-    /// `ExtendedInstruction::LoopUnroll` carrying the body once with
-    /// `iter_var` bound symbolically; the Walker replays the body
-    /// per-iteration.
+    /// Run the instantiate walk into an `ExtendedSink` and assemble
+    /// the rolled [`ExtendedIrProgram<F>`]: compile-time-known loops
+    /// appear as a single `ExtendedInstruction::LoopUnroll` carrying
+    /// the body once with `iter_var` bound symbolically. Test-support
+    /// window onto the walk's pre-interner shape (and its `var_types`);
+    /// production entry points intern directly.
     ///
     /// `lean == true` skips the name / input-span side-channels (the
     /// returned program's metadata maps are empty); type propagation
     /// still works during emission because the lean sink keeps a dense
-    /// transient type table behind `set_type` / `get_type` and drops it
-    /// at the boundary. The streaming path uses it so three multi-
-    /// million-entry maps that would only be freed are never built.
+    /// transient type table behind `set_type` / `get_type`.
+    ///
+    /// [`ExtendedIrProgram<F>`]: crate::extended_program::ExtendedIrProgram
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn instantiate_extended_inner<F: FieldBackend>(
         &self,
         captures: &HashMap<String, FieldElement<F>>,
         output_names: Option<&HashSet<String>>,
         lean: bool,
-    ) -> Result<ExtendedIrProgram<F>, ProveIrError> {
+    ) -> Result<crate::extended_program::ExtendedIrProgram<F>, crate::error::ProveIrError> {
+        use super::ExtendedSink;
+        use crate::extended::ExtendedInstruction;
+
         let mut body: Vec<ExtendedInstruction<F>> = Vec::new();
         let mut metadata = IrProgram::<F>::new();
         let sink = if lean {
@@ -97,31 +91,30 @@ impl ProveIR {
         } else {
             ExtendedSink::new(&mut body, &mut metadata)
         };
-        run_walk(
+        walk::run_walk(
             self,
             captures,
             Box::new(sink),
             normalize_outputs(output_names),
+            false,
         )?;
-        Ok(assemble_extended(body, metadata))
+        Ok(walk::assemble_extended(body, metadata))
     }
 
     /// **Streaming entry point.** Instantiate this template into a
-    /// populated [`LysisSinkBundle<F>`] without materializing an
+    /// populated [`SinkBundle<F>`] without materializing an
     /// `IrProgram`.
     ///
-    /// The walk interns directly, skipping the extended-body Vec and
-    /// the Walker → bytecode → executor cable; symbolic loops are
-    /// replayed per iteration inside the same pass. With
-    /// `slotted == true` the walk emits compact `SlotId(u32)` handles
-    /// backed by a run-coalesced [`ir_core::SlotCatalog`] instead of
-    /// allocating one mangled component-signal `String` per input, and
-    /// `slot_catalog` is `Some` exactly when `slotted` is.
+    /// Symbolic loops are replayed per iteration inside the same pass.
+    /// With `slotted == true` the walk emits compact `SlotId(u32)`
+    /// handles backed by a run-coalesced [`ir_core::SlotCatalog`]
+    /// instead of allocating one mangled component-signal `String` per
+    /// input, and `slot_catalog` is `Some` exactly when `slotted` is.
     ///
     /// The bundle's metadata maps are empty and its `next_var` is the
     /// walk counter — materializing consumers must apply the
     /// `ssa_watermark(..).max(next_var)` reassembly formula
-    /// ([`LysisSinkBundle::into_program`] does).
+    /// ([`SinkBundle::into_program`] does).
     ///
     /// `output_names`: `None` and `Some(empty)` are equivalent.
     pub fn instantiate_sink<F: FieldBackend>(
@@ -129,29 +122,23 @@ impl ProveIR {
         captures: &HashMap<String, FieldElement<F>>,
         output_names: Option<&HashSet<String>>,
         slotted: bool,
-    ) -> Result<LysisSinkBundle<F>, LysisInstantiateError> {
-        let output_names = normalize_outputs(output_names);
-        let (sink, next_var, slot_catalog) =
-            instantiate_direct_sink::<F>(self, captures, output_names, slotted)?;
-        Ok(LysisSinkBundle {
-            sink,
-            next_var,
-            var_names: HashMap::new(),
-            var_types: HashMap::new(),
-            input_spans: HashMap::new(),
-            slot_catalog,
-        })
+    ) -> Result<SinkBundle<F>, InstantiateError> {
+        instantiate_direct_sink::<F>(
+            self,
+            captures,
+            normalize_outputs(output_names),
+            slotted,
+            false,
+        )
     }
 
-    /// **Materialized entry point.** Instantiate this template through
-    /// the `ExtendedInstruction` schema, then lower through Lysis
-    /// (Walker → InterningSink → materialize) to a flat
-    /// [`IrProgram<F>`].
+    /// **Materialized entry point.** Instantiate this template into a
+    /// flat [`IrProgram<F>`].
     ///
     /// `var_names` and `input_spans` are preserved for diagnostics and
-    /// printing; `var_types` is dropped at the Lysis boundary (the
-    /// interner renumbers SSA vars, so pre-interner type tags would be
-    /// stale). The instruction stream is identical to materializing
+    /// printing; `var_types` is never attached (the interner renumbers
+    /// SSA vars, so the walk's type tags would be stale). The
+    /// instruction stream is identical to materializing
     /// [`Self::instantiate_sink`]'s bundle.
     ///
     /// `output_names`: `None` and `Some(empty)` are equivalent.
@@ -159,8 +146,14 @@ impl ProveIR {
         &self,
         captures: &HashMap<String, FieldElement<F>>,
         output_names: Option<&HashSet<String>>,
-    ) -> Result<IrProgram<F>, LysisInstantiateError> {
-        let extended = self.instantiate_extended_inner::<F>(captures, output_names, false)?;
-        lower_extended_through_lysis(extended)
+    ) -> Result<IrProgram<F>, InstantiateError> {
+        Ok(instantiate_direct_sink::<F>(
+            self,
+            captures,
+            normalize_outputs(output_names),
+            false,
+            true,
+        )?
+        .into_program())
     }
 }

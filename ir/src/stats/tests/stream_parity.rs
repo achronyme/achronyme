@@ -11,14 +11,14 @@
 
 use std::collections::HashMap;
 
+use ir_core::intern::InterningSink;
+use ir_core::intern::IrSink;
+use ir_core::intern::{InstructionKind, NodeId, Visibility, WitnessCallBody};
 use ir_core::SlotCatalog;
-use lysis::execute::IrSink;
-use lysis::intern::{InstructionKind, NodeId, Visibility, WitnessCallBody};
-use lysis::InterningSink;
 use memory::{Bn254Fr, FieldElement};
 
-use ir_forge::instantiate::LysisSinkBundle;
-use ir_forge::lysis_materialize::materialize_interning_sink;
+use ir_core::intern::materialize_interning_sink;
+use ir_forge::instantiate::SinkBundle;
 
 use super::super::{CircuitStats, ConstraintCategory};
 use crate::passes::fused::{
@@ -31,8 +31,8 @@ type Sink = InterningSink<F>;
 
 const P: NodeId = NodeId::PLACEHOLDER;
 
-fn bundle(sink: Sink, slot_catalog: Option<SlotCatalog>) -> LysisSinkBundle<F> {
-    LysisSinkBundle {
+fn bundle(sink: Sink, slot_catalog: Option<SlotCatalog>) -> SinkBundle<F> {
+    SinkBundle {
         sink,
         next_var: 0,
         var_names: HashMap::new(),

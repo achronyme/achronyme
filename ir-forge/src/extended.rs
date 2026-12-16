@@ -41,8 +41,7 @@ use ir_core::{Instruction, SsaVar};
 use memory::{Bn254Fr, FieldBackend};
 
 /// Opaque handle for a [`ExtendedInstruction::TemplateBody`]
-/// declaration. `u16` matches the wire-level `template_id` field in
-/// Lysis bytecode opcodes (see `lysis::Opcode::DefineTemplate`).
+/// declaration.
 ///
 /// New ids are handed out by the lifter — ProveIR authors never name
 /// a `TemplateId` directly.
@@ -106,8 +105,8 @@ pub enum ExtendedInstruction<F: FieldBackend = Bn254Fr> {
     },
 
     /// A loop whose body varies by iteration in a way BTA could
-    /// not lift ( `DataDependent`). The bytecode emitter
-    /// writes a `Lysis::Opcode::LoopUnroll` and inlines the body.
+    /// not lift ( `DataDependent`). The direct interning
+    /// path replays the body once per iteration.
     ///
     /// `start` / `end` are compile-time-known bounds (if they
     /// weren't, the classification would be `Parametric` and a

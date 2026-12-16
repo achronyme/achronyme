@@ -52,10 +52,8 @@ base64 = "0.22"
 ir-forge = { path = "../ir-forge", features = ["test-support"] }
 sha2 = "0.10"
 tempfile = "3"
-# `cross_path_prove_baseline` test imports `zkc::lysis_oracle::compare`,
-# which is gated behind `test-support` since Phase 2.B (the oracle has
-# no production callers). Activates the same feature for cli's own
-# integration tests.
+# `cross_path_prove_baseline` uses the frozen-baseline machinery in
+# `zkc::test_support`, gated behind `test-support`.
 zkc = { path = "../zkc", features = ["test-support"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]

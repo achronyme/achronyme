@@ -19,12 +19,8 @@ use ir_core::{Instruction, IrType, SsaVar, Visibility};
 
 impl<'a, F: FieldBackend> Instantiator<'a, F> {
     pub(super) fn push_inst(&mut self, inst: Instruction<F>) -> SsaVar {
-        // Delegates to `ExtendedSink`, which writes
-        // `Vec<ExtendedInstruction::Plain>` for the Lysis Walker to
-        // consume downstream. The current span context is forwarded
-        // so the sink can attach it to the result var's span side-
-        // channel (ExtendedSink writes spans to its metadata
-        // skeleton).
+        // The current span context is forwarded for sinks that keep
+        // a per-instruction span record.
         self.sink.push_inst(inst, self.current_span.as_ref())
     }
 
@@ -63,8 +59,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     /// arms (`Neq`, `Le`, `Ge`) for the `1 - IsX(...)` pattern, and by
     /// `emit_node` for `CircuitNode::Assert`. Centralising the lowering
     /// keeps the `Const(1)` shared via [`emit_const`]'s cache and matches
-    /// the form `ir-forge::lysis_lift::Walker` produces, so the legacy
-    /// and Lysis pipelines stay byte-equivalent in R1CS multiset.
+    /// the desugared form the direct interning core produces.
     pub(super) fn lower_not(&mut self, operand: SsaVar) -> SsaVar {
         let one = self.emit_const(FieldElement::<F>::one());
         let v = self.fresh_var();

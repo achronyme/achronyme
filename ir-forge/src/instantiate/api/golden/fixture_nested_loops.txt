@@ -1,0 +1,18 @@
+@@ next_var=17
+Input { result: SsaVar(0), name: "out", visibility: Public }
+Input { result: SsaVar(1), name: "arr_0", visibility: Witness }
+Input { result: SsaVar(2), name: "arr_1", visibility: Witness }
+Input { result: SsaVar(3), name: "arr_2", visibility: Witness }
+Input { result: SsaVar(4), name: "arr_3", visibility: Witness }
+Const { result: SsaVar(5), value: Field(0) }
+AssertEq { result: SsaVar(6), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(7), value: Field(1) }
+AssertEq { result: SsaVar(8), lhs: SsaVar(2), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(9), value: Field(2) }
+AssertEq { result: SsaVar(10), lhs: SsaVar(3), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(11), value: Field(3) }
+AssertEq { result: SsaVar(12), lhs: SsaVar(4), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(13), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(14), lhs: SsaVar(2), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(15), lhs: SsaVar(3), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(16), lhs: SsaVar(4), rhs: SsaVar(0), message: None }

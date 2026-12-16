@@ -63,7 +63,7 @@ fn audit_type_propagation() {
         None,
     )
     .unwrap();
-    // Pre-Lysis ExtendedIrProgram carries accurate var_types in its own SSA space.
+    // The pre-interner ExtendedIrProgram carries accurate var_types in its own SSA space.
     let ext =
         ir_forge::test_utils::instantiate_extended::<Bn254Fr>(&prove_ir, &HashMap::new(), None)
             .unwrap();
@@ -81,17 +81,23 @@ fn audit_type_propagation() {
                 if ext.var_types.get(result) == Some(&IrType::Bool)
         )
     });
-    assert!(has_field, "Add result should have IrType::Field pre-Lysis");
-    assert!(has_bool, "IsEq result should have IrType::Bool pre-Lysis");
+    assert!(
+        has_field,
+        "Add result should have IrType::Field pre-interner"
+    );
+    assert!(
+        has_bool,
+        "IsEq result should have IrType::Bool pre-interner"
+    );
 
-    // Post-Lysis IrProgram has renumbered SSA vars, so stale pre-Lysis
+    // The interned IrProgram has renumbered SSA vars, so stale pre-interner
     // var_types MUST NOT be attached.
     let ir = prove_ir
         .instantiate::<Bn254Fr>(&HashMap::new(), None)
         .unwrap();
     assert!(
         ir.var_types.is_empty(),
-        "post-Lysis IrProgram must not carry unremapped var_types"
+        "interned IrProgram must not carry unremapped var_types"
     );
 }
 

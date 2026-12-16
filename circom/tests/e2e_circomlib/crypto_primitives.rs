@@ -270,22 +270,15 @@ fn eddsa_verifier_compile() {
     );
 }
 
-/// Lysis register-frame ceiling regression.
+/// Wide-`WitnessCall` instantiate regression.
 ///
 /// `Secp256k1AddUnequal(64, 4)` lifts the circomlib bigint helper
 /// `secp256k1_addunequal_func`, whose `var sum[2][100]` return
-/// flattens to a single `WitnessCall` with 200 outputs. The lysis
-/// walker frame is a `u8` ceiling (255 slots); a `WitnessCall` on the
-/// classic register-output path needs one frame register per output
-/// and is atomic (the split machinery chains templates between
-/// instructions, never within one), so a 200-output inline call
-/// entered from an already-populated frame cannot be split and
-/// overflows. Nesting the helper in an outer fixed-bound loop
-/// reproduces that populated-frame context minimally. The walker must
-/// route a wide-output `WitnessCall` to the heap-output path whenever
-/// its outputs would not fit the current frame; this circuit must
-/// instantiate through lysis without a frame overflow. Cheap
-/// (sub-second) — not `#[ignore]`.
+/// flattens to a single `WitnessCall` with 200 outputs. Nested in an
+/// outer fixed-bound loop, that call once overflowed the retired
+/// bytecode VM's 255-register frame; the direct interning path has no
+/// such ceiling, and this circuit pins that a 200-output call inside
+/// a symbolic loop instantiates. Cheap (sub-second) — not `#[ignore]`.
 #[test]
 fn secp256k1_addunequal_loop_nested_lysis_frame_fit() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -304,13 +297,11 @@ fn secp256k1_addunequal_loop_nested_lysis_frame_fit() {
     let program = result
         .prove_ir
         .instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names))
-        .unwrap_or_else(|e| {
-            panic!("Secp256k1AddUnequalLoopNested lysis instantiation failed: {e}")
-        });
+        .unwrap_or_else(|e| panic!("Secp256k1AddUnequalLoopNested instantiation failed: {e}"));
 
     assert!(
         !program.is_empty(),
-        "lysis program must be non-empty after instantiation"
+        "program must be non-empty after instantiation"
     );
     eprintln!(
         "  Secp256k1AddUnequalLoopNested — {} nodes → {} instructions — INSTANTIATED ✓",

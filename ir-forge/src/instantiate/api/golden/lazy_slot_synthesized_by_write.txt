@@ -1,0 +1,15 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(0) }
+Input { result: SsaVar(2), name: "__lysis_sym_slot_20", visibility: Witness }
+AssertEq { result: SsaVar(3), lhs: SsaVar(2), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(4), lhs: SsaVar(2), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(5), value: Field(1) }
+Input { result: SsaVar(6), name: "__lysis_sym_slot_21", visibility: Witness }
+AssertEq { result: SsaVar(7), lhs: SsaVar(6), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(8), lhs: SsaVar(6), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(9), value: Field(2) }
+Input { result: SsaVar(10), name: "__lysis_sym_slot_22", visibility: Witness }
+AssertEq { result: SsaVar(11), lhs: SsaVar(10), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(12), lhs: SsaVar(10), rhs: SsaVar(0), message: None }
+AssertEq { result: SsaVar(13), lhs: SsaVar(10), rhs: SsaVar(0), message: None }

@@ -72,7 +72,7 @@ fn run_prove_pipeline(
     let mut program = if lean {
         prove_ir
             .instantiate_sink(&fe_captures, Some(&compile_result.output_names), false)
-            .map(ir_forge::LysisSinkBundle::into_program)
+            .map(ir_forge::SinkBundle::into_program)
     } else {
         prove_ir.instantiate(&fe_captures, Some(&compile_result.output_names))
     }

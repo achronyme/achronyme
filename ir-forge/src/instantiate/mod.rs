@@ -14,7 +14,7 @@
 //!
 //! - [`api`] — public entry points `ProveIR::instantiate`
 //!   (materialized `IrProgram`) and `ProveIR::instantiate_sink`
-//!   (streaming `LysisSinkBundle`).
+//!   (streaming `SinkBundle`).
 //! - [`scaffold`] — setup methods (capture validation, input/capture
 //!   declaration, array-size resolution, span-aware emission).
 //! - [`stmts`] — `CircuitNode` walker (`emit_node` / `emit_for` / range
@@ -45,8 +45,10 @@ use ir_core::{IrType, SsaVar};
 
 use crate::types::{CircuitExpr, CircuitNode};
 
-pub use api::{LysisInstantiateError, LysisSinkBundle};
-pub(super) use sink::{ExtendedSink, InstrSink};
+pub use api::{DirectLowerError, InstantiateError, SinkBundle};
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use sink::ExtendedSink;
+pub(super) use sink::InstrSink;
 
 /// Maximum iterations allowed during instantiation (loop unrolling).
 /// The instantiate-time counterpart of the compile-time unroll cap: it
@@ -81,12 +83,10 @@ pub(super) enum InstEnvValue {
 ///
 /// Holds an `&'a mut`-borrowed [`InstrSink`] (boxed `dyn` to keep the
 /// struct non-generic over the concrete sink type) so the emission
-/// walk can target the production [`ExtendedSink`] that produces
-/// `Vec<ExtendedInstruction<F>>` for the Lysis Walker. The
-/// `Box<dyn>` shape is retained even though only one sink remains
-/// today — it keeps the door open for swapping in a fuzz-only sink
-/// or alternate emission target without re-monomorphising
-/// `Instantiator`.
+/// walk can target either the production direct-interning sink
+/// (`api::direct_sink::InterningDirectSink`) or the test-support
+/// `ExtendedSink` that records the rolled `Vec<ExtendedInstruction<F>>`,
+/// without re-monomorphising `Instantiator`.
 /// Active component-call frame for zero-clone `ComponentCall` traversal.
 ///
 /// Replaces eager `mangle_nodes` cloning on `ComponentCall`: walks the

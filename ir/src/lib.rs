@@ -7,8 +7,8 @@ pub mod stats;
 
 pub use ir_core::{Instruction, IrError, IrProgram, IrType, SsaVar, Visibility, WitnessCallBody};
 
-/// Disambiguating alias. `Visibility` collides with `lysis::Visibility`
-/// (node-interning binding) and the parser's AST visibility.
+/// Disambiguating alias. `Visibility` collides with the parser's AST
+/// visibility.
 /// `SignalVisibility` reflects that this enum describes R1CS signal
 /// (public / witness) visibility; prefer it in new code when both
 /// names are in scope.

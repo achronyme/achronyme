@@ -1,38 +1,41 @@
 //! Direct interning of the four symbolic constructs — rolled loops,
-//! symbolic array reads, symbolic indexed effects and symbolic shifts
-//! — without the Walker → bytecode → executor cable.
+//! symbolic array reads, symbolic indexed effects and symbolic shifts.
 //!
 //! [`super::direct_sink::InterningDirectSink`] buffers a symbolic
 //! loop's body as [`DirectOp`]s and hands the outermost loop to
 //! [`DirectInternState::feed_loop_unroll`], which replays the body
-//! once per iteration with `iter_var` bound to a literal — performing
-//! the exact `intern_pure` / `fresh_id` / `emit_effect` sequence the
-//! executor performs for the walker's lowering, so `NodeId`s match.
+//! once per iteration with `iter_var` bound to a literal. The order of
+//! `intern_pure` / `fresh_id` / `emit_effect` calls is load-bearing:
+//! it fixes the `NodeId` numbering of the materialized stream.
 //!
-//! Symbolic indices / shift amounts resolve through a walker-style
-//! `i64` const-prop table that is live **only during a replay**. Vars
+//! Symbolic indices / shift amounts resolve through an `i64`
+//! const-prop table that is live **only during a replay**. Vars
 //! defined before the loop resolve structurally through the interner
 //! (`Const` / `Add` / `Sub` / `Mul` / `Neg` node keys), so an
 //! all-Plain walk never pays for the table.
 
-use lysis::{InstructionKind, InterningSink, IrSink, NodeId, NodeKey};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashSet;
 
+use ir_core::intern::{InstructionKind, InterningSink, IrSink, NodeId, NodeKey};
 use ir_core::{Instruction, SlotId, SsaVar, Visibility};
 
 use crate::extended::{IndexedEffectKind, ShiftDirection};
-use crate::lysis_lift::WalkError;
+
+use super::errors::DirectLowerError;
 
 use super::direct_core::DirectInternState;
 
-/// Walker frame cap and split margin (`lysis_lift::walker`): a loop
-/// body whose estimated register cost reaches the cap is unrolled
-/// per-iteration by the walker instead of emitted as a rolled opcode.
+/// Width cap inherited from the retired bytecode VM's 255-register
+/// frame: a loop body whose estimated cost (`reg_cost_of_op`) reaches
+/// it counts as "too wide". The only remaining observable effect is
+/// *when* `Const(1)` interns around an empty loop (see
+/// [`DirectInternState::feed_loop_unroll`]); it is kept so the
+/// `NodeId` numbering — and every pinned stream — stays bit-identical.
 const FRAME_CAP: u32 = 255;
 const FRAME_MARGIN: u32 = 0;
-/// Walker threshold above which a `WitnessCall`'s outputs go to the
-/// heap and cost no frame registers.
+/// Threshold above which a `WitnessCall`'s outputs contribute no
+/// cost to the width estimate above.
 const MAX_WITNESS_OUTPUTS_INLINE: usize = 200;
 
 /// Interner target of the direct path. Adds a read-only structural
@@ -51,10 +54,6 @@ impl<F: FieldBackend> DirectTarget<F> for InterningSink<F> {
         self.interner().pure_key_of(id)
     }
 }
-
-/// The chunk-draining target only ever sees all-Plain bodies, which
-/// never consult the probe.
-impl<F: FieldBackend> DirectTarget<F> for lysis::ChunkDrainingSink<'_, F> {}
 
 /// One buffered emission inside a symbolic loop body.
 pub(super) enum DirectOp<F: FieldBackend> {
@@ -91,7 +90,7 @@ pub(super) enum DirectOp<F: FieldBackend> {
 }
 
 /// Best-effort `FieldElement → i64`: `Some` only when the canonical
-/// value fits a non-negative `i64`. Same rule as the walker's.
+/// value fits a non-negative `i64`. Deliberately conservative.
 pub(super) fn field_to_i64<F: FieldBackend>(value: &FieldElement<F>) -> Option<i64> {
     let limbs = value.to_canonical();
     if limbs[1] != 0 || limbs[2] != 0 || limbs[3] != 0 {
@@ -233,7 +232,7 @@ impl DirectInternState {
         }
     }
 
-    /// `i64` value of `var` if it is a walker-foldable constant.
+    /// `i64` value of `var` if it is a foldable constant.
     ///
     /// Inside a replay the const table is authoritative for every var
     /// the replayed body defines. Anything else was bound before the
@@ -243,7 +242,7 @@ impl DirectInternState {
         sink: &S,
         var: SsaVar,
     ) -> Option<i64> {
-        if let Some(&v) = self.walker_const.get(&var) {
+        if let Some(&v) = self.replay_const.get(&var) {
             return Some(v);
         }
         if self.replay_defined.contains(&var) {
@@ -316,9 +315,11 @@ impl DirectInternState {
         self.node_const_memo.get(&root).copied().flatten()
     }
 
-    /// Replay-only mirror of the walker's const-prop on Plain
+    /// Replay-only const-prop on Plain
     /// instructions: `Const` and checked `Add` / `Sub` / `Mul` / `Neg`
     /// over known constants. Any other definition clears the entry.
+    #[cold]
+    #[inline(never)]
     pub(super) fn track_const<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &S,
@@ -336,14 +337,14 @@ impl DirectInternState {
         };
         match value {
             Some(v) => {
-                self.walker_const.insert(inst.result_var(), v);
+                self.replay_const.insert(inst.result_var(), v);
             }
             None => {
-                self.walker_const.remove(&inst.result_var());
+                self.replay_const.remove(&inst.result_var());
             }
         }
         for extra in inst.extra_result_vars() {
-            self.walker_const.remove(extra);
+            self.replay_const.remove(extra);
         }
     }
 
@@ -361,7 +362,7 @@ impl DirectInternState {
 
     fn forget_const(&mut self, var: SsaVar) {
         if self.replay_depth > 0 {
-            self.walker_const.remove(&var);
+            self.replay_const.remove(&var);
         }
     }
 
@@ -417,7 +418,7 @@ impl DirectInternState {
     /// between iterations — except lazily synthesized
     /// `__lysis_sym_slot_*` wires, which are not body-defined and stay
     /// bound for the rest of the walk. After the loop the bindings of
-    /// the final iteration remain visible, as on the cable.
+    /// the final iteration remain visible.
     pub(super) fn feed_loop_unroll<F: FieldBackend, S: DirectTarget<F>>(
         &mut self,
         sink: &mut S,
@@ -430,14 +431,13 @@ impl DirectInternState {
             return;
         }
         if start < 0 || end < 0 {
-            self.error = Some(WalkError::NegativeLoopBound { start, end });
+            self.error = Some(DirectLowerError::NegativeLoopBound { start, end });
             return;
         }
         let empty = start >= end;
-        // The walker eagerizes `one` ahead of a *rolled* loop opcode
-        // even when the range is empty; its per-iteration unroll
-        // (symbolic or too-wide bodies) returns on an empty range
-        // first. Mirror both so `Const(1)` interns at the same point.
+        // Pinned interning order: `one` is interned ahead of a loop
+        // even when its range is empty, unless the body is symbolic or
+        // too wide — those return on an empty range first.
         if empty && (body_has_symbolic_op(body) || body_too_wide_for_rolled(body)) {
             return;
         }
@@ -458,7 +458,7 @@ impl DirectInternState {
         let saved_consts: Vec<(SsaVar, i64)> = defined
             .iter()
             .filter(|v| **v != iter_var)
-            .filter_map(|v| self.walker_const.get(v).map(|c| (*v, *c)))
+            .filter_map(|v| self.replay_const.get(v).map(|c| (*v, *c)))
             .collect();
 
         if self.replay_depth == 0 {
@@ -469,12 +469,12 @@ impl DirectInternState {
         'iterations: for i in start..end {
             for (var, prior) in defined.iter().zip(&saved_bindings) {
                 self.set_binding(*var, *prior);
-                self.walker_const.remove(var);
+                self.replay_const.remove(var);
             }
             for (var, value) in &saved_consts {
-                self.walker_const.insert(*var, *value);
+                self.replay_const.insert(*var, *value);
             }
-            self.walker_const.insert(iter_var, i);
+            self.replay_const.insert(iter_var, i);
             let id = sink.intern_pure(InstructionKind::Const {
                 result: NodeId::PLACEHOLDER,
                 value: FieldElement::<F>::from_u64(i as u64),
@@ -489,12 +489,12 @@ impl DirectInternState {
             }
         }
 
-        self.walker_const.remove(&iter_var);
+        self.replay_const.remove(&iter_var);
         self.replay_depth -= 1;
         if self.replay_depth == 0 {
             // Later reads of this loop's vars resolve structurally, so
             // the table carries nothing past the outermost loop.
-            self.walker_const = Default::default();
+            self.replay_const = Default::default();
             self.replay_defined = Default::default();
         }
     }
@@ -515,7 +515,7 @@ impl DirectInternState {
         sink.emit_effect(InstructionKind::Input {
             result: id,
             name: format!("__lysis_sym_slot_{}", slot_var.0),
-            visibility: lysis::Visibility::Witness,
+            visibility: Visibility::Witness,
         });
         self.bind(slot_var, id);
         id
@@ -532,11 +532,11 @@ impl DirectInternState {
             return;
         }
         let Some(idx) = self.const_of(sink, index_var) else {
-            self.error = Some(WalkError::SymbolicArrayReadNotEmittable);
+            self.error = Some(DirectLowerError::SymbolicArrayReadNotEmittable);
             return;
         };
         if idx < 0 || (idx as usize) >= array_slots.len() {
-            self.error = Some(WalkError::SymbolicArrayReadIndexOutOfRange {
+            self.error = Some(DirectLowerError::SymbolicArrayReadIndexOutOfRange {
                 idx,
                 len: array_slots.len(),
             });
@@ -559,11 +559,11 @@ impl DirectInternState {
             return;
         }
         let Some(idx) = self.const_of(sink, index_var) else {
-            self.error = Some(WalkError::SymbolicIndexedEffectNotEmittable);
+            self.error = Some(DirectLowerError::SymbolicIndexedEffectNotEmittable);
             return;
         };
         if idx < 0 || (idx as usize) >= array_slots.len() {
-            self.error = Some(WalkError::SymbolicIndexedEffectIndexOutOfRange {
+            self.error = Some(DirectLowerError::SymbolicIndexedEffectIndexOutOfRange {
                 idx,
                 len: array_slots.len(),
             });
@@ -573,7 +573,7 @@ impl DirectInternState {
         match kind {
             IndexedEffectKind::Let => {
                 let Some(value) = value_var else {
-                    self.error = Some(WalkError::SymbolicIndexedEffectMissingValue);
+                    self.error = Some(DirectLowerError::SymbolicIndexedEffectMissingValue);
                     return;
                 };
                 let Some(value_id) = self.resolve(value) else {
@@ -606,11 +606,11 @@ impl DirectInternState {
             return;
         }
         let Some(shift_signed) = self.const_of(sink, shift_var) else {
-            self.error = Some(WalkError::SymbolicShiftNotEmittable);
+            self.error = Some(DirectLowerError::SymbolicShiftNotEmittable);
             return;
         };
         if shift_signed < 0 {
-            self.error = Some(WalkError::SymbolicShiftNegativeAmount {
+            self.error = Some(DirectLowerError::SymbolicShiftNegativeAmount {
                 shift: shift_signed,
             });
             return;

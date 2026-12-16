@@ -3,30 +3,40 @@
 //! and the symbolic replay in [`super::direct_symbolic`]; this module
 //! owns the walk-facing surface: the sink that feeds top-level
 //! emissions straight into the interner and buffers symbolic loop
-//! bodies for replay, and the entry `ProveIR::instantiate_sink` calls.
+//! bodies for replay, and the entry both `ProveIR::instantiate` and
+//! `ProveIR::instantiate_sink` call.
 
 use std::collections::{HashMap, HashSet};
 
 use diagnostics::SpanRange;
-use lysis::InterningSink;
 use memory::{FieldBackend, FieldElement};
 
+use ir_core::intern::InterningSink;
 use ir_core::{Instruction, IrType, SlotCatalog, SlotId, SsaVar, Visibility};
 
 use crate::extended::{IndexedEffectKind, ShiftDirection};
-use crate::lysis_roundtrip::RoundTripError;
 use crate::types::ProveIR;
 
 use super::super::InstrSink;
+use super::bundles::SinkBundle;
 use super::direct_core::DirectInternState;
 use super::direct_symbolic::DirectOp;
-use super::errors::LysisInstantiateError;
-use super::walk::run_walk_with_catalog;
+use super::errors::InstantiateError;
+use super::walk::run_walk;
+
+/// Source-name / input-span side channels of a walk. Keyed by the
+/// walk's own SSA numbering (the interner renumbers the instruction
+/// stream, so entries are advisory — consumers treat a missing key
+/// gracefully).
+#[derive(Default)]
+pub(super) struct DirectMetadata {
+    pub(super) var_names: HashMap<SsaVar, String>,
+    pub(super) input_spans: HashMap<String, SpanRange>,
+}
 
 /// [`InstrSink`] that feeds the instantiate walk straight into an
-/// interner. Borrows entry-owned state (the `ExtendedSink` pattern)
-/// so the entry function inspects the error after `run_walk` consumed
-/// the box.
+/// interner. Borrows entry-owned state so the entry function inspects
+/// the error after the walk consumed the box.
 pub(super) struct InterningDirectSink<'a, F: FieldBackend> {
     state: &'a mut DirectInternState,
     interner: &'a mut InterningSink<F>,
@@ -34,11 +44,15 @@ pub(super) struct InterningDirectSink<'a, F: FieldBackend> {
     /// One buffer per open symbolic loop, innermost last. Empty on the
     /// top-level walk, where every emission interns immediately.
     loop_frames: Vec<Vec<DirectOp<F>>>,
-    /// Dense transient type table — same lean behavior as
-    /// `ExtendedSink::new_lean`, so the ternary type-propagation in
-    /// the emitters reads identical answers and the walk emits the
-    /// identical instruction stream.
+    /// Dense transient type table: the ternary type-propagation in
+    /// the emitters reads it back during the walk. Never leaves the
+    /// sink — the interner renumbers SSA vars, so the tags would be
+    /// stale on the output.
     lean_types: Vec<Option<IrType>>,
+    /// `Some` on the materialized path (`ProveIR::instantiate`), where
+    /// `set_name` / `set_input_span` are recorded; `None` on the
+    /// streaming path, where they are no-ops and nothing is allocated.
+    metadata: Option<&'a mut DirectMetadata>,
 }
 
 impl<'a, F: FieldBackend> InterningDirectSink<'a, F> {
@@ -46,6 +60,7 @@ impl<'a, F: FieldBackend> InterningDirectSink<'a, F> {
         state: &'a mut DirectInternState,
         interner: &'a mut InterningSink<F>,
         next_var: &'a mut u64,
+        metadata: Option<&'a mut DirectMetadata>,
     ) -> Self {
         Self {
             state,
@@ -53,6 +68,7 @@ impl<'a, F: FieldBackend> InterningDirectSink<'a, F> {
             next_var,
             loop_frames: Vec::new(),
             lean_types: Vec::new(),
+            metadata,
         }
     }
 }
@@ -87,10 +103,14 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
         result
     }
 
-    fn set_name(&mut self, _var: SsaVar, _name: String) {}
+    fn set_name(&mut self, var: SsaVar, name: String) {
+        if let Some(metadata) = self.metadata.as_deref_mut() {
+            metadata.var_names.insert(var, name);
+        }
+    }
 
     fn keeps_metadata(&self) -> bool {
-        false
+        self.metadata.is_some()
     }
 
     fn set_type(&mut self, var: SsaVar, ty: IrType) {
@@ -105,7 +125,11 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
         self.lean_types.get(var.0 as usize).copied().flatten()
     }
 
-    fn set_input_span(&mut self, _name: String, _span: SpanRange) {}
+    fn set_input_span(&mut self, name: String, span: SpanRange) {
+        if let Some(metadata) = self.metadata.as_deref_mut() {
+            metadata.input_spans.insert(name, span);
+        }
+    }
 
     fn next_var(&self) -> u64 {
         *self.next_var
@@ -215,31 +239,38 @@ impl<'a, F: FieldBackend> InstrSink<F> for InterningDirectSink<'a, F> {
 }
 
 /// Run the instantiate walk straight into an eager interner and hand
-/// back the still-populated sink plus the walk's SSA counter. Symbolic
-/// loops are buffered and replayed per iteration, so the walk always
-/// completes in a single pass.
+/// back the still-populated sink bundled with the walk's SSA counter.
+/// Symbolic loops are buffered and replayed per iteration, so the walk
+/// always completes in a single pass.
 ///
 /// With `use_slot_catalog == true` the walk allocates compact
 /// `SlotId(u32)` handles in a run-coalesced [`SlotCatalog`] instead of
 /// formatting one mangled component `String` per input, and the
-/// catalog is returned as the third tuple element (`None` otherwise).
+/// bundle's `slot_catalog` is `Some` (`None` otherwise).
 ///
-/// The returned counter is the *walk* watermark, not the final
-/// `next_var`: consumers that materialize must still take
-/// `ssa_watermark(instructions).max(counter)`, exactly like the
-/// extended cable's reassembly does with its bundle counter.
+/// With `keep_metadata == true` the bundle's `var_names` /
+/// `input_spans` are populated from the walk; otherwise they are empty
+/// and never allocated. `var_types` is always empty.
+///
+/// The bundle's `next_var` is the *walk* watermark, not the final one:
+/// consumers that materialize must still take
+/// `ssa_watermark(instructions).max(next_var)`
+/// ([`SinkBundle::into_program`] does).
 pub(super) fn instantiate_direct_sink<F: FieldBackend>(
     prove_ir: &ProveIR,
     captures: &HashMap<String, FieldElement<F>>,
     output_names: Option<&HashSet<String>>,
     use_slot_catalog: bool,
-) -> Result<DirectSinkOutput<F>, LysisInstantiateError> {
+    keep_metadata: bool,
+) -> Result<SinkBundle<F>, InstantiateError> {
     let mut interner = InterningSink::<F>::without_span_tracking();
     let mut state = DirectInternState::new();
     let mut next_var = 0u64;
-    let catalog = {
-        let sink = InterningDirectSink::new(&mut state, &mut interner, &mut next_var);
-        run_walk_with_catalog::<F>(
+    let mut metadata = keep_metadata.then(DirectMetadata::default);
+    let slot_catalog: Option<SlotCatalog> = {
+        let sink =
+            InterningDirectSink::new(&mut state, &mut interner, &mut next_var, metadata.as_mut());
+        run_walk::<F>(
             prove_ir,
             captures,
             Box::new(sink),
@@ -248,15 +279,23 @@ pub(super) fn instantiate_direct_sink<F: FieldBackend>(
         )?
     };
     if let Some(err) = state.take_error() {
-        return Err(LysisInstantiateError::from(RoundTripError::Walk(err)));
+        return Err(InstantiateError::from(err));
     }
     debug_assert_eq!(
-        catalog.is_some(),
+        slot_catalog.is_some(),
         use_slot_catalog,
         "the walk returns a SlotCatalog exactly when one was requested"
     );
-    Ok((interner, next_var, catalog))
+    let DirectMetadata {
+        var_names,
+        input_spans,
+    } = metadata.unwrap_or_default();
+    Ok(SinkBundle {
+        sink: interner,
+        next_var,
+        var_names,
+        var_types: HashMap::new(),
+        input_spans,
+        slot_catalog,
+    })
 }
-
-/// `(sink, walk counter, slot catalog)` — see [`instantiate_direct_sink`].
-pub(super) type DirectSinkOutput<F> = (InterningSink<F>, u64, Option<SlotCatalog>);

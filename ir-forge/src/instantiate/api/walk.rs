@@ -4,30 +4,25 @@ use std::collections::{HashMap, HashSet};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use ir_core::{IrProgram, SsaVar, Visibility};
+#[cfg(any(test, feature = "test-support"))]
+use ir_core::IrProgram;
+use ir_core::{SsaVar, Visibility};
 
 use super::super::{InstEnvValue, Instantiator, InstrSink};
 use crate::error::ProveIrError;
+#[cfg(any(test, feature = "test-support"))]
 use crate::extended::ExtendedInstruction;
+#[cfg(any(test, feature = "test-support"))]
 use crate::extended_program::ExtendedIrProgram;
 use crate::types::ProveIR;
 
-/// Shared body of all four entry points. Builds an `Instantiator`
+/// Shared body of every entry point. Builds an `Instantiator`
 /// holding the caller-provided `sink`, runs validate + declare +
-/// emit, and lets the sink drop at scope end so the caller's
-/// borrowed program (or body+metadata pair) is once again
-/// exclusively borrowed for assembly into the return value.
+/// emit, and lets the sink drop at scope end so the caller's borrowed
+/// state is once again exclusively borrowed for assembly into the
+/// return value. Returns the walk's [`ir_core::SlotCatalog`] when
+/// `use_slot_catalog` is set.
 pub(super) fn run_walk<'a, F: FieldBackend>(
-    prove_ir: &'a ProveIR,
-    captures: &HashMap<String, FieldElement<F>>,
-    sink: Box<dyn InstrSink<F> + 'a>,
-    output_names: Option<&HashSet<String>>,
-) -> Result<(), ProveIrError> {
-    let _ = run_walk_with_catalog(prove_ir, captures, sink, output_names, false)?;
-    Ok(())
-}
-
-pub(super) fn run_walk_with_catalog<'a, F: FieldBackend>(
     prove_ir: &'a ProveIR,
     captures: &HashMap<String, FieldElement<F>>,
     sink: Box<dyn InstrSink<F> + 'a>,
@@ -130,17 +125,15 @@ pub(super) fn run_walk_with_catalog<'a, F: FieldBackend>(
 
     // 5. Emit all body nodes
     for node in &prove_ir.body {
-        if inst.sink.is_poisoned() {
-            break;
-        }
         inst.emit_node(node)?;
     }
 
     // `inst` (and the sink it owns) drops here, releasing the
-    // borrow on the caller's program / body+metadata.
+    // borrow on the caller's state.
     Ok(inst.slot_catalog)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 /// Assemble the `ExtendedSink`'s output (a body Vec + a metadata
 /// IrProgram skeleton) into a single [`ExtendedIrProgram<F>`].
 pub(super) fn assemble_extended<F: FieldBackend>(

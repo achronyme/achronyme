@@ -1,0 +1,13 @@
+@@ next_var=1000
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Const { result: SsaVar(1), value: Field(2) }
+Mul { result: SsaVar(2), lhs: SsaVar(0), rhs: SsaVar(1) }
+Add { result: SsaVar(3), lhs: SsaVar(2), rhs: SsaVar(0) }
+Const { result: SsaVar(4), value: Field(3) }
+Mul { result: SsaVar(5), lhs: SsaVar(0), rhs: SsaVar(4) }
+Add { result: SsaVar(6), lhs: SsaVar(5), rhs: SsaVar(0) }
+Const { result: SsaVar(7), value: Field(4) }
+Mul { result: SsaVar(8), lhs: SsaVar(0), rhs: SsaVar(7) }
+Add { result: SsaVar(9), lhs: SsaVar(8), rhs: SsaVar(0) }
+Add { result: SsaVar(10), lhs: SsaVar(9), rhs: SsaVar(0) }
+AssertEq { result: SsaVar(11), lhs: SsaVar(10), rhs: SsaVar(0), message: None }

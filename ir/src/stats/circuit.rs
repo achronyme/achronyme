@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use ir_forge::lysis_bridge::ssa_var_from_node_id;
-use lysis::intern::{EmissionEventRef, NodeKey, SideEffect};
+use ir_core::intern::ssa_var_from_node_id;
+use ir_core::intern::{EmissionEventRef, NodeKey, SideEffect};
 use memory::FieldBackend;
 
 use super::costs::is_lt_cost;
@@ -225,10 +225,7 @@ impl StatOp {
     /// `SideEffect -> Instruction` bridge.
     fn from_side_effect(effect: &SideEffect) -> Self {
         let v = ssa_var_from_node_id;
-        let vis = |visibility: &lysis::intern::Visibility| match visibility {
-            lysis::intern::Visibility::Public => Visibility::Public,
-            lysis::intern::Visibility::Witness => Visibility::Witness,
-        };
+        let vis = |visibility: &Visibility| *visibility;
         match effect {
             SideEffect::Input { visibility, .. } | SideEffect::InputSlot { visibility, .. } => {
                 Self::Input(vis(visibility))

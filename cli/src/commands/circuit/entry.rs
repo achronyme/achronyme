@@ -209,9 +209,9 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
         anyhow::anyhow!("{rendered}")
     };
 
-    let render_lysis_instantiate_error = |e: ir_forge::LysisInstantiateError| -> anyhow::Error {
+    let render_instantiate_error = |e: ir_forge::InstantiateError| -> anyhow::Error {
         match e {
-            ir_forge::LysisInstantiateError::Instantiate(inner) => render_prove_ir_error(inner),
+            ir_forge::InstantiateError::Instantiate(inner) => render_prove_ir_error(inner),
             other => anyhow::anyhow!("{other}"),
         }
     };
@@ -248,7 +248,7 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
         if streaming_r1cs {
             let bundle = prove_ir
                 .instantiate_sink::<F>(&no_captures, None, true)
-                .map_err(render_lysis_instantiate_error)?;
+                .map_err(render_instantiate_error)?;
             let outcome = ir::passes::fused::optimize_lean_sink_streaming(bundle);
             (
                 None,
@@ -260,7 +260,7 @@ fn circuit_command_inner<F: FieldBackend + PoseidonParamsProvider + Bn254Ops + G
         } else {
             let program = prove_ir
                 .instantiate(&no_captures, None)
-                .map_err(render_lysis_instantiate_error)?;
+                .map_err(render_instantiate_error)?;
             (Some(program), None, None, None, None)
         };
 

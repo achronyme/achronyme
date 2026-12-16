@@ -75,7 +75,7 @@ fn audit_instantiate_rejects_huge_capture_loop() {
     assert!(
         matches!(
             err,
-            ir_forge::LysisInstantiateError::Instantiate(ProveIrError::RangeTooLarge { .. })
+            ir_forge::InstantiateError::Instantiate(ProveIrError::RangeTooLarge { .. })
         ),
         "expected RangeTooLarge, got: {err}"
     );

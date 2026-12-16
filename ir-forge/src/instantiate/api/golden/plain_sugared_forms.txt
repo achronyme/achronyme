@@ -1,0 +1,22 @@
+Input { result: SsaVar(0), name: "a", visibility: Witness }
+Input { result: SsaVar(1), name: "b", visibility: Witness }
+RangeCheck { result: SsaVar(2), operand: SsaVar(0), bits: 1 }
+RangeCheck { result: SsaVar(3), operand: SsaVar(1), bits: 1 }
+Mul { result: SsaVar(4), lhs: SsaVar(0), rhs: SsaVar(1) }
+RangeCheck { result: SsaVar(5), operand: SsaVar(0), bits: 1 }
+RangeCheck { result: SsaVar(6), operand: SsaVar(1), bits: 1 }
+Add { result: SsaVar(7), lhs: SsaVar(0), rhs: SsaVar(1) }
+Sub { result: SsaVar(8), lhs: SsaVar(7), rhs: SsaVar(4) }
+Const { result: SsaVar(9), value: Field(1) }
+RangeCheck { result: SsaVar(10), operand: SsaVar(0), bits: 1 }
+Sub { result: SsaVar(11), lhs: SsaVar(9), rhs: SsaVar(0) }
+IsEq { result: SsaVar(12), lhs: SsaVar(0), rhs: SsaVar(1) }
+Sub { result: SsaVar(13), lhs: SsaVar(9), rhs: SsaVar(12) }
+IsLt { result: SsaVar(14), lhs: SsaVar(1), rhs: SsaVar(0) }
+Sub { result: SsaVar(15), lhs: SsaVar(9), rhs: SsaVar(14) }
+IsLtBounded { result: SsaVar(16), lhs: SsaVar(1), rhs: SsaVar(0), bitwidth: 16 }
+Sub { result: SsaVar(17), lhs: SsaVar(9), rhs: SsaVar(16) }
+RangeCheck { result: SsaVar(18), operand: SsaVar(0), bits: 16 }
+Decompose { result: SsaVar(0), bit_results: [SsaVar(19), SsaVar(20), SsaVar(21), SsaVar(22)], operand: SsaVar(0), num_bits: 4 }
+AssertEq { result: SsaVar(23), lhs: SsaVar(4), rhs: SsaVar(9), message: None }
+AssertEq { result: SsaVar(24), lhs: SsaVar(0), rhs: SsaVar(1), message: None }

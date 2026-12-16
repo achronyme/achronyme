@@ -1,4 +1,4 @@
-//! Fused optimizer over an eager lysis interner.
+//! Fused optimizer over an eager `ir_core::intern` interner.
 //!
 //! The lean prove path used to materialize the interner into a
 //! `Vec<Instruction<F>>` and then run [`crate::passes::optimize`]
@@ -34,12 +34,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use diagnostics::SpanRange;
-use ir_forge::instantiate::LysisSinkBundle;
-use ir_forge::lysis_bridge::{instruction_from_kind_owned, ssa_var_from_node_id};
-use ir_forge::lysis_materialize::materialize_interner_with_catalog;
-use lysis::intern::{
+use ir_core::intern::materialize_interner_with_catalog;
+use ir_core::intern::{instruction_from_kind_owned, ssa_var_from_node_id};
+use ir_core::intern::{
     EmissionEvent, EmissionEventRef, IntoEmissionEvents, NodeInterner, NodeKey, SideEffect,
 };
+use ir_forge::instantiate::SinkBundle;
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
 
@@ -281,10 +281,7 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                                 name,
                                 visibility,
                             } => {
-                                let vis = match visibility {
-                                    lysis::intern::Visibility::Public => Visibility::Public,
-                                    lysis::intern::Visibility::Witness => Visibility::Witness,
-                                };
+                                let vis = *visibility;
                                 let idx = named_strs.len() as u32;
                                 named_strs.push(name.as_str());
                                 inputs.push((
@@ -298,10 +295,7 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                                 slot,
                                 visibility,
                             } => {
-                                let vis = match visibility {
-                                    lysis::intern::Visibility::Public => Visibility::Public,
-                                    lysis::intern::Visibility::Witness => Visibility::Witness,
-                                };
+                                let vis = *visibility;
                                 inputs.push((
                                     ssa_var_from_node_id(*output),
                                     InputLabel::Slot(*slot),
@@ -514,10 +508,6 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
                             slot,
                             visibility,
                         }) => {
-                            let visibility = match visibility {
-                                lysis::intern::Visibility::Public => Visibility::Public,
-                                lysis::intern::Visibility::Witness => Visibility::Witness,
-                            };
                             on_item(FusedStreamItem::InputSlot {
                                 result: ssa_var_from_node_id(output),
                                 slot,
@@ -640,7 +630,7 @@ impl<F: FieldBackend> FusedInstructionStream<F> {
 /// contract; `bundle.next_var` must be the walk counter (the entry
 /// applies the `ssa_watermark(..).max(next_var)` reassembly formula
 /// internally, mirroring the materializing entries).
-pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedOutcome<F> {
+pub fn optimize_lean_sink<F: FieldBackend>(bundle: SinkBundle<F>) -> FusedOutcome<F> {
     let FusedStreamOutcome {
         stream,
         stats,
@@ -659,9 +649,9 @@ pub fn optimize_lean_sink<F: FieldBackend>(bundle: LysisSinkBundle<F>) -> FusedO
 /// Streaming variant of [`optimize_lean_sink`] that never materializes the
 /// post-optimize `Vec<Instruction<F>>` on the fused fast path.
 pub fn optimize_lean_sink_streaming<F: FieldBackend>(
-    bundle: LysisSinkBundle<F>,
+    bundle: SinkBundle<F>,
 ) -> FusedStreamOutcome<F> {
-    let LysisSinkBundle {
+    let SinkBundle {
         sink,
         next_var,
         var_names,

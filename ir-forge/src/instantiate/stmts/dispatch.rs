@@ -14,9 +14,6 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         &mut self,
         node: &'a CircuitNode,
     ) -> Result<(), ProveIrError> {
-        if self.sink.is_poisoned() {
-            return Ok(());
-        }
         if self.keeps_metadata() {
             // Set span context: all instructions emitted while processing this node
             // inherit the node's source span for source mapping.
@@ -87,10 +84,8 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             }
             CircuitNode::Assert { expr, message, .. } => {
                 let operand = self.emit_expr(expr)?;
-                // Lower Assert(x) → AssertEq(x, 1). The Lysis lifter's
-                // Walker performs the same desugaring at lift time;
-                // emitting it here keeps the legacy and Lysis paths
-                // byte-equivalent in R1CS multiset.
+                // Lower Assert(x) → AssertEq(x, 1), sharing the cached
+                // `Const(1)`.
                 let one = self.emit_const(FieldElement::<F>::one());
                 let v = self.fresh_var();
                 self.push_inst(Instruction::AssertEq {
@@ -398,9 +393,6 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
 
                 let mut res = Ok(());
                 for n in body {
-                    if self.sink.is_poisoned() {
-                        break;
-                    }
                     if let Err(e) = self.emit_node(n) {
                         res = Err(e);
                         break;

@@ -55,11 +55,11 @@ fn probe_pure_circom_sha256_64() {
     pure_ext_stats.print("pure-circom");
 
     eprintln!();
-    eprintln!("[Sanity: the Lysis path completes for this side]");
-    let lysis = prove_ir.instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names));
-    match lysis {
+    eprintln!("[Sanity: the materialized instantiate completes for this side]");
+    let instantiated = prove_ir.instantiate::<Bn254Fr>(&fe_captures, Some(&result.output_names));
+    match instantiated {
         Ok(prog) => eprintln!("  ✓ instantiate OK — {} flat instructions", prog.len()),
-        Err(e) => panic!("pure-circom Lysis FAILED unexpectedly: {e}"),
+        Err(e) => panic!("pure-circom instantiate FAILED unexpectedly: {e}"),
     }
 }
 
