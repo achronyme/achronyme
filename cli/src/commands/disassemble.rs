@@ -4,17 +4,19 @@ use std::fs;
 use std::path::PathBuf;
 
 use achronyme_parser::ast::{Program, Stmt};
+use memory::field::PrimeId;
+use memory::FieldBackend;
 
 use super::ErrorFormat;
 
 pub fn disassemble_file(path: &str, error_format: ErrorFormat) -> Result<()> {
-    disassemble_file_with_options(path, error_format, memory::field::PrimeId::Bn254, &[])
+    disassemble_file_with_options(path, error_format, PrimeId::Bn254, &[])
 }
 
 pub fn disassemble_file_with_options(
     path: &str,
     error_format: ErrorFormat,
-    prime_id: memory::field::PrimeId,
+    prime_id: PrimeId,
     circom_lib_dirs: &[PathBuf],
 ) -> Result<()> {
     let content = fs::read_to_string(path).context("Failed to read file")?;
@@ -24,7 +26,7 @@ pub fn disassemble_file_with_options(
 
     if has_circuit_decls(&ast.stmts) {
         // Self-contained circuit: show IR only
-        disassemble_circuit(path, &content, &ast, error_format)
+        disassemble_circuit(path, &content, &ast, error_format, prime_id)
     } else {
         // VM mode (pure or mixed with prove blocks).
         // Prove blocks are dumped from the compiled bytecode, not re-parsed.
@@ -49,8 +51,34 @@ fn disassemble_circuit(
     source: &str,
     ast: &Program,
     error_format: ErrorFormat,
+    prime_id: PrimeId,
 ) -> Result<()> {
-    let lowered = lower_circuit_decls(path, source, ast);
+    // Dispatch on prime_id: one match at the CLI boundary, generics carry
+    // the concrete field type through the rest of the pipeline.
+    match prime_id {
+        PrimeId::Bn254 => {
+            disassemble_circuit_with_field::<memory::Bn254Fr>(path, source, ast, error_format)
+        }
+        PrimeId::Bls12_381 => {
+            disassemble_circuit_with_field::<memory::Bls12_381Fr>(path, source, ast, error_format)
+        }
+        PrimeId::Goldilocks => {
+            disassemble_circuit_with_field::<memory::GoldilocksFr>(path, source, ast, error_format)
+        }
+        other => anyhow::bail!(
+            "prime `{}` is not supported for circuit compilation",
+            other.name()
+        ),
+    }
+}
+
+fn disassemble_circuit_with_field<F: FieldBackend>(
+    path: &str,
+    source: &str,
+    ast: &Program,
+    error_format: ErrorFormat,
+) -> Result<()> {
+    let lowered = lower_circuit_decls::<F>(path, source, ast);
     if lowered.is_empty() {
         anyhow::bail!("no circuit declarations found in {path}");
     }
@@ -78,12 +106,12 @@ fn disassemble_circuit(
 }
 
 /// One lowered + optimized circuit declaration.
-struct LoweredCircuit {
+struct LoweredCircuit<F: FieldBackend> {
     /// Flattened public input names (`arr` of size 2 → `arr_0, arr_1`).
     pub_names: Vec<String>,
     /// Flattened witness input names.
     wit_names: Vec<String>,
-    program: ir::IrProgram,
+    program: ir::IrProgram<F>,
 }
 
 /// Lower every `circuit` declaration in the file through the production
@@ -96,13 +124,13 @@ struct LoweredCircuit {
 /// with spaces. Top-level imports and helper `fn`s stay visible to every
 /// circuit, and byte offsets / line numbers are unchanged, so diagnostics
 /// still render against the original source.
-fn lower_circuit_decls(
+fn lower_circuit_decls<F: FieldBackend>(
     path: &str,
     source: &str,
     ast: &Program,
 ) -> Vec<(
     String,
-    std::result::Result<LoweredCircuit, ir_forge::InstantiateError>,
+    std::result::Result<LoweredCircuit<F>, ir_forge::InstantiateError>,
 )> {
     let decls: Vec<(&str, std::ops::Range<usize>)> = ast
         .stmts
@@ -152,15 +180,13 @@ fn blank_ranges(source: &str, ranges: impl Iterator<Item = std::ops::Range<usize
     String::from_utf8(bytes).expect("blanking whole statements preserves UTF-8")
 }
 
-fn lower_single_circuit(
+fn lower_single_circuit<F: FieldBackend>(
     path: &str,
     source: &str,
-) -> std::result::Result<LoweredCircuit, ir_forge::InstantiateError> {
-    let prove_ir = ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_circuit(
-        source,
-        Some(std::path::Path::new(path)),
-    )?;
-    let mut program = prove_ir.instantiate(&std::collections::HashMap::new(), None)?;
+) -> std::result::Result<LoweredCircuit<F>, ir_forge::InstantiateError> {
+    let prove_ir =
+        ir_forge::ProveIrCompiler::<F>::compile_circuit(source, Some(std::path::Path::new(path)))?;
+    let mut program = prove_ir.instantiate::<F>(&std::collections::HashMap::new(), None)?;
     ir::passes::optimize(&mut program);
     Ok(LoweredCircuit {
         pub_names: flatten_input_names(&prove_ir.public_inputs),
@@ -186,12 +212,12 @@ fn flatten_input_names(decls: &[ir_forge::ProveInputDecl]) -> Vec<String> {
     names
 }
 
-fn print_circuit_ir(
+fn print_circuit_ir<F: FieldBackend>(
     path: &str,
     name: Option<&str>,
     pub_names: &[String],
     wit_names: &[String],
-    program: &ir::IrProgram,
+    program: &ir::IrProgram<F>,
 ) {
     match name {
         Some(n) => println!("== Circuit IR for `{}` ({}) ==", n, path),
@@ -231,7 +257,7 @@ fn disassemble_vm(
     path: &str,
     source: &str,
     error_format: ErrorFormat,
-    prime_id: memory::field::PrimeId,
+    prime_id: PrimeId,
     circom_lib_dirs: &[PathBuf],
 ) -> Result<()> {
     let mut compiler = super::new_compiler();
@@ -380,7 +406,7 @@ circuit second(root: Public, bits: Witness Bool[2], x: Witness) {
     fn lowers_every_circuit_decl_in_a_multi_circuit_file() {
         let (ast, errors) = achronyme_parser::parse_program(TWO_CIRCUITS);
         assert!(errors.is_empty(), "{errors:?}");
-        let lowered = lower_circuit_decls("two.ach", TWO_CIRCUITS, &ast);
+        let lowered = lower_circuit_decls::<memory::Bn254Fr>("two.ach", TWO_CIRCUITS, &ast);
         assert_eq!(lowered.len(), 2);
 
         let (name, first) = &lowered[0];
@@ -425,5 +451,102 @@ circuit second(root: Public, bits: Witness Bool[2], x: Witness) {
         assert_eq!(blanked.matches('\n').count(), src.matches('\n').count());
         assert!(blanked.ends_with("circuit b() {}"));
         assert!(!blanked.contains("circuit a"));
+    }
+
+    /// Lower a single-circuit source under field `F` and return its
+    /// rendered IR.
+    fn lowered_ir<F: FieldBackend>(src: &str) -> String {
+        let (ast, errors) = achronyme_parser::parse_program(src);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut lowered = lower_circuit_decls::<F>("c.ach", src, &ast);
+        assert_eq!(lowered.len(), 1);
+        let (_, circuit) = lowered.remove(0);
+        circuit.expect("circuit lowers").program.to_string()
+    }
+
+    const BN254_P_MINUS_1: &str =
+        "21888242871839275222246405745257275088548364400416034343698204186575808495616";
+    const BLS12_381_P_MINUS_1: &str =
+        "52435875175126190479447740508185965837690552500527637822603658699938581184512";
+    const GOLDILOCKS_P_MINUS_1: &str = "18446744069414584320";
+
+    /// `0 - 1` folds to `p - 1`, so the printed constant identifies the
+    /// field the circuit was actually lowered over.
+    #[test]
+    fn minus_one_folds_to_the_selected_fields_modulus() {
+        let src = "circuit c(out: Public) { assert_eq(0p0 - 0p1, out) }";
+
+        let bn254 = lowered_ir::<memory::Bn254Fr>(src);
+        assert!(
+            bn254.contains(&format!("Const({BN254_P_MINUS_1})")),
+            "{bn254}"
+        );
+
+        let bls = lowered_ir::<memory::Bls12_381Fr>(src);
+        assert!(
+            bls.contains(&format!("Const({BLS12_381_P_MINUS_1})")),
+            "{bls}"
+        );
+
+        let goldilocks = lowered_ir::<memory::GoldilocksFr>(src);
+        assert!(
+            goldilocks.contains(&format!("Const({GOLDILOCKS_P_MINUS_1})")),
+            "{goldilocks}"
+        );
+    }
+
+    /// Field literals are reduced modulo the selected prime (not
+    /// rejected): `p_goldilocks + 1` stays as written in the 254/255-bit
+    /// fields and wraps to `1` under Goldilocks.
+    #[test]
+    fn literal_above_goldilocks_modulus_reduces_only_under_goldilocks() {
+        let src = "circuit c(out: Public) { assert_eq(0p18446744069414584322, out) }";
+
+        let bn254 = lowered_ir::<memory::Bn254Fr>(src);
+        assert!(bn254.contains("Const(18446744069414584322)"), "{bn254}");
+        let bls = lowered_ir::<memory::Bls12_381Fr>(src);
+        assert!(bls.contains("Const(18446744069414584322)"), "{bls}");
+        let goldilocks = lowered_ir::<memory::GoldilocksFr>(src);
+        assert!(goldilocks.contains("Const(1)"), "{goldilocks}");
+    }
+
+    /// A literal between the BN254 and BLS12-381 moduli is canonical
+    /// only under BLS12-381; BN254 wraps it.
+    #[test]
+    fn literal_between_bn254_and_bls12_381_moduli_is_canonical_only_under_bls() {
+        const LIT: &str =
+            "30000000000000000000000000000000000000000000000000000000000000000000000000000";
+        let src = format!("circuit c(out: Public) {{ assert_eq(0p{LIT}, out) }}");
+
+        let bls = lowered_ir::<memory::Bls12_381Fr>(&src);
+        assert!(bls.contains(&format!("Const({LIT})")), "{bls}");
+        let bn254 = lowered_ir::<memory::Bn254Fr>(&src);
+        assert!(!bn254.contains(LIT), "{bn254}");
+        assert!(
+            bn254.contains(
+                "Const(8111757128160724777753594254742724911451635599583965656301795813424191504383)"
+            ),
+            "{bn254}"
+        );
+    }
+
+    #[test]
+    fn circuit_disassembly_dispatches_on_prime_id() {
+        let src = "circuit c(out: Public) { assert_eq(0p0 - 0p1, out) }";
+        let (ast, errors) = achronyme_parser::parse_program(src);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        for prime in [PrimeId::Bn254, PrimeId::Bls12_381, PrimeId::Goldilocks] {
+            let result = disassemble_circuit("c.ach", src, &ast, ErrorFormat::Human, prime);
+            assert!(result.is_ok(), "{prime}: {:?}", result.err());
+        }
+
+        let err = disassemble_circuit("c.ach", src, &ast, ErrorFormat::Human, PrimeId::Grumpkin)
+            .expect_err("unsupported prime is rejected");
+        assert!(
+            err.to_string()
+                .contains("is not supported for circuit compilation"),
+            "{err}"
+        );
     }
 }
