@@ -97,7 +97,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // Must be an array identifier
                 if let Expr::Ident { name, .. } = expr.as_ref() {
                     if matches!(self.env.get(name.as_str()), Some(CompEnvValue::Array(_))) {
-                        ForRange::Array(name.clone())
+                        ForRange::Array(self.array_ssa_name(name))
                     } else if matches!(self.env.get(name.as_str()), Some(CompEnvValue::Capture(_)))
                     {
                         // Capture used as iterable — could be an array, defer to instantiation
@@ -134,8 +134,16 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 ForRange::Literal { start, end } => {
                     self.compile_for_eager_unroll(var, start, end, body, span)
                 }
-                ForRange::Array(arr_name) => {
-                    self.compile_for_eager_unroll_array(var, &arr_name, body, span)
+                ForRange::Array(_) => {
+                    // Element names are looked up under the source name.
+                    let arr_name = match iterable {
+                        ForIterable::Expr(e) => match e.as_ref() {
+                            Expr::Ident { name, .. } => name.as_str(),
+                            _ => "",
+                        },
+                        _ => "",
+                    };
+                    self.compile_for_eager_unroll_array(var, arr_name, body, span)
                 }
                 ForRange::WithCapture { .. } | ForRange::WithExpr { .. } => {
                     Err(ProveIrError::UnsupportedOperation {
@@ -156,25 +164,21 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // Save body, compile loop body into a separate buffer
         let saved_body = std::mem::take(&mut self.body);
 
-        // Register loop var in env
-        let saved_var = self.env.get(var).cloned();
-        self.env
-            .insert(var.to_string(), CompEnvValue::Scalar(var.to_string()));
-
-        self.body = Vec::new();
-        let _body_result = self.compile_block_as_expr(body)?;
-        let loop_body = std::mem::take(&mut self.body);
-
-        // Restore
-        match saved_var {
-            Some(v) => {
-                self.env.insert(var.to_string(), v);
-            }
-            None => {
-                self.env.remove(var);
-            }
-        }
-        self.body = saved_body;
+        // Bind the loop var in a scope of its own around the body. The
+        // instantiator binds `var` by this exact name and restores any
+        // outer binding of it after the loop, so the name is kept (and
+        // reserved, so a body-local `let` of the same name gets a fresh
+        // one). The loop var is an untyped constant; hide the type of
+        // any outer SSA value that shares its name while it is in scope.
+        let outer_var_type = self.var_types.remove(var);
+        self.reserve_name(var);
+        let body_result = self.scoped(|this| {
+            this.declare(var, CompEnvValue::Scalar(var.to_string()));
+            this.compile_block_as_expr(body)
+        });
+        self.set_var_type(var, outer_var_type);
+        let loop_body = std::mem::replace(&mut self.body, saved_body);
+        body_result?;
 
         // Emit the For node (preserved, unrolled during Phase B instantiation)
         self.body.push(CircuitNode::For {
@@ -214,40 +218,33 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             });
         }
 
-        // Save the loop var's prior binding (if any) so we can restore it
-        // when the unroll exits — matches the rolled-loop scoping shape.
-        let saved_var = self.env.get(var).cloned();
+        // One emitted name for the loop var across all iterations: it is
+        // rebound in sequence, never live in two iterations at once.
+        let var_ssa = self.fresh_ssa_name(var, 0);
 
-        for i in start..end {
-            // Bind the loop var to the current const at lower time. Each
-            // iteration emits its own Let so the inline body's `Var(var)`
-            // reads resolve to a fresh const SSA at instantiate.
-            self.body.push(CircuitNode::Let {
-                name: var.to_string(),
-                value: CircuitExpr::Const(FieldConst::from_u64(i)),
-                span: Some(SpanRange::from(span)),
-            });
-            self.env
-                .insert(var.to_string(), CompEnvValue::Scalar(var.to_string()));
+        // The loop var lives in a scope around all iterations; each
+        // iteration's body-local declarations are dropped by the body's
+        // own scope, while `mut` carries declared outside keep advancing.
+        self.scoped(|this| {
+            for i in start..end {
+                // Bind the loop var to the current const at lower time.
+                // Each iteration emits its own Let so the inline body's
+                // `Var(var)` reads resolve to a fresh const SSA at
+                // instantiate.
+                this.body.push(CircuitNode::Let {
+                    name: var_ssa.clone(),
+                    value: CircuitExpr::Const(FieldConst::from_u64(i)),
+                    span: Some(SpanRange::from(span)),
+                });
+                this.declare(var, CompEnvValue::Scalar(var_ssa.clone()));
 
-            // Re-walk the source AST. ssa_versions advances on every
-            // assignment to a mut var, so iter k+1 sees iter k's output
-            // through env.
-            let _result = self.compile_block_as_expr(body)?;
-        }
-
-        // Restore the loop var. Body-local mut decls (re-declared each
-        // iter) are intentionally left in env at their last-iter binding;
-        // post-loop reads of those names follow current rolled-loop
-        // semantics (no scope reset).
-        match saved_var {
-            Some(v) => {
-                self.env.insert(var.to_string(), v);
+                // Re-walk the source AST. ssa_versions advances on every
+                // assignment to a mut var, so iter k+1 sees iter k's
+                // output through env.
+                this.compile_block_as_expr(body)?;
             }
-            None => {
-                self.env.remove(var);
-            }
-        }
+            Ok(())
+        })?;
 
         Ok(CircuitExpr::Const(FieldConst::zero()))
     }
@@ -278,27 +275,23 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         };
 
-        let saved_var = self.env.get(var).cloned();
-
-        for elem_name in &elem_names {
-            // Bind the loop var to the current element's scalar name. No
-            // intermediate Let needed — the element already lives in env
-            // as a Scalar from the array's lowering, so a direct alias
-            // entry suffices for the body's `Var(var)` reads.
-            self.env
-                .insert(var.to_string(), CompEnvValue::Scalar(elem_name.clone()));
-
-            let _result = self.compile_block_as_expr(body)?;
-        }
-
-        match saved_var {
-            Some(v) => {
-                self.env.insert(var.to_string(), v);
+        self.scoped(|this| {
+            for elem_name in &elem_names {
+                // Bind the loop var to the current element's scalar name.
+                // No intermediate Let needed — the element is already
+                // bound at instantiation by the array's lowering, so a
+                // direct alias entry suffices for the body's `Var(var)`
+                // reads.
+                let binding = if this.capture_elements.contains(elem_name) {
+                    CompEnvValue::Capture(elem_name.clone())
+                } else {
+                    CompEnvValue::Scalar(elem_name.clone())
+                };
+                this.declare(var, binding);
+                this.compile_block_as_expr(body)?;
             }
-            None => {
-                self.env.remove(var);
-            }
-        }
+            Ok(())
+        })?;
 
         Ok(CircuitExpr::Const(FieldConst::zero()))
     }

@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn let_bool_on_untyped_emits_range_check() {
     // `let b: Bool = x` where x is an untyped witness — must emit RangeCheck
     let source = "witness x\nlet b: Bool = x\nassert(b)";
@@ -44,7 +43,6 @@ fn let_field_on_untyped_no_enforcement() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn array_annotation_validates_length() {
     // `let a: Field[2] = [x, y, z]` — length mismatch should error
     let source = "witness x\nwitness y\nwitness z\nlet a: Field[2] = [x, y, z]";
@@ -58,7 +56,6 @@ fn array_annotation_validates_length() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn array_bool_on_untyped_elements_enforces() {
     // `let a: Bool[2] = [x, y]` where x, y are untyped — RangeCheck per element
     let source = "witness x\nwitness y\nlet a: Bool[2] = [x, y]\nassert(a[0])";
@@ -73,7 +70,6 @@ fn array_bool_on_untyped_elements_enforces() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn fn_return_bool_on_untyped_body_enforces() {
     // fn f(x) -> Bool { x } — x is untyped, return type is Bool → enforce
     let source = r#"
@@ -93,7 +89,51 @@ assert(r)
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
+fn fn_return_bool_rejects_explicit_field() {
+    // Same function, but the argument is explicitly Field: the value
+    // flowing through `x` is known not to be a Bool, so returning it as
+    // Bool is a type error rather than a silent RangeCheck.
+    let source = r#"
+witness w: Field
+fn f(x: Field) -> Bool { x }
+let r = f(w)
+assert(r)
+"#;
+    let result = lower_self_contained::<memory::Bn254Fr>(source);
+    match result {
+        Err(e) => {
+            let msg = format!("{e}");
+            assert!(
+                msg.contains("annotation mismatch") && msg.contains("Bool"),
+                "should report a Bool annotation mismatch: {msg}"
+            );
+        }
+        Ok(_) => panic!("returning an explicitly Field value as Bool should fail"),
+    }
+}
+
+#[test]
+fn fn_signature_vm_only_types_are_not_circuit_annotations() {
+    // Functions are shared with VM code, where `Int` is a legitimate
+    // annotation. Inlining such a function into a circuit must keep
+    // working: the annotation carries no circuit type and adds no
+    // constraint.
+    let source = r#"
+witness w
+fn square(x: Int) -> Int { x * x }
+assert_eq(square(w), square(w))
+"#;
+    let (_, _, prog) = lower_self_contained::<memory::Bn254Fr>(source).expect("should lower");
+    let rc_count = count(prog.instructions(), |i| {
+        matches!(i, Instruction::RangeCheck { .. })
+    });
+    assert_eq!(
+        rc_count, 0,
+        "an Int-annotated signature should not emit RangeCheck, found {rc_count}"
+    );
+}
+
+#[test]
 fn fn_param_bool_on_untyped_arg_enforces() {
     // fn f(b: Bool) { assert(b) } called with untyped witness → enforce
     let source = r#"
@@ -175,7 +215,6 @@ fn public_bool_decl_emits_range_check() {
 // ============================================================================
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn array_bool_annotation_rejects_field_typed_element() {
     // `a + b` produces Field type, which is incompatible with Bool[1] annotation.
     let source = r#"
@@ -200,7 +239,6 @@ let arr: Bool[1] = [a + b]
 // ============================================================================
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn scalar_annotation_on_array_rejected() {
     // `let arr: Bool = [x, y]` — scalar annotation on array value
     let source = "witness x\nwitness y\nlet arr: Bool = [x, y]";
@@ -217,7 +255,6 @@ fn scalar_annotation_on_array_rejected() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn scalar_field_annotation_on_array_rejected() {
     let source = "witness x\nlet arr: Field = [x]";
     let result = lower_self_contained::<memory::Bn254Fr>(source);
@@ -228,7 +265,6 @@ fn scalar_field_annotation_on_array_rejected() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn array_annotation_on_scalar_rejected() {
     // `let x: Field[3] = expr` — array annotation on scalar value
     let source = "witness x\nlet y: Field[3] = x";
@@ -245,7 +281,6 @@ fn array_annotation_on_scalar_rejected() {
 }
 
 #[test]
-#[ignore = "ProveIrCompiler gap: `let` / fn-signature type annotations are not checked or enforced (the removed legacy lowering did)"]
 fn array_bool_annotation_on_scalar_rejected() {
     let source = "witness x\nlet y: Bool[2] = x";
     let result = lower_self_contained::<memory::Bn254Fr>(source);

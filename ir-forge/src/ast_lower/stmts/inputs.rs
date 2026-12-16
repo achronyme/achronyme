@@ -53,6 +53,17 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 None => IrType::Field,
             };
 
+            // Gradual typing: only a base type written in the source
+            // (`: Field`, `: Bool`, `Public Field`) makes the input typed
+            // at compile time. An unannotated input — including a circuit
+            // parameter declared as bare `Public` / `Witness` — stays
+            // untyped, even though its `ProveInputDecl` still says Field.
+            let tracked_type = decl
+                .type_ann
+                .as_ref()
+                .filter(|ann| ann.base_explicit)
+                .map(|_| ir_type);
+
             let inputs = if is_public {
                 &mut self.public_inputs
             } else {
@@ -65,22 +76,28 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     array_size: Some(ArraySize::Literal(size)),
                     ir_type,
                 });
-                let elem_names: Vec<String> =
-                    (0..size).map(|i| format!("{}_{i}", decl.name)).collect();
+                self.reserve_name(&decl.name);
+                // Explicit public/witness inputs override any outer-scope
+                // capture sharing the same ABI name (see note above); clear
+                // `capture_elements` too so array element readers don't still
+                // resolve them as `Capture`.
+                self.capture_elements.remove(&decl.name);
+                let elem_names = self.declare_array(&decl.name, &decl.name, size);
                 for ename in &elem_names {
-                    self.env
-                        .insert(ename.clone(), CompEnvValue::Scalar(ename.clone()));
+                    self.reserve_name(ename);
+                    self.capture_elements.remove(ename);
+                    self.set_var_type(ename, tracked_type);
                 }
-                self.env
-                    .insert(decl.name.clone(), CompEnvValue::Array(elem_names));
             } else {
                 inputs.push(ProveInputDecl {
                     name: decl.name.clone(),
                     array_size: None,
                     ir_type,
                 });
-                self.env
-                    .insert(decl.name.clone(), CompEnvValue::Scalar(decl.name.clone()));
+                self.reserve_name(&decl.name);
+                self.capture_elements.remove(&decl.name);
+                self.set_var_type(&decl.name, tracked_type);
+                self.declare(&decl.name, CompEnvValue::Scalar(decl.name.clone()));
             }
         }
         Ok(())

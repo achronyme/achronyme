@@ -148,18 +148,17 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                         // fall back to registering under the dotted name
                         // via a fresh Let binding.
                         let dotted = format!("{name}.{sig_out}");
+                        let ssa_name = self.fresh_ssa_name(&dotted, 0);
                         self.body.push(CircuitNode::Let {
-                            name: dotted.clone(),
+                            name: ssa_name.clone(),
                             value: expr.clone(),
                             span: Some(SpanRange::from(span)),
                         });
-                        self.env
-                            .insert(dotted.clone(), CompEnvValue::Scalar(dotted));
+                        self.declare(&dotted, CompEnvValue::Scalar(ssa_name));
                         continue;
                     };
                     let dotted = format!("{name}.{sig_out}");
-                    self.env
-                        .insert(dotted, CompEnvValue::Scalar(mangled.clone()));
+                    self.declare(&dotted, CompEnvValue::Scalar(mangled.clone()));
                 }
                 Some(crate::CircomTemplateOutput::Array { dims, values }) => {
                     // Row-major flatten: iterate every value and bind
@@ -171,17 +170,16 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                         let dotted = format!("{name}.{sig_out}_{suffix}");
                         match value_expr {
                             CircuitExpr::Var(mangled) => {
-                                self.env
-                                    .insert(dotted, CompEnvValue::Scalar(mangled.clone()));
+                                self.declare(&dotted, CompEnvValue::Scalar(mangled.clone()));
                             }
                             other => {
+                                let ssa_name = self.fresh_ssa_name(&dotted, 0);
                                 self.body.push(CircuitNode::Let {
-                                    name: dotted.clone(),
+                                    name: ssa_name.clone(),
                                     value: other.clone(),
                                     span: Some(SpanRange::from(span)),
                                 });
-                                self.env
-                                    .insert(dotted.clone(), CompEnvValue::Scalar(dotted));
+                                self.declare(&dotted, CompEnvValue::Scalar(ssa_name));
                             }
                         }
                     }
@@ -204,13 +202,13 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         if signature.output_signals.len() == 1 {
             let sole = &signature.output_signals[0];
             if let Some(crate::CircomTemplateOutput::Scalar(expr)) = outputs.get(sole) {
+                let ssa_name = self.fresh_ssa_name(name, 0);
                 self.body.push(CircuitNode::Let {
-                    name: name.to_string(),
+                    name: ssa_name.clone(),
                     value: expr.clone(),
                     span: Some(SpanRange::from(span)),
                 });
-                self.env
-                    .insert(name.to_string(), CompEnvValue::Scalar(name.to_string()));
+                self.declare(name, CompEnvValue::Scalar(ssa_name));
             }
         }
 
