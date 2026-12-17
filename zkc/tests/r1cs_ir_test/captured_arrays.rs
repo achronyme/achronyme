@@ -82,4 +82,12 @@ fn rolled_for_over_elements() {
     assert!(!sat_with_array(&ARR, 20, source));
     // 40 does not fit in 5 bits.
     assert!(!sat_with_array(&[10, 20, 40], 40, source));
+
+    // The check as the body's trailing expression, with no `let`.
+    let trailing = "public out\nfor x in arr { range_check(x, 5) }\n\
+                    assert_eq(arr[2], out)";
+    assert!(sat_with_array(&ARR, 30, trailing));
+    assert!(!sat_with_array(&ARR, 20, trailing));
+    assert!(!sat_with_array(&[10, 20, 40], 40, trailing));
+    assert!(!sat_with_array(&[40, 20, 30], 30, trailing));
 }

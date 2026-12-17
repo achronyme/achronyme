@@ -152,6 +152,8 @@ mod captured_arrays;
 mod conditional_mut;
 #[path = "r1cs_ir_test/control_builtins.rs"]
 mod control_builtins;
+#[path = "r1cs_ir_test/for_trailing_expr.rs"]
+mod for_trailing_expr;
 #[path = "r1cs_ir_test/functions_crypto.rs"]
 mod functions_crypto;
 #[path = "r1cs_ir_test/integration.rs"]

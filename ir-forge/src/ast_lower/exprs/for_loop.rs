@@ -175,7 +175,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         self.reserve_name(var);
         let body_result = self.scoped(|this| {
             this.declare(var, CompEnvValue::Scalar(var.to_string()));
-            this.compile_block_as_expr(body)
+            // Statement-level compilation: a trailing expression is
+            // emitted like any other statement, so the constraints it
+            // carries (`range_check`, division, boolean ops, ...) are kept.
+            this.scoped(|this| this.compile_block_stmts(body))
         });
         self.set_var_type(var, outer_var_type);
         let loop_body = std::mem::replace(&mut self.body, saved_body);
@@ -195,8 +198,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
     /// Eager-unroll a `for` loop with literal bounds when the body
     /// carries mutable state across iterations. Lowers the body in place
-    /// `end - start` times; each iteration calls `compile_block_as_expr`
-    /// fresh, which advances `ssa_versions` and `env` so the next iter's
+    /// `end - start` times; each iteration calls `compile_block_stmts`
+    /// fresh inside its own `scoped` frame, which advances `ssa_versions` and `env` so the next iter's
     /// `Var(name)` reads point at the previous iter's `Let("name$vK")`
     /// output. The natural SSA chain falls out of standard tree walking
     /// — the same shape the circom frontend uses to let var
@@ -242,7 +245,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // Re-walk the source AST. ssa_versions advances on every
                 // assignment to a mut var, so iter k+1 sees iter k's
                 // output through env.
-                this.compile_block_as_expr(body)?;
+                this.scoped(|this| this.compile_block_stmts(body))?;
             }
             Ok(())
         })?;
@@ -289,7 +292,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     CompEnvValue::Scalar(elem_name.clone())
                 };
                 this.declare(var, binding);
-                this.compile_block_as_expr(body)?;
+                this.scoped(|this| this.compile_block_stmts(body))?;
             }
             Ok(())
         })?;
