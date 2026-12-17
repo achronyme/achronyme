@@ -225,13 +225,18 @@ pub(super) fn try_eval_at_compile_time(
 /// binding into `env.known_constants` and `cte` so the next
 /// iteration's compile-time eval reads the fresh value. Handles the
 /// MiMC7 `t = t7[i-1] + c[i]` case.
+///
+/// Returns `true` iff the binding folded to a constant and the tables
+/// were synced to it. On `false` the caller must treat every var the
+/// statement wrote as runtime-valued (see the fallthrough arm of
+/// `lower_for_loop`'s mixed unroll).
 pub(super) fn sync_post_emission(
     stmt: &Stmt,
     nodes: &[CircuitNode],
     pre_len: usize,
     cte: &mut CompileTimeEnv,
     env: &mut LoweringEnv,
-) {
+) -> bool {
     let Stmt::Substitution {
         op: AssignOp::Assign,
         target: Expr::Ident {
@@ -240,23 +245,25 @@ pub(super) fn sync_post_emission(
         ..
     } = stmt
     else {
-        return;
+        return false;
     };
     let Some(CircuitNode::Let { name, value, .. }) =
         nodes.get(pre_len..).and_then(|new_nodes| new_nodes.last())
     else {
-        return;
+        return false;
     };
     if name != target_name {
-        return;
+        return false;
     }
     match crate::lowering::const_fold::try_fold_const(value) {
         Some(fc) => {
             env.known_constants.insert(name.clone(), fc);
             cte.insert(name.clone(), BigVal::from_field_const(fc));
+            true
         }
         None => {
             env.known_constants.remove(name);
+            false
         }
     }
 }

@@ -16,4 +16,3 @@ use super::LiftState;
 mod branching;
 mod folded_mux;
 mod loops;
-mod predicates;

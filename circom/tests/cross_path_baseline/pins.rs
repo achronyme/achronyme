@@ -211,19 +211,34 @@ pub(crate) fn pin_pedersen_old_8() -> FrozenBaseline {
 // 785 rows: pre-O1 10411 -> 9626, variables 10410 -> 9625; post-O1 count
 // unchanged. Shape-only pin (hashes are not compared).
 // Verified identical to the pre-unification tree compiled with `new_prover()`.
+/// Re-pinned for PR #127 (review round 3, finding 2 follow-through;
+/// explicitly approved by the maintainer).
+///
+/// The previous pin (9626 pre-O1 constraints, 3965 post-O1 constraints,
+/// 9625 variables) froze a BROKEN `CompConstant` circuit: inside
+/// `MixedSignalVar`, `var sum = 0;` seeded `cte["sum"] = 0`, and when
+/// `sum = sum + parts[i];` fell through to runtime lowering the next
+/// var-only statement (`b = b - e;`) re-wrote `cte["sum"] = 0` back
+/// into `env.known_constants["sum"]`. Iterations `1..126` therefore
+/// lowered `sum = 0 + parts[i]`, silently dropping `parts[0..125]`
+/// (bits `0..251`, `126 * 2 = 252` constraints: `3965 + 252 = 4217`).
+/// With `cte` eviction on fallthrough, `EdDSAPoseidon` now matches
+/// `circom 2.2.3 --O2` (`4217` wires / `4217` constraints) and
+/// `CompConstant(5)` is pinned by
+/// `circom/tests/loop_carry.rs::circomlib_compconstant_sums_every_part`.
 pub(crate) fn pin_eddsaposeidon() -> FrozenBaseline {
     FrozenBaseline {
         pre_o1_hash: [
-            239, 217, 222, 34, 19, 35, 41, 168, 173, 6, 163, 92, 83, 84, 107, 131, 93, 52, 181,
-            139, 43, 64, 156, 122, 29, 193, 8, 179, 207, 64, 147, 108,
+            19, 155, 162, 17, 135, 125, 143, 186, 79, 239, 69, 195, 74, 84, 173, 55, 81, 214, 158,
+            111, 221, 169, 7, 8, 23, 55, 0, 194, 164, 93, 100, 83,
         ],
-        pre_o1_count: 9626,
+        pre_o1_count: 9969,
         post_o1_hash: [
-            38, 238, 82, 2, 150, 224, 91, 98, 220, 131, 145, 201, 183, 82, 115, 51, 128, 214, 105,
-            73, 246, 64, 8, 81, 58, 150, 150, 95, 21, 118, 103, 123,
+            130, 5, 106, 30, 127, 66, 22, 123, 231, 181, 63, 118, 59, 39, 205, 23, 143, 234, 113,
+            209, 232, 185, 33, 37, 228, 27, 124, 80, 168, 92, 205, 154,
         ],
-        post_o1_count: 3965,
-        num_variables: 9625,
+        post_o1_count: 4217,
+        num_variables: 9968,
         public_inputs: vec!["dummy".into()],
     }
 }

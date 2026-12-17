@@ -30,7 +30,7 @@ use super::utils::EvalValue;
 
 mod reassignments;
 
-pub(super) use reassignments::find_reassigned_vars;
+pub(super) use reassignments::scan_template_var_writes;
 
 /// Inline a component's template body with mangled names.
 ///
@@ -216,6 +216,11 @@ fn inline_component_body_impl<'a>(
     // boundary).
     let mut env = LoweringEnv::new();
     env.is_inlined = true;
+    // One walk of the body for both write scans: vars reassigned after
+    // their declaration (consumed below, once the compile-time vars
+    // are precomputed) and nested array literals written element-wise.
+    let (reassigned, written_nested_literals) = scan_template_var_writes(&template.body.stmts);
+    env.written_nested_literals = written_nested_literals;
 
     let signals = collect_signal_names(&template.body.stmts);
     for (name, sig_type) in &signals {
@@ -261,10 +266,9 @@ fn inline_component_body_impl<'a>(
     // Pre-evaluate compile-time var declarations (single pass, arrays + scalars)
     let precomputed =
         super::utils::precompute_all(&template.body.stmts, &ctx.param_values, &ctx.functions);
-    // Find vars that are reassigned after their declaration (e.g., `lc1 += ...`,
-    // `e2 = e2 + e2`). These must NOT be injected into known_constants because
-    // they change value during the body lowering.
-    let reassigned = find_reassigned_vars(&template.body.stmts);
+    // Vars that are reassigned after their declaration (e.g., `lc1 += ...`,
+    // `e2 = e2 + e2`; scanned above) must NOT be injected into
+    // known_constants because they change value during the body lowering.
     for (name, val) in &precomputed.scalars {
         ctx.param_values.insert(name.clone(), *val);
         // Only inject into known_constants if the var is never reassigned.

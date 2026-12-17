@@ -23,6 +23,7 @@ use super::targets::extract_target_name;
 use super::wiring::{collect_pending_refs_in_stmts, flush_specific_component, PendingComponent};
 use crate::lowering::utils::{
     any_write_target, const_eval_u64, for_each_write_target, write_target_base, BigVal, EvalValue,
+    FieldSigned,
 };
 
 mod array_predicates;
@@ -47,8 +48,8 @@ use array_predicates::{
 };
 use bounds::{extract_loop_bound, validate_loop_step, LoopBound};
 use classify_predicates::{
-    body_has_any_signal_ops, body_has_loop_var_indexed_assignments, body_writes_to_outer_scope_var,
-    body_writes_to_subcomponent_array, expr_references_ident,
+    body_has_anon_component, body_has_any_signal_ops, body_has_loop_var_indexed_assignments,
+    body_writes_to_outer_scope_var, body_writes_to_subcomponent_array, expr_references_ident,
 };
 use compile_time::stmt_is_var_only;
 use emit::{emit_for_node, resolve_bound_to_u64};

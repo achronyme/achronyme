@@ -568,3 +568,111 @@ pub(super) fn expr_references_ident(expr: &Expr, name: &str) -> bool {
         | Expr::Error { .. } => false,
     }
 }
+
+/// `true` if the body instantiates an anonymous component
+/// (`T(params)(inputs)`) anywhere — as a substitution / tuple value, a
+/// declaration initialiser, a constraint operand, or inside a nested
+/// block, branch or loop.
+///
+/// Every evaluation of such an expression is a fresh instance with its
+/// own `_anon_<id>` signals. A rolled `CircuitNode::For` lowers the
+/// body once, so all iterations would share one instance: its input
+/// would be wired to a different value per iteration and the honest
+/// witness rejected.
+pub(super) fn body_has_anon_component(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_anon_component)
+}
+
+fn stmt_has_anon_component(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Substitution { target, value, .. } => {
+            expr_has_anon_component(target) || expr_has_anon_component(value)
+        }
+        Stmt::CompoundAssign { target, value, .. } => {
+            expr_has_anon_component(target) || expr_has_anon_component(value)
+        }
+        Stmt::ConstraintEq { lhs, rhs, .. } => {
+            expr_has_anon_component(lhs) || expr_has_anon_component(rhs)
+        }
+        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(expr_has_anon_component),
+        Stmt::SignalDecl { init, .. } => init
+            .as_ref()
+            .is_some_and(|(_, value)| expr_has_anon_component(value)),
+        Stmt::ComponentDecl { init, .. } => init.as_ref().is_some_and(expr_has_anon_component),
+        Stmt::IfElse {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_has_anon_component(condition)
+                || body_has_anon_component(&then_body.stmts)
+                || match else_body {
+                    Some(ElseBranch::Block(b)) => body_has_anon_component(&b.stmts),
+                    Some(ElseBranch::IfElse(s)) => stmt_has_anon_component(s),
+                    None => false,
+                }
+        }
+        Stmt::For {
+            init,
+            condition,
+            step,
+            body,
+            ..
+        } => {
+            stmt_has_anon_component(init)
+                || expr_has_anon_component(condition)
+                || stmt_has_anon_component(step)
+                || body_has_anon_component(&body.stmts)
+        }
+        Stmt::While {
+            condition, body, ..
+        }
+        | Stmt::DoWhile {
+            condition, body, ..
+        } => expr_has_anon_component(condition) || body_has_anon_component(&body.stmts),
+        Stmt::Block(b) => body_has_anon_component(&b.stmts),
+        Stmt::Expr { expr, .. } => expr_has_anon_component(expr),
+        Stmt::Return { value, .. } => expr_has_anon_component(value),
+        Stmt::Assert { arg, .. } => expr_has_anon_component(arg),
+        Stmt::Log { args, .. } => args.iter().any(|arg| match arg {
+            ast::LogArg::Expr(expr) => expr_has_anon_component(expr),
+            ast::LogArg::String(..) => false,
+        }),
+        Stmt::Error { .. } => false,
+    }
+}
+
+fn expr_has_anon_component(expr: &Expr) -> bool {
+    match expr {
+        Expr::AnonComponent { .. } => true,
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_has_anon_component(lhs) || expr_has_anon_component(rhs)
+        }
+        Expr::UnaryOp { operand, .. }
+        | Expr::PrefixOp { operand, .. }
+        | Expr::PostfixOp { operand, .. }
+        | Expr::ParallelOp { operand, .. } => expr_has_anon_component(operand),
+        Expr::Ternary {
+            condition,
+            if_true,
+            if_false,
+            ..
+        } => {
+            expr_has_anon_component(condition)
+                || expr_has_anon_component(if_true)
+                || expr_has_anon_component(if_false)
+        }
+        Expr::Call { callee, args, .. } => {
+            expr_has_anon_component(callee) || args.iter().any(expr_has_anon_component)
+        }
+        Expr::Index { object, index, .. } => {
+            expr_has_anon_component(object) || expr_has_anon_component(index)
+        }
+        Expr::DotAccess { object, .. } => expr_has_anon_component(object),
+        Expr::ArrayLit { elements, .. } | Expr::Tuple { elements, .. } => {
+            elements.iter().any(expr_has_anon_component)
+        }
+        _ => false,
+    }
+}

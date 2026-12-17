@@ -298,6 +298,32 @@ fn lower_for_loop_body<'a>(
     } else {
         CompileTimeEnv::new()
     };
+    // Vars currently bound to a negative value by the mixed write-back
+    // below, with the value last emitted for them.
+    let mut negative_bound: HashMap<String, BigVal> = HashMap::new();
+    // Per body statement, the vars it can write or declare (any depth,
+    // tuples and `++`/`--` included). Consulted when the statement
+    // falls through to `lower_stmt` in a mixed unroll: whatever it
+    // binds those vars to supersedes the compile-time snapshot.
+    let stmt_writes: Vec<Vec<String>> = if is_mixed {
+        body.stmts
+            .iter()
+            .map(|stmt| {
+                let one = std::slice::from_ref(stmt);
+                let mut names = body_written_var_names(one);
+                names.extend(body_declared_var_names(one));
+                names.remove(&var_name);
+                let mut names: Vec<String> = names.into_iter().collect();
+                names.sort();
+                names
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Vars dropped from `cte` by a runtime fallthrough write; still
+    // covered by the post-loop `known_constants` cleanup.
+    let mut evicted: Vec<String> = Vec::new();
     // Build the iter value sequence. Ascending: `start..end` (end
     // exclusive). Descending: `(end..=start).rev()` (end is the
     // lower-inclusive bound, e.g. 0 for `i != -1`).
@@ -312,7 +338,7 @@ fn lower_for_loop_body<'a>(
         if is_mixed {
             cte.insert(var_name.clone(), BigVal::from_u64(i));
         }
-        for stmt in &body.stmts {
+        for (stmt_idx, stmt) in body.stmts.iter().enumerate() {
             if is_mixed && stmt_is_var_only(stmt) && try_eval_at_compile_time(stmt, &mut cte, ctx) {
                 // Write back evaluated vars to param_values AND
                 // known_constants so lower_expr emits Const(val)
@@ -324,12 +350,57 @@ fn lower_for_loop_body<'a>(
                 // pollute the persistent map with the iteration-0 value,
                 // which then shadows the correct iteration value (via
                 // `or_insert` in `all_constants`) for all later iterations.
+                //
+                // A var that came back from a negative value (see
+                // below) is also rebound with a `Let`, so the SSA
+                // binding never lags behind the tables.
+                let mut rebound: Vec<(String, BigVal)> = Vec::new();
                 for (k, fc) in cte.field_const_iter() {
                     if k == &var_name {
                         continue;
                     }
                     ctx.param_values.insert(k.clone(), fc);
                     env.known_constants.insert(k.clone(), fc);
+                    if negative_bound.remove(k).is_some() {
+                        rebound.push((k.clone(), BigVal::from_field_const(fc)));
+                    }
+                }
+                // A negative value (`j--` below zero, `j -= 1` past
+                // it, a descending inner loop that exits at -1) has no
+                // `FieldConst` spelling, so `field_const_iter` skips
+                // it. Leaving the tables alone would keep the
+                // *previous* constant alive and fold later reads to it
+                // (`in * (j + 2)` became `in * 101` for a stale
+                // `j == 99`). Evict the name and bind it to `0 - |v|`
+                // instead, once per value.
+                //
+                // Sign is read off the reduced field value, so a large
+                // constant that was merely in scope (a MiMC round
+                // constant above `p/2`, a template parameter) also
+                // shows up here. It is told apart by the tables still
+                // holding exactly that value: nothing wrote it, so it
+                // keeps its literal `Const` spelling.
+                for (k, v) in cte.negative_iter() {
+                    if k == &var_name {
+                        continue;
+                    }
+                    let fc = v.to_field_const();
+                    if !negative_bound.contains_key(k)
+                        && (ctx.param_values.get(k) == Some(&fc)
+                            || env.known_constants.get(k) == Some(&fc))
+                    {
+                        ctx.param_values.insert(k.clone(), fc);
+                        env.known_constants.insert(k.clone(), fc);
+                        continue;
+                    }
+                    if negative_bound.get(k) != Some(&v) {
+                        negative_bound.insert(k.clone(), v);
+                        rebound.push((k.clone(), v));
+                    }
+                }
+                rebound.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, value) in rebound {
+                    super::compile_time::write_back_loop_var(name, value, span, env, nodes, ctx);
                 }
                 continue;
             }
@@ -358,7 +429,22 @@ fn lower_for_loop_body<'a>(
             let pre_len = nodes.len();
             super::super::lower_stmt(stmt, env, nodes, ctx, pending)?;
             if is_mixed {
-                sync_post_emission(stmt, nodes, pre_len, &mut cte, env);
+                // The statement rebound its vars at runtime, so the
+                // negative write-back above no longer describes them:
+                // forgetting to drop the entry made the next
+                // iteration's identical `j = 0 - 1` look already
+                // emitted, and reads kept resolving to the runtime
+                // binding (`j = in`) instead of -1. Unless the new
+                // binding folded to a constant, `cte` must forget the
+                // var too — otherwise the next var-only statement
+                // writes its stale value back into the tables.
+                let folded = sync_post_emission(stmt, nodes, pre_len, &mut cte, env);
+                for name in &stmt_writes[stmt_idx] {
+                    negative_bound.remove(name);
+                    if !folded && cte.remove(name).is_some() {
+                        evicted.push(name.clone());
+                    }
+                }
             }
             // Splice any Artik `WitnessCall` (or other expression) side
             // effects this statement queued in `ctx.pending_nodes` ahead
@@ -381,7 +467,7 @@ fn lower_for_loop_body<'a>(
     env.known_constants.remove(&var_name);
     // Clean up vars injected during mixed-loop unrolling
     if is_mixed {
-        for name in cte.var_names() {
+        for name in cte.var_names().chain(&evicted) {
             if name != &var_name {
                 env.known_constants.remove(name);
             }

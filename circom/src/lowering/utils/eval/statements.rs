@@ -151,11 +151,15 @@ pub(in crate::lowering::utils) fn eval_stmt(
                 if let Expr::Ident { name, .. } = operand.as_ref() {
                     let current = *vars.get(name.as_str())?;
                     match op {
+                        // Field arithmetic, like `+= 1` / `-= 1`: a raw
+                        // 256-bit step would take `p - 1` (how `-1` is
+                        // stored once it has been through `-=`) to `p`
+                        // instead of `0`.
                         PostfixOp::Increment => {
-                            vars.insert(name.clone(), current.add(BigVal::ONE));
+                            vars.insert(name.clone(), current.field_add(BigVal::ONE));
                         }
                         PostfixOp::Decrement => {
-                            vars.insert(name.clone(), current.sub(BigVal::ONE));
+                            vars.insert(name.clone(), current.field_sub(BigVal::ONE));
                         }
                     }
                     return Some(StmtResult::Continue);

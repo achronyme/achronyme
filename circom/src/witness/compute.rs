@@ -4,7 +4,9 @@ use ir_forge::types::mangle::mangle_nodes;
 use ir_forge::types::{CircuitExpr, CircuitNode, ForRange, ProveIR};
 use memory::{FieldBackend, FieldElement};
 
-use super::error::WitnessError;
+use super::error::{
+    artik_call_error, fault_error, DeferredIf, HintFault, Speculation, WitnessError,
+};
 use super::eval::{eval_const_expr_u64, eval_hint, eval_hint_u64};
 use super::replay::{compute_via_templates, compute_via_templates_env, compute_via_templates_fx};
 use super::slot_env::SlotEnv;
@@ -120,6 +122,7 @@ fn compute_witness_hints_inner<F: FieldBackend>(
         captures,
         &prove_ir.component_bodies,
         memo,
+        &mut Speculation::default(),
     )?;
     Ok(env)
 }
@@ -130,24 +133,30 @@ fn collect_hints_recursive<F: FieldBackend>(
     captures: &HashMap<String, u64>,
     comp_bodies: &HashMap<String, Vec<CircuitNode>>,
     mut memo: Option<&mut artik::ArtikMemo<F>>,
+    spec: &mut Speculation,
 ) -> Result<(), WitnessError> {
+    // `If`s walked on both branches that parked a fault; settled once
+    // this body has been walked (see `Speculation`).
+    let mut deferred: Vec<DeferredIf<&CircuitExpr>> = Vec::new();
     for node in nodes {
         match node {
             CircuitNode::WitnessHint { name, hint, .. } => {
-                if let Some(val) = eval_hint(hint, env) {
+                if let Some(val) = spec.hint_value(eval_hint(hint, env), || name.clone())? {
                     env.insert(name.clone(), val);
                 }
             }
             CircuitNode::WitnessHintIndexed {
                 array, index, hint, ..
             } => {
-                if let (Some(idx), Some(val)) = (eval_hint_u64(index, env), eval_hint(hint, env)) {
+                let idx = spec.hint_value(eval_hint_u64(index, env), || array.clone())?;
+                let val = spec.hint_value(eval_hint(hint, env), || array.clone())?;
+                if let (Some(idx), Some(val)) = (idx, val) {
                     let elem_name = format!("{array}_{idx}");
                     env.insert(elem_name, val);
                 }
             }
             CircuitNode::Let { name, value, .. } => {
-                if let Some(val) = eval_hint(value, env) {
+                if let Ok(val) = eval_hint(value, env) {
                     env.insert(name.clone(), val);
                 }
             }
@@ -157,7 +166,7 @@ fn collect_hints_recursive<F: FieldBackend>(
                 value,
                 ..
             } => {
-                if let (Some(idx), Some(val)) = (eval_hint_u64(index, env), eval_hint(value, env)) {
+                if let (Ok(idx), Ok(val)) = (eval_hint_u64(index, env), eval_hint(value, env)) {
                     let elem_name = format!("{array}_{idx}");
                     env.insert(elem_name, val);
                 }
@@ -185,10 +194,18 @@ fn collect_hints_recursive<F: FieldBackend>(
                             captures,
                             comp_bodies,
                             memo.as_deref_mut(),
+                            spec,
                         )?;
                     }
                 } else {
-                    collect_hints_recursive(body, env, captures, comp_bodies, memo.as_deref_mut())?;
+                    collect_hints_recursive(
+                        body,
+                        env,
+                        captures,
+                        comp_bodies,
+                        memo.as_deref_mut(),
+                        spec,
+                    )?;
                 }
             }
             CircuitNode::If {
@@ -196,44 +213,53 @@ fn collect_hints_recursive<F: FieldBackend>(
                 then_body,
                 else_body,
                 ..
-            } => {
-                if let Some(val) = eval_hint(cond, env) {
-                    if val != FieldElement::<F>::zero() {
-                        collect_hints_recursive(
-                            then_body,
-                            env,
-                            captures,
-                            comp_bodies,
-                            memo.as_deref_mut(),
-                        )?;
+            } => match eval_hint(cond, env) {
+                Ok(val) => {
+                    let taken = if val != FieldElement::<F>::zero() {
+                        then_body
                     } else {
-                        collect_hints_recursive(
-                            else_body,
-                            env,
-                            captures,
-                            comp_bodies,
-                            memo.as_deref_mut(),
-                        )?;
-                    }
-                } else {
+                        else_body
+                    };
+                    collect_hints_recursive(
+                        taken,
+                        env,
+                        captures,
+                        comp_bodies,
+                        memo.as_deref_mut(),
+                        spec,
+                    )?;
+                }
+                Err(HintFault::Unevaluable) => {
+                    // Unknown condition: walk both branches, parking
+                    // any hard fault until the condition is known.
+                    let outer = spec.begin();
                     collect_hints_recursive(
                         then_body,
                         env,
                         captures,
                         comp_bodies,
                         memo.as_deref_mut(),
+                        spec,
                     )?;
+                    let then_fault = spec.take_branch_fault();
                     collect_hints_recursive(
                         else_body,
                         env,
                         captures,
                         comp_bodies,
                         memo.as_deref_mut(),
+                        spec,
                     )?;
+                    let else_fault = spec.take_branch_fault();
+                    spec.end(outer);
+                    deferred.extend(DeferredIf::new(cond, then_fault, else_fault));
                 }
-            }
+                // The condition itself faulted with every operand
+                // known: neither branch can be chosen.
+                Err(fault) => spec.raise(fault_error(fault, "`if` condition"))?,
+            },
             CircuitNode::Assert { expr, message, .. } => {
-                if let Some(val) = eval_hint(expr, env) {
+                if let Ok(val) = eval_hint(expr, env) {
                     if val == FieldElement::<F>::zero() {
                         let msg = message
                             .as_deref()
@@ -259,8 +285,19 @@ fn collect_hints_recursive<F: FieldBackend>(
                 let mut all_resolved = true;
                 for expr in input_signals {
                     match eval_hint(expr, env) {
-                        Some(v) => signal_vec.push(v),
-                        None => {
+                        Ok(v) => signal_vec.push(v),
+                        Err(HintFault::Unevaluable) => {
+                            all_resolved = false;
+                            break;
+                        }
+                        // An argument that faulted with every operand
+                        // known is a failed hint, not a missing input.
+                        Err(fault) => {
+                            let target = output_bindings.first().map_or("<call>", String::as_str);
+                            spec.raise(fault_error(
+                                fault,
+                                &format!("witness hint for `{target}`"),
+                            ))?;
                             all_resolved = false;
                             break;
                         }
@@ -272,13 +309,17 @@ fn collect_hints_recursive<F: FieldBackend>(
 
                 let mut slot_vec: Vec<FieldElement<F>> =
                     vec![FieldElement::<F>::zero(); output_bindings.len()];
-                match memo.as_deref_mut() {
+                let ran = match memo.as_deref_mut() {
                     Some(m) => m.run(program_bytes, &signal_vec, &mut slot_vec),
                     None => artik::execute_into(program_bytes, &signal_vec, &mut slot_vec),
+                };
+                if let Err(e) = ran {
+                    // A fault while executing the call is a failed
+                    // hint like a faulting argument: abort, or park it
+                    // when speculating and leave the outputs unbound.
+                    spec.raise(artik_call_error(&e))?;
+                    continue;
                 }
-                .map_err(|e| WitnessError {
-                    message: format!("Artik witness call failed: {e:?}"),
-                })?;
 
                 for (name, val) in output_bindings.iter().zip(slot_vec.iter()) {
                     env.insert(name.clone(), *val);
@@ -292,7 +333,7 @@ fn collect_hints_recursive<F: FieldBackend>(
                 // (or any compile-time array binding) never materialize in env, breaking
                 // hint propagation through templates that wrap their outputs in a `var`.
                 for (i, elem) in elements.iter().enumerate() {
-                    if let Some(val) = eval_hint(elem, env) {
+                    if let Ok(val) = eval_hint(elem, env) {
                         env.insert(format!("{name}_{i}"), val);
                     }
                 }
@@ -314,7 +355,14 @@ fn collect_hints_recursive<F: FieldBackend>(
                 })?;
                 let subs: HashMap<String, CircuitExpr> = param_subs.iter().cloned().collect();
                 let mangled = mangle_nodes(body, comp_name, &subs);
-                collect_hints_recursive(&mangled, env, captures, comp_bodies, memo.as_deref_mut())?;
+                collect_hints_recursive(
+                    &mangled,
+                    env,
+                    captures,
+                    comp_bodies,
+                    memo.as_deref_mut(),
+                    spec,
+                )?;
             }
             // No witness hints to collect — these emit constraints
             // only, declare slots, or are evaluated structurally.
@@ -322,6 +370,12 @@ fn collect_hints_recursive<F: FieldBackend>(
             | CircuitNode::Expr { .. }
             | CircuitNode::Decompose { .. }
             | CircuitNode::WitnessArrayDecl { .. } => {}
+        }
+    }
+    for pending in deferred {
+        let taken = eval_hint(pending.cond, env).map(|v| v != FieldElement::<F>::zero());
+        if let Some(err) = pending.settle(taken) {
+            spec.raise(err)?;
         }
     }
     Ok(())

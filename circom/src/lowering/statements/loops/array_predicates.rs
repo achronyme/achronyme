@@ -45,12 +45,16 @@ pub(super) fn body_has_indexed_assign_shape(stmts: &[Stmt]) -> bool {
 
 pub(super) fn stmt_has_indexed_assign_shape(stmt: &Stmt) -> bool {
     match stmt {
+        // Tuple targets are flattened to their leaves: `(a[k], z) = …`
+        // writes `a[k]` exactly like `a[k] = …` does.
         Stmt::Substitution {
             target,
             op: AssignOp::Assign,
             ..
-        } => matches!(target, Expr::Index { .. }),
-        Stmt::CompoundAssign { target, .. } => matches!(target, Expr::Index { .. }),
+        }
+        | Stmt::CompoundAssign { target, .. } => {
+            any_write_target(target, &mut |leaf| matches!(leaf, Expr::Index { .. }))
+        }
         Stmt::IfElse {
             then_body,
             else_body,
@@ -77,8 +81,10 @@ pub(super) fn stmt_has_local_var_array_indexed_write(stmt: &Stmt, env: &Lowering
             target,
             op: AssignOp::Assign,
             ..
-        } => is_local_var_array_indexed(target, env),
-        Stmt::CompoundAssign { target, .. } => is_local_var_array_indexed(target, env),
+        }
+        | Stmt::CompoundAssign { target, .. } => {
+            any_write_target(target, &mut |leaf| is_local_var_array_indexed(leaf, env))
+        }
         Stmt::IfElse {
             then_body,
             else_body,

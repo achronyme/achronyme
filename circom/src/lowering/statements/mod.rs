@@ -349,6 +349,29 @@ fn lower_stmt<'a>(
                     )?;
                     let current = CircuitExpr::Var(elem_name.clone());
                     let rhs = lower_expr(value, env, ctx)?;
+                    // The element's value before the write, when it is
+                    // still a known constant: lets the compile-time
+                    // view of the array follow the write.
+                    let folded = if env.known_array_values.contains_key(&array) {
+                        match lower_expr(target, env, ctx)? {
+                            known @ CircuitExpr::Const(_) => Some(substitution::compound_to_binop(
+                                *op,
+                                &known,
+                                rhs.clone(),
+                                span,
+                            )?),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    substitution::sync_known_array_element(
+                        &array,
+                        &idx_refs,
+                        folded.as_ref(),
+                        env,
+                        ctx,
+                    );
                     let bin_op = substitution::compound_to_binop(*op, &current, rhs, span)?;
                     nodes.push(CircuitNode::Let {
                         name: elem_name,
@@ -427,7 +450,7 @@ fn lower_stmt<'a>(
                     span,
                 ));
             }
-            eval_while_compile_time(condition, &body.stmts, false, env, ctx, span)?;
+            eval_while_compile_time(condition, &body.stmts, false, env, nodes, ctx, span)?;
         }
 
         Stmt::DoWhile {
@@ -442,7 +465,7 @@ fn lower_stmt<'a>(
                     span,
                 ));
             }
-            eval_while_compile_time(condition, &body.stmts, true, env, ctx, span)?;
+            eval_while_compile_time(condition, &body.stmts, true, env, nodes, ctx, span)?;
         }
 
         // ── Assert ──────────────────────────────────────────────────

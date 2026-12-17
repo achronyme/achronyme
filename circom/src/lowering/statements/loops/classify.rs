@@ -14,6 +14,8 @@ use super::*;
 pub(in crate::lowering::statements) enum LoopLowering {
     /// Body contains `component c[i] = Template()` or similar, where
     /// component inlining needs a concrete numeric `i` at lowering time.
+    /// Also the strategy for a body that instantiates an anonymous
+    /// component (`T()(x)`): one instance per iteration.
     ComponentArrayOps,
 
     /// Body references compile-time arrays (`C[i]`, `M[i][j]`) that
@@ -141,6 +143,17 @@ pub(in crate::lowering::statements) fn classify_loop_body(
         || body_writes_to_subcomponent_array(stmts, env, loop_var)
     {
         return Some(LoopLowering::IndexedAssignmentLoop);
+    }
+
+    // An anonymous component (`(w, z) = Inv()(in + k);`) is a fresh
+    // instance per iteration. Left rolled, the single lowered body
+    // would share one `_anon_<id>` across every iteration (its input
+    // wired to a different value each time) and reject the honest
+    // witness. The outer-var gate above already unrolls the shape
+    // whose targets are declared outside the loop; this one covers
+    // loop-local targets.
+    if body_has_anon_component(stmts) {
+        return Some(LoopLowering::ComponentArrayOps);
     }
 
     // Inlined sub-template bodies use a fresh `LoweringEnv` whose

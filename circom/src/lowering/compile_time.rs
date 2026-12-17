@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use ir_forge::types::FieldConst;
 
-use super::utils::BigVal;
+use super::utils::{BigVal, FieldSigned};
 
 /// A merged view over the compile-time variables available during a
 /// loop unroll. `BigVal` is the canonical form; `FieldConst` is a
@@ -73,20 +73,36 @@ impl CompileTimeEnv {
         self.vars.contains_key(name)
     }
 
-    /// Iterate all `(name, FieldConst)` pairs for vars that round-trip
-    /// through `FieldConst` losslessly. Negative `BigVal`s are skipped
-    /// because `FieldConst` has no sign bit — writing a negative
-    /// compile-time var into `env.known_constants` and reading it back
-    /// would flip it to a huge positive field element. See the
+    /// Iterate all `(name, FieldConst)` pairs for vars whose value is
+    /// non-negative under circom's signed reading of the field
+    /// ([`BigVal::field_signed`]). The value is reduced into `[0, p)`
+    /// first, so the `FieldConst` is always a valid BN254 element.
+    /// Negative values are skipped because `FieldConst` has no sign
+    /// bit — writing a negative compile-time var into
+    /// `env.known_constants` and reading it back would flip it to a
+    /// huge positive field element. See the
     /// `negative_bigval_roundtrip_preserves_sign` test.
     pub(super) fn field_const_iter(&self) -> impl Iterator<Item = (&String, FieldConst)> + '_ {
-        self.vars.iter().filter_map(|(k, v)| {
-            if v.is_negative() {
-                None
-            } else {
-                Some((k, v.to_field_const()))
-            }
-        })
+        self.vars
+            .iter()
+            .filter_map(|(k, v)| match v.field_signed() {
+                FieldSigned::NonNegative(fc) => Some((k, fc)),
+                FieldSigned::Negative(_) => None,
+            })
+    }
+
+    /// The complement of [`Self::field_const_iter`]: every var whose
+    /// current value is negative, with the value reduced into
+    /// `(p/2, p)`. Sign is decided on the reduced value, never on the
+    /// representation: `p - 1` (what `k -= 2` leaves from `1`) and
+    /// two's-complement `-1` are the same negative here.
+    pub(super) fn negative_iter(&self) -> impl Iterator<Item = (&String, BigVal)> + '_ {
+        self.vars
+            .iter()
+            .filter_map(|(k, v)| match v.field_signed() {
+                FieldSigned::Negative(_) => Some((k, v.to_field_canonical())),
+                FieldSigned::NonNegative(_) => None,
+            })
     }
 
     /// Names of all tracked variables. Used by the loop unroll cleanup
@@ -140,6 +156,50 @@ mod tests {
         let names: Vec<&String> = env.field_const_iter().map(|(k, _)| k).collect();
         assert_eq!(names.len(), 1);
         assert_eq!(names[0], "pos");
+    }
+
+    /// Sign is read off the reduced value, not off bit 255.
+    #[test]
+    fn iters_classify_by_reduced_field_value() {
+        let p = bn254_modulus();
+        let mut env = CompileTimeEnv::new();
+        // `p - 1` out of `field_sub`: bit 255 clear, yet it is `-1`.
+        env.insert("field_neg", BigVal::ONE.field_sub(BigVal::from_u64(2)));
+        // An unreduced `p` is `0`.
+        env.insert("unreduced", p);
+        // `1 << 255`: bit 255 set, magnitude `2^255 >= p` unreduced.
+        env.insert("top_bit", BigVal([0, 0, 0, 1 << 63]));
+
+        let pos: HashMap<&String, FieldConst> = env.field_const_iter().collect();
+        let neg: HashMap<&String, BigVal> = env.negative_iter().collect();
+        assert_eq!(pos.len() + neg.len(), 3);
+        assert_eq!(pos.get(&"unreduced".to_string()), Some(&FieldConst::zero()));
+        assert_eq!(
+            neg.get(&"field_neg".to_string()),
+            Some(&p.sub(BigVal::ONE)),
+            "p - 1 is negative"
+        );
+        // Whatever side a value lands on, it is a valid BN254 element.
+        for fc in pos.values() {
+            assert!(fc.to_field::<memory::Bn254Fr>().is_some());
+        }
+        for v in neg.values() {
+            assert!(v.to_field_const().to_field::<memory::Bn254Fr>().is_some());
+        }
+        // `1 << 255` reduces strictly below `p` and its magnitude is a
+        // valid element too.
+        match BigVal([0, 0, 0, 1 << 63]).field_signed() {
+            FieldSigned::Negative(mag) | FieldSigned::NonNegative(mag) => {
+                assert!(mag.to_field::<memory::Bn254Fr>().is_some());
+            }
+        }
+    }
+
+    fn bn254_modulus() -> BigVal {
+        use memory::FieldBackend;
+        BigVal::from_field_const(FieldConst::from_le_bytes(
+            memory::Bn254Fr::modulus_le_bytes(),
+        ))
     }
 
     #[test]

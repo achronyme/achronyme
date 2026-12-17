@@ -66,6 +66,12 @@ pub struct LoweringEnv {
     /// like `var C[n] = POSEIDON_C(t)`.  Used to resolve `C[expr]`
     /// to a field constant during lowering.
     pub known_array_values: HashMap<String, EvalValue>,
+    /// `var`s of this template declared with a nested (2D+) array
+    /// literal that the body also writes element-wise. Fixed for the
+    /// whole body (computed once from the AST). Their declaration
+    /// materialises per-element slots; every other nested literal
+    /// stays a pure `known_array_values` table.
+    pub written_nested_literals: HashSet<String>,
     /// `true` if this env is for an inlined sub-template body
     /// (constructed in `components::lower_component_decl`). Sub-template
     /// envs are freshly built without the parent's signal-array
@@ -90,6 +96,7 @@ impl LoweringEnv {
             known_constants: HashMap::new(),
             bound_const_vars: HashMap::new(),
             known_array_values: HashMap::new(),
+            written_nested_literals: HashSet::new(),
             is_inlined: false,
         }
     }
