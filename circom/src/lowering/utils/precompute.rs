@@ -150,7 +150,7 @@ fn try_bind_precomputed(
 }
 
 /// Evaluate an expression to FieldConst with support for indexing into known arrays.
-pub(super) fn const_eval_with_arrays(
+pub fn const_eval_with_arrays(
     expr: &Expr,
     params: &HashMap<String, FieldConst>,
     arrays: &HashMap<String, EvalValue>,

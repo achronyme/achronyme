@@ -190,15 +190,27 @@ pub(super) fn lower_var_assign<'a>(
     //
     // IMPORTANT: lower the RHS *before* evicting stale entries for `name` so
     // self-referencing assignments like `x = x + sig` still see `x`'s old value.
+    //
+    // `known_constants` drives `Ident` folding in `lower_expr`. An entry
+    // there can predate this assignment (`precompute_all` seeds it from
+    // the first top-level `X = expr;` of a `var X;`, evaluated against
+    // the *initial* value of every other var), so refresh it — only if
+    // it already exists — or later reads fold to the stale constant.
     let lowered = if let Some(val) = crate::lowering::utils::const_eval_ctx(value, ctx, env) {
         ctx.param_values.insert(name.clone(), val);
         env.bound_const_vars.insert(name.clone(), val);
+        if let Some(slot) = env.known_constants.get_mut(&name) {
+            *slot = val;
+        }
         CircuitExpr::Const(val)
     } else {
         let lowered = lower_expr(value, env, ctx)?;
         if let Some(val) = crate::lowering::const_fold::try_fold_const(&lowered) {
             ctx.param_values.insert(name.clone(), val);
             env.bound_const_vars.insert(name.clone(), val);
+            if let Some(slot) = env.known_constants.get_mut(&name) {
+                *slot = val;
+            }
         } else {
             // Reassigned to a runtime/signal expression — evict any stale
             // compile-time value so subsequent const_eval_ctx lookups don't

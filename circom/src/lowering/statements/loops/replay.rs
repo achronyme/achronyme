@@ -127,6 +127,33 @@ pub(super) fn memoize_loop<'a>(
         Some(&*env),
     );
 
+    // Compile-time state of every `var` the body writes or declares,
+    // as the capture left it. `EnvFootprint` is additive-only and does
+    // not track `bound_const_vars` at all, so the wholesale
+    // `*env = pre_env` reset below would resurrect the PRE-loop value
+    // of a `var` the body reassigned or evicted (`var w = 1; for (…)
+    // { w = k; } w = w + 10;` folding to 11). `is_memoizable` only
+    // admits bodies whose compile-time `var` state is the same after
+    // every iteration (no carried reads, no branch on the loop var),
+    // so the capture's end state is also the loop's end state and is
+    // re-applied on top of the reset. `ctx.param_values` is not part
+    // of `env` and already holds the capture's end state.
+    let touched_vars: Vec<String> = {
+        let mut names = body_written_var_names(&body.stmts);
+        names.extend(body_declared_var_names(&body.stmts));
+        names.remove(var_name);
+        names.into_iter().collect()
+    };
+    let var_state_after_capture: Vec<(String, Option<FieldConst>, Option<FieldConst>)> =
+        touched_vars
+            .into_iter()
+            .map(|name| {
+                let bound = env.bound_const_vars.get(&name).copied();
+                let known = env.known_constants.get(&name).copied();
+                (name, bound, known)
+            })
+            .collect();
+
     // Reset env to its pre-iter state. Capture left placeholder-named
     // entries (`Sigma0_$LV0$`) in env; replay rewrites them to the
     // concrete iter names (`Sigma0_0`, `Sigma0_1`, …) by re-applying
@@ -135,6 +162,16 @@ pub(super) fn memoize_loop<'a>(
     // substituted ones, leaking placeholder strings into post-loop
     // resolution (collect_value_component_refs, env.resolve, etc.).
     *env = pre_env;
+    for (name, bound, known) in var_state_after_capture {
+        match bound {
+            Some(fc) => env.bound_const_vars.insert(name.clone(), fc),
+            None => env.bound_const_vars.remove(&name),
+        };
+        match known {
+            Some(fc) => env.known_constants.insert(name, fc),
+            None => env.known_constants.remove(&name),
+        };
+    }
 
     // Replay iters `start..end`. The iter-`start` re-application is
     // what the legacy unroll did at iter-`start` exit; we already

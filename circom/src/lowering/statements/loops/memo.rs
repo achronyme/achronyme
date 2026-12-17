@@ -78,6 +78,11 @@ pub(super) struct MemoPlan {
 ///     iter-0's footprint would seed `known_constants` with iter-0's
 ///     value of `x`, then every replay iter would read the stale value
 ///     instead of recomputing.
+///   - **`if` on the loop var or on a body-written `var`**: the
+///     capture cannot fold the condition (the loop var is a
+///     placeholder), so it would lower both branches as a runtime
+///     `If` and lose the per-iteration compile-time `var` state the
+///     direct unroll keeps (`w = 5; if (k == 0) { w = 9; } var y = w;`).
 ///   - **Nested for/while bound depending on the loop var**: the
 ///     bound resolves to a `Capture(loop_var)` or expression — under
 ///     memoization it would carry `LoopVar(token)`, which
@@ -154,6 +159,22 @@ pub(super) fn is_memoizable(
         return None;
     }
     if body_has_state_carrying_var_mutation(body) {
+        return None;
+    }
+    // Carries the rule above cannot see: a written `var` read before
+    // its in-iteration reset through another name (`var t = a + b;
+    // a = b; b = t;`), a bare `w++`, or a read-then-write ordering.
+    // Replaying iteration `start`'s captured (and constant-folded)
+    // nodes would freeze the carried value at its first-iteration
+    // state.
+    if body_has_loop_carried_read(body) {
+        return None;
+    }
+    // An `if` on the loop variable (or on a `var` the body writes)
+    // folds to one branch per iteration under the direct unroll; the
+    // capture sees a placeholder, takes the runtime-`If` path and
+    // drops the taken branch's compile-time `var` state.
+    if body_branches_on_loop_state(body, loop_var) {
         return None;
     }
     // MVP-conservative gates. Each one excludes a class of bodies that

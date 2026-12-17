@@ -38,6 +38,11 @@ pub(in crate::lowering::statements) enum LoopLowering {
     /// at lowering so every per-iteration expansion sees a concrete
     /// `i`. Example: SHA-256 `paddedIn[k] <-- 0` (write) and
     /// `sigmaPlus.sum.in[i] <== prior[i]` (read + write).
+    ///
+    /// Also the strategy for any body that writes a `var` declared
+    /// outside the loop (`w = w + 10`, `w++`, `acc += x`), with or
+    /// without signal ops: the loop-carried value only survives when
+    /// each iteration is lowered in sequence.
     IndexedAssignmentLoop,
 }
 
@@ -49,7 +54,9 @@ pub(in crate::lowering::statements) enum LoopLowering {
 /// on compile-time eval semantics that preempt a pure indexed-
 /// assignment classification; `IndexedAssignmentLoop` is the
 /// catch-all for loops whose only lowering-time requirement is
-/// concrete indices in assignment targets.
+/// concrete indices in assignment targets — and for every loop whose
+/// body writes a `var` declared outside the loop (a loop-carried
+/// value the rolled form cannot represent), signal ops or not.
 pub(in crate::lowering::statements) fn classify_loop_body(
     stmts: &[Stmt],
     env: &LoweringEnv,
@@ -98,12 +105,23 @@ pub(in crate::lowering::statements) fn classify_loop_body(
     // The rolled-loop path below cannot soundly represent two
     // body shapes; both must fall through to unrolling here.
     //
-    // **Outer-scope `var` accumulator** — a `var` declared outside
-    // the loop and updated inside (`acc += body[i] * coef`) escapes
-    // the loop. The instantiator's body-once symbolic walk
-    // collapses the accumulator's SSA chain (e.g. `0 + x*1 → x`)
-    // and leaks the body-local SsaVar into the outer env, producing
-    // a stream the walker rejects with `UndefinedSsaVar`.
+    // **Outer-scope `var` write** — a `var` declared outside the loop
+    // and written inside (`acc += body[i] * coef`, `w = w + 10`,
+    // `w++`, `e = e + e`) escapes the loop. A rolled
+    // `CircuitNode::For` lowers its body exactly once, so:
+    //   - the lowering-time constant tracking (`bound_const_vars` /
+    //     `param_values`) only ever sees the first iteration's value
+    //     (`w = w + 10` from 5 folds to `Const(15)` and stays there);
+    //   - the instantiator's symbolic replay resets every
+    //     body-defined SSA var to its pre-loop binding before each
+    //     iteration, dropping the loop carry;
+    //   - with a `SymbolicArrayRead` on the RHS the accumulator's SSA
+    //     chain collapses (`0 + x*1 → x`) and leaks a body-local
+    //     SsaVar into the outer env (`UndefinedSsaVar`).
+    // The gate is UNCONDITIONAL: it applies to var-only bodies as
+    // well as bodies with signal ops. Leaving a var-only accumulator
+    // loop rolled silently emitted the single-iteration constant into
+    // the constraint system (soundness audit finding C1).
     //
     // **Sub-component array write** — `<comp>.<arr>[i] <== ...` to
     // a scalar sub-component's input array. Sub-component arrays
@@ -115,11 +133,15 @@ pub(in crate::lowering::statements) fn classify_loop_body(
     //
     // Classifier-ordering invariant: BOTH predicates run *after*
     // `MixedSignalVar` / `ComponentArrayOps` / `KnownArrayRefs`
-    // have already preempted. SHA-256's nested sub-component
-    // wirings hit `ComponentArrayOps` on the outer `for(i)` and
-    // never reach this gate; do not reorder.
-    let writes_outer_var = body_writes_to_outer_scope_var(stmts, env, loop_var)
-        || body_writes_to_subcomponent_array(stmts, env, loop_var);
+    // have already preempted (all three unroll at lowering time, so
+    // the carry is preserved there too). SHA-256's nested
+    // sub-component wirings hit `ComponentArrayOps` on the outer
+    // `for(i)` and never reach this gate; do not reorder.
+    if body_writes_to_outer_scope_var(stmts, env, loop_var)
+        || body_writes_to_subcomponent_array(stmts, env, loop_var)
+    {
+        return Some(LoopLowering::IndexedAssignmentLoop);
+    }
 
     // Inlined sub-template bodies use a fresh `LoweringEnv` whose
     // signal-array declarations and component bindings are not
@@ -127,10 +149,9 @@ pub(in crate::lowering::statements) fn classify_loop_body(
     // the array to be in scope as a `WitnessArrayDecl` at the
     // *outer* template's instantiation time, which doesn't hold
     // across inline boundaries; force unroll for any indexed-
-    // assignment loop in an inlined env. The outer template's own
-    // loops are unaffected — they're classified with
-    // `is_inlined = false` and follow the env-aware
-    // `writes_outer_var` rule.
+    // assignment or signal-op loop in an inlined env. The outer
+    // template's own loops are unaffected — they're classified with
+    // `is_inlined = false`.
     let must_unroll_for_inline = env.is_inlined;
 
     if body_has_loop_var_indexed_assignments(stmts, loop_var) {
@@ -138,12 +159,11 @@ pub(in crate::lowering::statements) fn classify_loop_body(
         // Stage 3) carries loop-var-indexed signal writes through to
         // bytecode without unrolling at lowering time. Keep the loop
         // rolled and let `lower_for` emit a `CircuitNode::For` —
-        // unless the body also writes outer-scope vars / sub-component
-        // arrays, or we're in an inlined sub-template context, in
-        // which case the symbolic path can't represent the write
-        // (the array isn't a `WitnessArrayDecl` visible to the outer
+        // unless we're in an inlined sub-template context, in which
+        // case the symbolic path can't represent the write (the array
+        // isn't a `WitnessArrayDecl` visible to the outer
         // instantiator).
-        if must_unroll_for_inline || writes_outer_var {
+        if must_unroll_for_inline {
             return Some(LoopLowering::IndexedAssignmentLoop);
         }
         return None;
@@ -152,13 +172,16 @@ pub(in crate::lowering::statements) fn classify_loop_body(
     // witness hints, component wiring) follows the same gate. Loops
     // whose body is symbolic-clean stay rolled as `CircuitNode::For`
     // and the walker handles them via `SymbolicIndexedEffect` +
-    // per-iter unrolling. Loops with only compile-time `var`
-    // arithmetic (accumulators, counters) likewise remain rolled.
+    // per-iter unrolling.
     if body_has_any_signal_ops(stmts) {
-        if must_unroll_for_inline || writes_outer_var {
+        if must_unroll_for_inline {
             return Some(LoopLowering::IndexedAssignmentLoop);
         }
         return None;
     }
+    // Only bodies that write no outer-scope `var` reach this point:
+    // loop-local scratch (`var t = i * 2;`), `log` / `assert`, or an
+    // empty body. Nothing escapes the loop, so it is safe to leave
+    // rolled.
     None
 }

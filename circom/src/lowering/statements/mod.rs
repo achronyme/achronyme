@@ -484,7 +484,7 @@ fn lower_stmt<'a>(
 
         // ── Bare expression statement ───────────────────────────────
         Stmt::Expr { expr, span } => {
-            lower_expr_stmt(expr, span, nodes)?;
+            lower_expr_stmt(expr, span, env, nodes, ctx)?;
         }
 
         // ── Error recovery placeholder ──────────────────────────────

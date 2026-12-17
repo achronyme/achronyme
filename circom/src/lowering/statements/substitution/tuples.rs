@@ -204,6 +204,11 @@ fn lower_anon_component_tuple(
                 });
             }
             AssignOp::Assign => {
+                // The `var` now holds a component output: whatever
+                // compile-time value it had is dead.
+                ctx.param_values.remove(&target_name);
+                env.known_constants.remove(&target_name);
+                env.bound_const_vars.remove(&target_name);
                 nodes.push(CircuitNode::Let {
                     name: target_name,
                     value: comp_output,

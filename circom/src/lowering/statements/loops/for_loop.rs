@@ -4,6 +4,10 @@ use super::*;
 ///
 /// Circom for loops must have deterministic bounds for circuit compilation.
 /// We try to extract `for (var i = start; i < end; i++)` patterns.
+///
+/// `for (j = 0; …)` over a pre-declared `var j` additionally leaves
+/// `j` bound to its exit value once the loop is done — see
+/// [`bind_predeclared_iterator_exit`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     init: &Stmt,
@@ -16,6 +20,123 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     ctx: &mut LoweringContext<'a>,
     pending: &mut HashMap<String, PendingComponent<'a>>,
 ) -> Result<(), LoweringError> {
+    let predeclared = match init {
+        Stmt::Substitution { target, .. } => extract_target_name(target),
+        _ => None,
+    };
+    if let Some(name) = &predeclared {
+        // The header re-initialises `j`: whatever compile-time value
+        // it held before the loop is dead from here on. Inside the
+        // body the iterator resolves through `known_constants` (direct
+        // unroll), the memoization placeholder, or the instantiator's
+        // loop binding — never through the stale pre-loop entries,
+        // which `const_eval_ctx` and `lower_expr` would otherwise
+        // consult. The direct unroll seeds its own `known_constants`
+        // entry per iteration and restores this (absent) one after.
+        ctx.param_values.remove(name);
+        env.bound_const_vars.remove(name);
+        env.known_constants.remove(name);
+    }
+    let exit = lower_for_loop_body(init, condition, step, body, span, env, nodes, ctx, pending)?;
+    if let Some(name) = predeclared {
+        bind_predeclared_iterator_exit(name, exit, span, env, nodes, ctx);
+    }
+    Ok(())
+}
+
+/// Rebind a pre-declared loop iterator to the value it holds when the
+/// loop exits.
+///
+/// `var j; for (j = 0; j < 4; j++) { … }` leaves `j == 4` in Circom —
+/// the iterator outlives the loop, unlike `for (var j = 0; …)`. Every
+/// lowering strategy scopes the iterator to the loop (the unroll
+/// drops its `known_constants` entry, the instantiator restores the
+/// pre-loop binding of a rolled loop's variable), so without this
+/// trailing `Let` a later read of `j` saw the pre-loop value, or no
+/// binding at all. The witness replay follows the same `Let`.
+///
+/// `exit` is `None` when the bound is not known at lowering time (a
+/// rolled loop over an unresolved capture); the compile-time tables
+/// are then left without an entry for `j` rather than a wrong one.
+fn bind_predeclared_iterator_exit(
+    name: String,
+    exit: Option<IteratorExit>,
+    span: &diagnostics::Span,
+    env: &mut LoweringEnv,
+    nodes: &mut Vec<CircuitNode>,
+    ctx: &mut LoweringContext<'_>,
+) {
+    let value = match exit {
+        Some(IteratorExit::Value(value)) => {
+            ctx.param_values.insert(name.clone(), value);
+            env.bound_const_vars.insert(name.clone(), value);
+            // Keep an existing `known_constants` entry in step; never
+            // create one (it would turn `Ident` folding on for `j`).
+            if let Some(slot) = env.known_constants.get_mut(&name) {
+                *slot = value;
+            }
+            CircuitExpr::Const(value)
+        }
+        // `-1` has no field-independent `FieldConst` spelling; emit it
+        // as `0 - 1` for the instantiator to fold in the target field
+        // and keep it out of the lowering-time constant tables.
+        Some(IteratorExit::MinusOne) => {
+            env.known_constants.remove(&name);
+            CircuitExpr::BinOp {
+                op: CircuitBinOp::Sub,
+                lhs: Box::new(CircuitExpr::Const(FieldConst::zero())),
+                rhs: Box::new(CircuitExpr::Const(FieldConst::one())),
+            }
+        }
+        None => {
+            env.known_constants.remove(&name);
+            return;
+        }
+    };
+    nodes.push(CircuitNode::Let {
+        name,
+        value,
+        span: Some(SpanRange::from_span(span)),
+    });
+}
+
+/// Value of a loop iterator once the loop condition first fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IteratorExit {
+    Value(FieldConst),
+    /// A descending loop that ran down through 0 (`i != -1`, `i >= 0`).
+    MinusOne,
+}
+
+fn iterator_exit_value(start: u64, end: u64, is_descending: bool) -> IteratorExit {
+    if is_descending {
+        // Runs `start, start - 1, …, end`, then stops at `end - 1`.
+        if start < end {
+            IteratorExit::Value(FieldConst::from_u64(start))
+        } else if end == 0 {
+            IteratorExit::MinusOne
+        } else {
+            IteratorExit::Value(FieldConst::from_u64(end - 1))
+        }
+    } else {
+        IteratorExit::Value(FieldConst::from_u64(end.max(start)))
+    }
+}
+
+/// [`lower_for_loop`] proper. Returns the iterator's exit value when
+/// it is known at lowering time.
+#[allow(clippy::too_many_arguments)]
+fn lower_for_loop_body<'a>(
+    init: &Stmt,
+    condition: &Expr,
+    step: &Stmt,
+    body: &'a ast::Block,
+    span: &diagnostics::Span,
+    env: &mut LoweringEnv,
+    nodes: &mut Vec<CircuitNode>,
+    ctx: &mut LoweringContext<'a>,
+    pending: &mut HashMap<String, PendingComponent<'a>>,
+) -> Result<Option<IteratorExit>, LoweringError> {
     // Extract loop variable and start value from init
     let (var_name, start) = match init {
         Stmt::VarDecl {
@@ -127,11 +248,16 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     //   to break the replication — see its body for the discriminator
     //   that excludes components also wired by the body.
     let Some(strategy) = classify_loop_body(&body.stmts, env, &var_name) else {
-        return emit_for_node(var_name, bound, start, body, span, env, nodes, ctx, pending);
+        let exit = resolve_bound_to_u64(&bound, env, ctx, span)
+            .ok()
+            .map(|end| iterator_exit_value(start, end, is_descending));
+        emit_for_node(var_name, bound, start, body, span, env, nodes, ctx, pending)?;
+        return Ok(exit);
     };
 
     let is_mixed = strategy == LoopLowering::MixedSignalVar;
     let end = resolve_bound_to_u64(&bound, env, ctx, span)?;
+    let exit = Some(iterator_exit_value(start, end, is_descending));
 
     // Memoized unroll. Capture iter `start` with the loop variable
     // held as a `LoopVar(token)` placeholder; replay each remaining
@@ -146,9 +272,10 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     // descending loops fall through to the direct unroll below.
     if !is_descending && r1pp_enabled() {
         if let Some(plan) = is_memoizable(strategy, &body.stmts, &var_name, start, end) {
-            return memoize_loop(
+            memoize_loop(
                 &var_name, start, end, body, span, env, nodes, ctx, pending, plan,
-            );
+            )?;
+            return Ok(exit);
         }
     }
 
@@ -261,5 +388,5 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
         }
     }
 
-    Ok(())
+    Ok(exit)
 }

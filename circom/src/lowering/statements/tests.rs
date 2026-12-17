@@ -154,12 +154,13 @@ fn if_without_else() {
 
 #[test]
 fn for_loop_with_literal_bounds() {
-    // Pure var-only body: `classify_loop_body` returns `None`
-    // and the loop stays as a `CircuitNode::For`. A body with
-    // any signal op would be unrolled at lowering by the
-    // `IndexedAssignmentLoop` catch-all.
+    // Pure var-only body that writes nothing outside the loop:
+    // `classify_loop_body` returns `None` and the loop stays as a
+    // `CircuitNode::For`. (The body used to be `sum = sum + 1` over an
+    // outer `sum`; keeping that rolled was soundness finding C1 — see
+    // `for_loop_outer_var_accumulator_is_unrolled` below.)
     let nodes =
-        lower_template("var sum = 0; for (var i = 0; i < 8; i++) { sum = sum + 1; }").unwrap();
+        lower_template("var sum = 0; for (var i = 0; i < 8; i++) { var t = i + 1; }").unwrap();
     let for_node = nodes
         .iter()
         .find(|n| matches!(n, CircuitNode::For { .. }))
@@ -178,8 +179,11 @@ fn for_loop_with_literal_bounds() {
 
 #[test]
 fn for_loop_le_condition() {
+    // Loop-local body so the loop stays a `For` node and the range
+    // extraction is observable (an outer-`var` accumulator body is
+    // unrolled at lowering — finding C1).
     let nodes =
-        lower_template("var sum = 0; for (var i = 0; i <= 7; i++) { sum = sum + 1; }").unwrap();
+        lower_template("var sum = 0; for (var i = 0; i <= 7; i++) { var t = i + 1; }").unwrap();
     let for_node = nodes
         .iter()
         .find(|n| matches!(n, CircuitNode::For { .. }))
@@ -248,6 +252,106 @@ fn reverse_signal_assign() {
     let nodes = lower_template("signal inv; a --> inv;").unwrap();
     assert_eq!(nodes.len(), 1);
     assert!(matches!(&nodes[0], CircuitNode::WitnessHint { name, .. } if name == "inv"));
+}
+
+#[test]
+fn for_loop_outer_var_accumulator_is_unrolled() {
+    // C1: a var-only loop that updates an outer `var` must not stay a
+    // rolled `For` — each iteration is lowered in sequence and the
+    // compile-time value follows the carry.
+    for (src, name, expected) in [
+        (
+            "var w = 5; for (var k = 0; k < 3; k++) { w = w + 10; }",
+            "w",
+            35u64,
+        ),
+        (
+            "var w = 5; for (var k = 0; k <= 2; k++) { w = w + 10; }",
+            "w",
+            35,
+        ),
+        ("var w = 0; for (var k = 0; k < 3; k++) { w++; }", "w", 3),
+        ("var w = 0; for (var k = 0; k < 3; k++) { ++w; }", "w", 3),
+        ("var w = 9; for (var k = 0; k < 3; k++) { w--; }", "w", 6),
+        (
+            "var e = 1; for (var k = 0; k < 3; k++) { e = e + e; }",
+            "e",
+            8,
+        ),
+        (
+            "var w = 0; for (var k = 0; k < 3; k++) { w = w + k; }",
+            "w",
+            3,
+        ),
+        (
+            "var w = 1; for (var k = 0; k < 3; k++) { w = w * 2 + k; }",
+            "w",
+            12,
+        ),
+        (
+            "var w = 0; for (var k = 0; k < 8; k++) { w = w + 1; }",
+            "w",
+            8,
+        ),
+        ("var w = 0; for (var k = 0; k < 8; k++) { w++; }", "w", 8),
+    ] {
+        let nodes = lower_template(src).unwrap();
+        assert!(
+            !nodes.iter().any(|n| matches!(n, CircuitNode::For { .. })),
+            "outer-var accumulator loop must be unrolled at lowering: {src}",
+        );
+        let last = nodes
+            .iter()
+            .rev()
+            .find_map(|n| match n {
+                CircuitNode::Let { name: n, value, .. } if n == name => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no Let for `{name}` in {src}"));
+        assert_eq!(
+            crate::lowering::const_fold::try_fold_const(last),
+            Some(ir_forge::types::FieldConst::from_u64(expected)),
+            "final compile-time value of `{name}` in {src}",
+        );
+    }
+}
+
+#[test]
+fn for_loop_empty_range_outer_var_write_emits_nothing() {
+    // Zero iterations: the body is never lowered, so the outer `var`
+    // keeps its pre-loop value and no `For` node is left behind.
+    let nodes = lower_template("var w = 5; for (var k = 0; k < 0; k++) { w = 99; }").unwrap();
+    assert_eq!(
+        nodes.len(),
+        1,
+        "only `var w = 5` should be emitted: {nodes:?}"
+    );
+    assert!(matches!(
+        &nodes[0],
+        CircuitNode::Let { name, value: CircuitExpr::Const(c), .. }
+            if name == "w" && *c == ir_forge::types::FieldConst::from_u64(5)
+    ));
+}
+
+#[test]
+fn increment_keeps_compile_time_value_in_sync() {
+    // `w++` must advance the compile-time value the same way
+    // `w = w + 1` does, so a later read does not fold to the stale
+    // pre-increment constant.
+    let nodes = lower_template("var w = 0; w++; w++; var z = w;").unwrap();
+    let z = nodes
+        .iter()
+        .find_map(|n| match n {
+            CircuitNode::Let { name, value, .. } if name == "z" => Some(value),
+            _ => None,
+        })
+        .expect("Let z");
+    // `z` either folds to 2 or reads the SSA binding of `w`; it must
+    // never fold to the stale 0.
+    match crate::lowering::const_fold::try_fold_const(z) {
+        Some(c) => assert_eq!(c, ir_forge::types::FieldConst::from_u64(2)),
+        None => assert!(matches!(z, CircuitExpr::Var(n) if n == "w"), "{z:?}"),
+    }
 }
 
 // ── Postfix ops in expression statements ────────────────────────

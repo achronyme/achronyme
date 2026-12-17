@@ -93,6 +93,45 @@ pub(super) fn lower_if_else<'a>(
                 ctx.param_values.remove(k);
             }
         }
+        // Both branches were lowered against isolated copies of the
+        // compile-time state, so `env` / `ctx.param_values` still hold
+        // the PRE-`if` value of every `var` a branch assigns. Which
+        // branch runs is not known here: evict those names from all
+        // three constant tables so later reads go through the SSA
+        // binding the `If` node produces instead of folding to the
+        // stale pre-`if` constant (`w = 5; if (c) { w = 9; } var y = w;`
+        // must not fold `y` to 5).
+        //
+        // A `var c = 9;` inside a branch rebinds an outer `c` the same
+        // way an assignment does, so declared names are evicted too —
+        // as is any name whose `bound_const_vars` entry a branch left
+        // different from the pre-`if` one.
+        let mut branch_written = super::loops::body_written_var_names(&then_body.stmts);
+        branch_written.extend(super::loops::body_declared_var_names(&then_body.stmts));
+        let else_stmts: &[ast::Stmt] = match else_body {
+            Some(ElseBranch::Block(block)) => &block.stmts,
+            Some(ElseBranch::IfElse(if_stmt)) => std::slice::from_ref(if_stmt.as_ref()),
+            None => &[],
+        };
+        branch_written.extend(super::loops::body_written_var_names(else_stmts));
+        branch_written.extend(super::loops::body_declared_var_names(else_stmts));
+        for branch in [&then_env, &else_env] {
+            for (k, v) in &branch.bound_const_vars {
+                if env.bound_const_vars.get(k) != Some(v) {
+                    branch_written.insert(k.clone());
+                }
+            }
+            for k in env.bound_const_vars.keys() {
+                if !branch.bound_const_vars.contains_key(k) {
+                    branch_written.insert(k.clone());
+                }
+            }
+        }
+        for name in &branch_written {
+            ctx.param_values.remove(name);
+            env.known_constants.remove(name);
+            env.bound_const_vars.remove(name);
+        }
         nodes.push(CircuitNode::If {
             cond,
             then_body: then_nodes,
