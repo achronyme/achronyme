@@ -93,15 +93,17 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         self.call_stack.insert(name.to_string());
 
-        // Bind the parameters and compile the body inside a lexical scope
-        // of its own: parameters and function-local declarations never
-        // reach the caller, and the scope, module stack, and call stack
-        // are restored even if body compilation returns an error.
-        let result = self.scoped_fn(|this| {
+        // Bind the parameters and compile the body inside the function's
+        // definition-site scope: free identifiers resolve where the
+        // function was declared, parameters and function-local
+        // declarations never reach the caller, and the scope, module
+        // stack, and call stack are restored even if body compilation
+        // returns an error.
+        let result = self.scoped_fn(&fn_def.scope, |this| {
             for (key, val) in pending_bindings {
                 this.declare(&key, val);
             }
-            let (value, ty) = this.compile_block_as_expr(&fn_def.body)?;
+            let (value, ty) = this.compile_fn_body_as_expr(&fn_def.body)?;
             this.enforce_signature_scalar_annotation(
                 &format!("{name}() return"),
                 fn_def.return_type.as_ref(),

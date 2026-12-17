@@ -56,6 +56,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                             params: params.clone(),
                             body: body.clone(),
                             return_type: return_type.clone(),
+                            // A module function sees nothing of the
+                            // importing circuit's variables.
+                            scope: Default::default(),
                             owner_module: None,
                             availability: None,
                         },
@@ -142,6 +145,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                             params: params.clone(),
                             body: body.clone(),
                             return_type: return_type.clone(),
+                            // A module function sees nothing of the
+                            // importing circuit's variables.
+                            scope: Default::default(),
                             owner_module: None,
                             availability: None,
                         },

@@ -160,6 +160,8 @@ mod functions_crypto;
 mod integration;
 #[path = "r1cs_ir_test/limb_boundaries.rs"]
 mod limb_boundaries;
+#[path = "r1cs_ir_test/lowering_soundness.rs"]
+mod lowering_soundness;
 #[path = "r1cs_ir_test/scoping_typing.rs"]
 mod scoping_typing;
 #[path = "r1cs_ir_test/soundness.rs"]

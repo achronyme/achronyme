@@ -168,12 +168,38 @@ pub struct OuterResolverState {
 // Compiler
 // ---------------------------------------------------------------------------
 
+/// The lexical scope a function was declared in.
+///
+/// An inlined body resolves its free identifiers here — never in the
+/// scope of the call site — so a caller's parameter, a block-local
+/// `let`, or a function declared next to the call cannot capture a
+/// name the function meant to read from its own surroundings.
+#[derive(Clone, Debug, Default)]
+struct FnScope {
+    /// Bindings visible where the function was declared.
+    env: HashMap<String, CompEnvValue>,
+    /// Identity of each of those bindings (see
+    /// [`ProveIrCompiler::binding_ids`]).
+    binding_ids: HashMap<String, u64>,
+    /// The ones declared `mut`. A function reads such a variable at the
+    /// value it holds when the function is *called*, so these are
+    /// re-resolved by identity on every call instead of being frozen at
+    /// their declaration-time value.
+    mut_names: Vec<String>,
+    /// Number of lexical scopes open at the declaration. Functions
+    /// declared in scopes opened later (deeper, or at the call site)
+    /// are invisible to the body.
+    depth: usize,
+}
+
 /// A user-defined function stored for inlining.
 #[derive(Clone, Debug)]
 struct FnDef {
     params: Vec<TypedParam>,
     body: Block,
     return_type: Option<TypeAnnotation>,
+    /// Definition-site scope the body is compiled in.
+    scope: std::sync::Arc<FnScope>,
     /// Owning module id — used for resolver module stack push in
     /// `compile_user_fn_call` so bare identifiers inside the inlined
     /// body resolve against the definer's scope. `None` for functions
@@ -232,6 +258,27 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     /// `mut flag: Bool` stays boolean for its whole lifetime. Scoped
     /// together with `env` / `ssa_versions`.
     mut_declared_types: HashMap<String, ir_core::IrType>,
+    /// Identity of the declaration each name in `env` currently refers
+    /// to (source name → id, unique per declaration). Reassigning a
+    /// `mut` variable keeps its id; shadowing it allocates a new one.
+    /// Lets an inlined function find the live value of a `mut` variable
+    /// it closes over even when the call site shadows that name.
+    /// Bindings that never go through [`ProveIrCompiler::declare`]
+    /// (outer-scope captures) have no entry; they are never rebound.
+    binding_ids: HashMap<String, u64>,
+    /// Next id handed out by [`ProveIrCompiler::declare`].
+    next_binding_id: u64,
+    /// Current value of every live declaration, by binding id. Kept in
+    /// step with `env` by [`ProveIrCompiler::declare`] and
+    /// [`ProveIrCompiler::rebind`] — the only two ways a binding gets a
+    /// value — and independent of what the *name* resolves to, so the
+    /// value of a `mut` variable stays reachable after the name is
+    /// redeclared in the same scope. Entries are dropped when the
+    /// declaring scope is popped.
+    live_binding_values: HashMap<u64, CompEnvValue>,
+    /// `env` / `binding_ids` of every caller suspended by an inlined
+    /// function call in progress, outermost first.
+    suspended_envs: Vec<scope::SuspendedEnv>,
     /// Stack of open lexical scopes (blocks, branches, loop bodies,
     /// inlined function bodies). See [`scope`].
     scopes: Vec<scope::ScopeFrame>,
@@ -241,6 +288,12 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     /// map, so a name is never emitted twice — see
     /// [`ProveIrCompiler::fresh_ssa_name`].
     emitted_names: HashSet<String>,
+    /// Names emitted only as the variable of a rolled `for` loop.
+    /// Sequential loops share such a name; see
+    /// [`ProveIrCompiler::rolled_loop_var_name`].
+    loop_var_names: HashSet<String>,
+    /// Emitted variable names of the rolled loops being lowered.
+    active_loop_vars: Vec<String>,
     /// Counter for mangled SSA names (`{name}${id}`).
     fresh_name_counter: u32,
     /// Compile-time types keyed by emitted SSA name. Absent = untyped
@@ -257,7 +310,21 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     /// registered at compile start. Consulted when resolving internal array
     /// element names so a user scalar like `let arr_0 = 999` shadowing
     /// `self.env["arr_0"]` cannot corrupt an array value or hide its capture.
-    capture_elements: HashSet<String>,
+    ///
+    /// Shared so a rolled `for` attempt can snapshot it for free; only
+    /// an input declaration ever changes it after setup.
+    capture_elements: std::sync::Arc<HashSet<String>>,
+    /// Number of `arr[i] = v` assignments lowered so far whose index is
+    /// not a constant at lower time (see
+    /// [`ProveIrCompiler::is_static_index`]). A `for` body that bumps
+    /// it while being lowered once for the rolled path must be unrolled
+    /// instead (see `compile_for_expr`).
+    dynamic_indexed_assignments: u64,
+    /// Emitted name → current value of the variable of every literal
+    /// range `for` loop being unrolled here. Such a variable is a
+    /// `Let` bound to a constant right before each copy of the body, so
+    /// an index built from it is a constant at instantiation too.
+    const_loop_vars: HashMap<String, u64>,
     /// Functions available for inlining.
     fn_table: HashMap<String, FnDef>,
     /// Recursion guard: functions currently being inlined.

@@ -36,12 +36,14 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 body,
                 ..
             } => {
+                let scope = self.capture_fn_scope();
                 self.declare_fn(
                     name,
                     FnDef {
                         params: params.clone(),
                         body: body.clone(),
                         return_type: return_type.clone(),
+                        scope,
                         owner_module: None,
                         availability: None,
                     },
@@ -79,7 +81,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             Stmt::Return { span, .. } => Err(ProveIrError::UnsupportedOperation {
                 description: "return is not supported here: it is only allowed as a direct \
                               statement of a function body (not at the top level of a \
-                              circuit or inside a `for` loop)"
+                              circuit, or inside an `if`, `for`, or nested block)"
                     .into(),
                 span: to_span(span),
             }),

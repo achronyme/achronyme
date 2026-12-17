@@ -43,9 +43,19 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     /// Module-stack push/pop for inlined user fn bodies lives in
     /// [`compile_user_fn_call`] itself — this helper only selects
     /// the dispatch arm.
+    ///
+    /// `bare_name` is the callee as written when it is a bare
+    /// identifier (`h(..)`), `None` for a qualified `alias::name(..)`.
+    /// The resolver annotates a bare call from module-level symbols
+    /// only — it never sees a `fn` declared inside a block — so a
+    /// block-local function of that name that is visible here shadows
+    /// whatever the annotation points at (see
+    /// [`Self::shadowing_local_fn`]). A qualified call names the module
+    /// function explicitly and is never shadowed.
     pub(super) fn try_annotation_dispatch(
         &mut self,
         callee_expr_id: ExprId,
+        bare_name: Option<&str>,
         args: &[&Expr],
         span: &Span,
     ) -> Result<Option<CircuitExpr>, ProveIrError> {
@@ -63,6 +73,11 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // auto-build never saw).
                 if !self.has_function(&qualified_name) {
                     return Ok(None);
+                }
+                if let Some(local) = bare_name {
+                    if self.shadowing_local_fn(local, &qualified_name) {
+                        return self.compile_user_fn_call(local, args, span).map(Some);
+                    }
                 }
                 // Stack push/pop for the inlined body lives inside
                 // `compile_user_fn_call` — it consults
@@ -85,6 +100,26 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         }
     }
 
+    /// True iff the bare name `local` is currently bound to a function
+    /// declared in a deeper lexical scope than the function the
+    /// annotation resolved to (`qualified`), i.e. a block-local `fn`
+    /// shadowing a module-level or imported one.
+    ///
+    /// `fn_table` only ever holds the functions visible from the code
+    /// being lowered — inside an inlined body, block-local functions of
+    /// the call site are hidden by `enter_fn_view` — so a deeper entry
+    /// under the bare name is one the call lexically refers to.
+    fn shadowing_local_fn(&self, local: &str, qualified: &str) -> bool {
+        if local == qualified {
+            // One key: `fn_table` already holds the innermost binding.
+            return false;
+        }
+        match (self.fn_table.get(local), self.fn_table.get(qualified)) {
+            (Some(bare), Some(annotated)) => bare.scope.depth > annotated.scope.depth,
+            _ => false,
+        }
+    }
+
     /// Compile a named function or builtin call.
     ///
     /// Tries annotation-driven dispatch via
@@ -101,7 +136,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // `current_expr_id` was overridden with the Ident's ExprId by
         // `compile_call`'s Ident arm.
         if let Some(expr_id) = self.current_expr_id {
-            if let Some(expr) = self.try_annotation_dispatch(expr_id, args, span)? {
+            if let Some(expr) = self.try_annotation_dispatch(expr_id, Some(name), args, span)? {
                 return Ok(expr);
             }
         } else {

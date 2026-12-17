@@ -76,16 +76,15 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     array_size: Some(ArraySize::Literal(size)),
                     ir_type,
                 });
-                self.reserve_name(&decl.name);
                 // Explicit public/witness inputs override any outer-scope
-                // capture sharing the same ABI name (see note above); clear
-                // `capture_elements` too so array element readers don't still
-                // resolve them as `Capture`.
-                self.capture_elements.remove(&decl.name);
+                // capture sharing the same ABI name (see note above):
+                // `claim_input_name` clears `capture_elements` too, so
+                // array element readers don't still resolve them as
+                // `Capture`.
+                self.claim_input_name(&decl.name);
                 let elem_names = self.declare_array(&decl.name, &decl.name, size);
                 for ename in &elem_names {
-                    self.reserve_name(ename);
-                    self.capture_elements.remove(ename);
+                    self.claim_input_name(ename);
                     self.set_var_type(ename, tracked_type);
                 }
             } else {
@@ -94,12 +93,23 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     array_size: None,
                     ir_type,
                 });
-                self.reserve_name(&decl.name);
-                self.capture_elements.remove(&decl.name);
+                self.claim_input_name(&decl.name);
                 self.set_var_type(&decl.name, tracked_type);
                 self.declare(&decl.name, CompEnvValue::Scalar(decl.name.clone()));
             }
         }
         Ok(())
+    }
+
+    /// Take `name` for an input: the instantiator binds inputs by their
+    /// own name, whatever was emitted under it before. Reserving it
+    /// also stops a later rolled `for` loop from reusing it for its
+    /// variable (see `rolled_loop_var_name`), and the name no longer
+    /// reads as an outer-scope capture.
+    fn claim_input_name(&mut self, name: &str) {
+        self.reserve_name(name);
+        if self.capture_elements.contains(name) {
+            std::sync::Arc::make_mut(&mut self.capture_elements).remove(name);
+        }
     }
 }

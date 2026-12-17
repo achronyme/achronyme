@@ -39,6 +39,19 @@ pub enum EvalError<F: FieldBackend = memory::Bn254Fr> {
         name: Option<String>,
         value: Option<FieldElement<F>>,
     },
+    /// An `int_div` / `int_mod` whose operands violate the `max_bits`
+    /// bound the constraint system enforces. `what` names the offending
+    /// quantity: `"quotient"` or `"remainder"` (the value does not fit
+    /// in `max_bits` bits), or `"divisor"` (`divisor - remainder - 1`
+    /// does not fit, i.e. the divisor is too large for the bound).
+    IntDivModOutOfRange {
+        var: SsaVar,
+        op: &'static str,
+        what: &'static str,
+        max_bits: u32,
+        divisor_name: Option<String>,
+        value: FieldElement<F>,
+    },
     UndefinedVar(SsaVar),
     /// The embedded Artik witness program failed to decode, validate,
     /// or execute. `reason` is the stringified underlying error.
@@ -139,6 +152,32 @@ impl<F: FieldBackend> fmt::Display for EvalError<F> {
                 ),
                 _ => write!(f, "if/else condition must be boolean (expected 0 or 1)"),
             },
+            EvalError::IntDivModOutOfRange {
+                op,
+                what,
+                max_bits,
+                divisor_name,
+                value,
+                ..
+            } => {
+                let value = value.to_decimal_string();
+                match (*what, divisor_name) {
+                    ("divisor", Some(n)) => write!(
+                        f,
+                        "{op} failed: divisor '{n}' (value {value}) is too large for \
+                         max_bits = {max_bits}"
+                    ),
+                    ("divisor", None) => write!(
+                        f,
+                        "{op} failed: divisor (value {value}) is too large for \
+                         max_bits = {max_bits}"
+                    ),
+                    _ => write!(
+                        f,
+                        "{op} failed: {what} (value {value}) does not fit in {max_bits} bits"
+                    ),
+                }
+            }
             EvalError::UndefinedVar(var) => write!(f, "undefined variable #{}", var.0),
             EvalError::WitnessCallFailed {
                 primary_output,

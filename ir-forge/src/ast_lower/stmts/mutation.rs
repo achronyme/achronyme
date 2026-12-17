@@ -151,7 +151,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // Update env to point to the new SSA name. This rebinds the
         // variable where it was declared — it is not a declaration, so
         // the update outlives any inner scope it happens in.
-        self.env.insert(name, CompEnvValue::Scalar(ssa_name));
+        self.rebind(&name, CompEnvValue::Scalar(ssa_name));
         Ok(())
     }
 
@@ -214,6 +214,12 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // an `if` / `else` branch that name is the branch's private copy
         // (see `compile_if_expr`), so the write stays invisible to the
         // other branch and is merged by condition after the `if`.
+        // A constant index names one slot, and the write rebinds it. Any
+        // other index is only a constant once the enclosing rolled loops
+        // are unrolled, so those must not stay rolled.
+        if !self.is_static_index(&compiled_index) {
+            self.dynamic_indexed_assignments += 1;
+        }
         self.body.push(CircuitNode::LetIndexed {
             array: self.array_ssa_name(&array_name),
             index: compiled_index,
@@ -222,5 +228,26 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         });
 
         Ok(())
+    }
+
+    /// True iff `index` is a constant at lower time, and therefore at
+    /// instantiation whether or not the enclosing loops stay rolled: a
+    /// literal, the variable of a literal-range loop being unrolled
+    /// here (a `Let` bound to a constant in front of each copy of the
+    /// body), or `+` / `-` / `*` over those. That is a subset of what
+    /// the instantiator's constant evaluator folds, so such a write
+    /// always takes its const-index path. Anything else — the variable
+    /// of a rolled loop above all — may reach it as a symbolic index.
+    fn is_static_index(&self, index: &CircuitExpr) -> bool {
+        match index {
+            CircuitExpr::Const(_) => true,
+            CircuitExpr::Var(name) => self.const_loop_vars.contains_key(name),
+            CircuitExpr::BinOp {
+                op: CircuitBinOp::Add | CircuitBinOp::Sub | CircuitBinOp::Mul,
+                lhs,
+                rhs,
+            } => self.is_static_index(lhs) && self.is_static_index(rhs),
+            _ => false,
+        }
     }
 }

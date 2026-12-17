@@ -271,19 +271,39 @@ pub fn evaluate<F: FieldBackend + PoseidonParamsProvider>(
                 values.insert(*result, v);
             }
             Instruction::IntDiv {
-                result, lhs, rhs, ..
+                result,
+                lhs,
+                rhs,
+                max_bits,
             } => {
                 let a = get(&values, lhs)?;
                 let b = get(&values, rhs)?;
-                let (q, _) = int_divmod_field(&a, &b);
+                let (q, _) = checked_int_divmod(
+                    program,
+                    "int_div",
+                    *result,
+                    (*lhs, a),
+                    (*rhs, b),
+                    *max_bits,
+                )?;
                 values.insert(*result, q);
             }
             Instruction::IntMod {
-                result, lhs, rhs, ..
+                result,
+                lhs,
+                rhs,
+                max_bits,
             } => {
                 let a = get(&values, lhs)?;
                 let b = get(&values, rhs)?;
-                let (_, r) = int_divmod_field(&a, &b);
+                let (_, r) = checked_int_divmod(
+                    program,
+                    "int_mod",
+                    *result,
+                    (*lhs, a),
+                    (*rhs, b),
+                    *max_bits,
+                )?;
                 values.insert(*result, r);
             }
             Instruction::WitnessCall(call) => {
@@ -298,4 +318,49 @@ pub fn evaluate<F: FieldBackend + PoseidonParamsProvider>(
     }
 
     Ok(values)
+}
+
+/// `(quotient, remainder)`.
+type QuotRem<F> = (FieldElement<F>, FieldElement<F>);
+
+/// Quotient and remainder of `a / b`, rejecting exactly the operands the
+/// constraint systems reject.
+///
+/// Both backends witness `(q, r)` and enforce `b * q + r = a` together
+/// with three `max_bits`-bit range checks: on `q`, on `r`, and on
+/// `b - r - 1` (which proves `r < b` and, with it, `b != 0`). The
+/// dividend itself is not range-checked — it is pinned by the equation
+/// — so a large `a` whose quotient and remainder fit is accepted here
+/// as it is there.
+fn checked_int_divmod<F: FieldBackend>(
+    program: &IrProgram<F>,
+    op: &'static str,
+    result: SsaVar,
+    (lhs, a): (SsaVar, FieldElement<F>),
+    (rhs, b): (SsaVar, FieldElement<F>),
+    max_bits: u32,
+) -> Result<QuotRem<F>, Box<EvalError<F>>> {
+    if b.is_zero() {
+        return Err(Box::new(EvalError::DivisionByZero {
+            var: result,
+            dividend_name: resolve_name(program, lhs),
+            divisor_name: resolve_name(program, rhs),
+        }));
+    }
+    let (q, r) = int_divmod_field(&a, &b);
+    // `r < b` holds by construction, so `b - r - 1` does not wrap.
+    let slack = b.sub(&r).sub(&FieldElement::<F>::one());
+    for (what, value) in [("quotient", q), ("remainder", r), ("divisor", slack)] {
+        if !fits_in_bits(&value, max_bits) {
+            return Err(Box::new(EvalError::IntDivModOutOfRange {
+                var: result,
+                op,
+                what,
+                max_bits,
+                divisor_name: resolve_name(program, rhs),
+                value: if what == "divisor" { b } else { value },
+            }));
+        }
+    }
+    Ok((q, r))
 }

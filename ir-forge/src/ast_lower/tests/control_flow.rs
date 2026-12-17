@@ -405,3 +405,202 @@ fn return_inside_for_is_an_error() {
         }
     }
 }
+
+/// A `return` can only leave the function when it is a direct statement
+/// of the function body. Anywhere else it used to be taken as the value
+/// of the enclosing block, so the function went on and returned its
+/// trailing expression instead.
+#[test]
+fn return_outside_a_direct_fn_body_statement_is_an_error() {
+    for source in [
+        // inside an `if` branch of a function
+        "public out\nwitness v\nfn f(x) { if x { return 1 } 2 }\nassert_eq(f(v), out)",
+        "public out\nwitness v\nfn f(x) { if x { 1 } else { return 3 } }\nassert_eq(f(v), out)",
+        "public out\nwitness v\n\
+         fn f(x) { if x { 1 } else if x { return 3 } else { 2 } }\nassert_eq(f(v), out)",
+        "public out\nwitness v\n\
+         fn f(x) { if x { assert_eq(x, 1); return 1; assert_eq(x, 0) } 2 }\nassert_eq(f(v), out)",
+        // as the function's trailing `if`
+        "public out\nwitness v\nfn f(x) { if x { return 1 } else { return 2 } }\n\
+         assert_eq(f(v), out)",
+        // inside a nested block
+        "public out\nwitness v\nfn f(x) { { return 1 } 2 }\nassert_eq(f(v), out)",
+        "public out\nwitness v\nfn f(x) { let y = { return x }\n y }\nassert_eq(f(v), out)",
+        // inside a `for`, directly or through a block / `if`
+        "public out\nwitness a[3]\nfn f(a: Field[3]) { for i in 0..3 { { return a[i] } } 7 }\n\
+         assert_eq(f(a), out)",
+        "public out\nwitness a[3]\nwitness c\n\
+         fn f(a: Field[3], c) { for i in 0..3 { if c { return a[i] } } 7 }\n\
+         assert_eq(f(a, c), out)",
+        // at the top level of a circuit
+        "public out\nwitness v\nif v { return 5 }\nassert_eq(v, out)",
+        "public out\nwitness v\n{ return 5 }\nassert_eq(v, out)",
+        "public out\nwitness v\nreturn v",
+        "public out\nfor i in 0..2 { return i }",
+        "public out\nfor i in 0..2 { if i == 0 { return i } }",
+        // array-returning functions
+        "public out\nwitness v\n\
+         fn g(x) -> Field[2] { let r = [x, x + 1]\n if x { return r }\n r }\n\
+         let a = g(v)\nassert_eq(a[0], out)",
+        "public out\nwitness v\n\
+         fn g(x) -> Field[2] { let r = [x, x + 1]\n { return r }\n r }\n\
+         let a = g(v)\nassert_eq(a[0], out)",
+        "public out\nwitness v\n\
+         fn g(x) -> Field[2] { let r = [x, x + 1]\n for i in 0..2 { return r }\n r }\n\
+         let a = g(v)\nassert_eq(a[0], out)",
+    ] {
+        match compile_circuit(source) {
+            Err(ProveIrError::UnsupportedOperation { description, .. }) => assert!(
+                description.contains("return is not supported here"),
+                "{source}: unexpected diagnostic: {description}"
+            ),
+            other => panic!("{source}: expected UnsupportedOperation, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn direct_return_in_a_fn_body_is_accepted() {
+    for source in [
+        "public out\nwitness v\nfn f(x) { return x + 1 }\nassert_eq(f(v), out)",
+        // statements after a direct `return` are dead code
+        "public out\nwitness v\nfn f(x) { return x + 1; assert_eq(x, 0) }\nassert_eq(f(v), out)",
+        "public out\nwitness v\nfn f(x) { assert_eq(x, x); return }\nassert_eq(f(v), 0)",
+        "public out\nwitness v\nfn g(x) -> Field[2] { let r = [x, x + 1]\n return r }\n\
+         let a = g(v)\nassert_eq(a[0] + a[1], out)",
+        "public out\nwitness v\nfn g(x) -> Field[2] { return [x, x + 1] }\n\
+         let a = g(v)\nassert_eq(a[0] + a[1], out)",
+        "public out\nwitness v\nfn g(x) -> Field[2] { [x, x + 1] }\n\
+         let a = g(v)\nassert_eq(a[0] + a[1], out)",
+        "public out\nwitness v\n\
+         fn g(x) -> Field[2] { let r = [x, x + 1]\n return r\n assert_eq(x, 0) }\n\
+         let a = g(v)\nassert_eq(a[0] + a[1], out)",
+    ] {
+        if let Err(e) = compile_circuit(source) {
+            panic!("{source}: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn dead_code_after_a_direct_return_is_not_lowered() {
+    let ir = compile_circuit(
+        "public out\nwitness v\nfn f(x) { return x + 1; assert_eq(x, 0) }\nassert_eq(f(v), out)",
+    )
+    .unwrap();
+    let asserts = ir
+        .body
+        .iter()
+        .filter(|n| matches!(n, CircuitNode::AssertEq { .. }))
+        .count();
+    assert_eq!(asserts, 1, "{:#?}", ir.body);
+}
+
+/// Variables of the top-level `For` nodes, in order.
+fn top_level_loop_vars(ir: &ProveIR) -> Vec<&str> {
+    ir.body
+        .iter()
+        .filter_map(|n| match n {
+            CircuitNode::For { var, .. } => Some(var.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sequential_rolled_loops_share_the_loop_variable_name() {
+    let ir = compile_prove_block(
+        "public out\nfor i in 0..2 { assert_eq(i, i) }\nfor i in 0..3 { assert_eq(i, i) }",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(top_level_loop_vars(&ir), ["i", "i"]);
+}
+
+#[test]
+fn input_declared_after_a_loop_takes_its_name_back() {
+    let ir = compile_prove_block(
+        "public out\nfor i in 0..2 { assert_eq(i, i) }\nwitness i\n\
+         for i in 0..3 { assert_eq(i, i) }\nfor i in 0..3 { assert_eq(i, i) }",
+        &[],
+    )
+    .unwrap();
+    let vars = top_level_loop_vars(&ir);
+    assert_eq!(vars[0], "i");
+    // Neither later loop may bind the witness's name.
+    assert_eq!(vars.len(), 3);
+    assert_ne!(vars[1], "i");
+    assert_ne!(vars[2], "i");
+}
+
+#[test]
+fn write_at_an_unrolled_index_leaves_the_enclosing_loop_rolled() {
+    let ir = compile_prove_block(
+        "public out\nwitness v\nwitness w\n\
+         for i0 in 0..n { for i1 in 0..2 { mut t = [v, v]\n t[i1] = w\n\
+         assert_eq(t[0] + t[1], out) } }",
+        &["n"],
+    )
+    .unwrap();
+    let loops: Vec<_> = ir
+        .body
+        .iter()
+        .filter_map(|n| match n {
+            CircuitNode::For { range, body, .. } => Some((range, body)),
+            _ => None,
+        })
+        .collect();
+    let [(range, body)] = loops.as_slice() else {
+        panic!("expected one rolled loop, got {:#?}", ir.body);
+    };
+    assert!(matches!(range, ForRange::WithCapture { .. }), "{range:?}");
+    // The inner loop is unrolled in place: two copies, no `For`.
+    assert!(
+        !body.iter().any(|n| matches!(n, CircuitNode::For { .. })),
+        "{body:#?}"
+    );
+    let writes = body
+        .iter()
+        .filter(|n| matches!(n, CircuitNode::LetIndexed { .. }))
+        .count();
+    assert_eq!(writes, 2, "{body:#?}");
+}
+
+#[test]
+fn scopes_leave_no_binding_state_behind() {
+    // Shadowing in every flavour, a dropped rolled body, and an input
+    // declared in it: once the block's scope is closed nothing is left.
+    let source = "public out\nwitness v\nmut k = 1\nfn f() { k }\nk = k + v\nlet k = 9\n\
+                  if v { mut k = 2\n k = k + 1 }\n\
+                  for i in 0..2 { mut t = [v, v]\n t[i] = f()\n assert_eq(t[0], t[0]) }\n\
+                  assert_eq(f() + k, out)";
+    let (program, errors) = parse_program(source);
+    assert!(errors.is_empty(), "parse errors: {errors:?}");
+    let block = crate::ast_lower::helpers::program_to_block(source, program);
+    let (_, compiler) = ProveIrCompiler::<Bn254Fr>::compile_into_instance(
+        &block,
+        &OuterScope::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(compiler.live_binding_values.is_empty());
+    assert!(compiler.env.is_empty(), "{:?}", compiler.env);
+    assert!(compiler.binding_ids.is_empty());
+    assert!(compiler.const_loop_vars.is_empty());
+    assert!(compiler.scopes.is_empty());
+}
+
+#[test]
+fn dropped_rolled_body_does_not_declare_its_inputs() {
+    // Zero iterations once unrolled: the declaration in the dropped
+    // rolled body must not survive as an input of the circuit.
+    let ir = compile_prove_block(
+        "public out\nwitness v\n\
+         for i in 0..0 { witness extra\n mut t = [v, v]\n t[i] = extra }\nassert_eq(v, out)",
+        &[],
+    )
+    .unwrap();
+    let names: Vec<&str> = ir.witness_inputs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["v"]);
+}

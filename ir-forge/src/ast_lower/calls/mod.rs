@@ -133,7 +133,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // lookup keys correctly, then restore it afterwards.
                 let saved_expr_id = self.current_expr_id;
                 self.current_expr_id = Some(*static_id);
-                let annotation_result = self.try_annotation_dispatch(*static_id, args, span);
+                let annotation_result = self.try_annotation_dispatch(*static_id, None, args, span);
                 self.current_expr_id = saved_expr_id;
                 match annotation_result {
                     Ok(Some(expr)) => return Ok(expr),
