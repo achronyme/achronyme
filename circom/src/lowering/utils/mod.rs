@@ -24,9 +24,9 @@ pub use eval::{eval_expr, eval_function, eval_function_to_value, VarLookup};
 pub use eval_value::{EvalValue, PrecomputeResult};
 #[allow(unused_imports)]
 pub use precompute::{
-    const_eval_with_functions, fc_map_to_bigval, precompute_all, precompute_array_vars,
-    precompute_vars, try_eval_expr, try_eval_function_call, try_eval_function_call_to_value,
-    try_eval_stmt_in_place,
+    const_eval_with_arrays, const_eval_with_functions, fc_map_to_bigval, precompute_all,
+    precompute_array_vars, precompute_vars, try_eval_expr, try_eval_function_call,
+    try_eval_function_call_to_value, try_eval_stmt_in_place,
 };
 
 /// Extract a simple identifier name from an expression.
@@ -36,6 +36,51 @@ pub use precompute::{
 pub fn extract_ident_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Ident { name, .. } => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Visit every leaf write target of an assignment left-hand side.
+///
+/// A plain target (`w`, `a[i]`, `c.in[i]`) is its own single leaf.
+/// Tuple destructuring — `(w, z) = …`, nested `((w, z), u) = …` — is
+/// flattened to its element targets, because
+/// `lower_tuple_substitution` lowers it to one rebinding per element.
+/// `_` placeholders bind nothing and are skipped.
+///
+/// Every analysis that asks "which names does this statement write?"
+/// must go through this walk (or [`write_target_base`] on its leaves);
+/// matching `Expr::Ident` / `Expr::Index` directly silently misses
+/// tuple writes.
+pub fn for_each_write_target<'e>(target: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
+    match target {
+        Expr::Tuple { elements, .. } => {
+            for element in elements {
+                for_each_write_target(element, f);
+            }
+        }
+        Expr::Underscore { .. } => {}
+        leaf => f(leaf),
+    }
+}
+
+/// `true` if any leaf write target of `target` satisfies `pred`.
+pub fn any_write_target(target: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    let mut hit = false;
+    for_each_write_target(target, &mut |leaf| hit = hit || pred(leaf));
+    hit
+}
+
+/// Base variable name of one leaf write target: `w` for `w`, `a` for
+/// `a[i][j]`. `None` for anything reached through a `DotAccess`
+/// (`c.in[i]`, `sig.tag`) — those are not `var` writes.
+pub fn write_target_base(leaf: &Expr) -> Option<&str> {
+    let mut cursor = leaf;
+    while let Expr::Index { object, .. } = cursor {
+        cursor = object;
+    }
+    match cursor {
+        Expr::Ident { name, .. } => Some(name.as_str()),
         _ => None,
     }
 }

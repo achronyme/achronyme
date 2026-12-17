@@ -96,11 +96,40 @@ pub(super) fn lower_var_decl(
                 // avoids folding subsequent mutations of the same name
                 // (e.g. `var lc1 = 0; lc1 += ...` in Num2Bits) into a
                 // stale literal.
+                //
+                // `precompute_all` may already have seeded this name in
+                // `ctx.param_values` / `env.known_constants`. That pass
+                // runs before lowering, over top-level statements only,
+                // against the *initial* value of every other var — so
+                // for `var w = 5; w = w + 10; var z = w * 2;` it seeds
+                // `z = 10`. The value computed here, against the live
+                // state at the declaration, is the authoritative one:
+                // `resync_precomputed_scalar` overwrites (or evicts)
+                // the seeded entries so later reads of the name cannot
+                // fold to the stale constant.
                 let lowered =
                     if let Some(fc) = crate::lowering::utils::const_eval_ctx(value, ctx, env) {
                         env.bound_const_vars.insert(names[0].clone(), fc);
+                        resync_precomputed_scalar(&names[0], Some(fc), env, ctx);
                         CircuitExpr::Const(fc)
                     } else {
+                        if env.known_constants.contains_key(&names[0])
+                            || ctx.param_values.contains_key(&names[0])
+                        {
+                            // `const_eval_ctx` has no function-call or
+                            // known-array support, so a seeded value can
+                            // be perfectly valid here (`var nout =
+                            // nbits(n);`). Re-run the precompute
+                            // evaluator against the live constants
+                            // before deciding.
+                            let live = crate::lowering::utils::const_eval_with_arrays(
+                                value,
+                                &ctx.all_constants(env),
+                                &env.known_array_values,
+                                &ctx.functions,
+                            );
+                            resync_precomputed_scalar(&names[0], live, env, ctx);
+                        }
                         lower_expr(value, env, ctx)?
                     };
 
@@ -205,6 +234,37 @@ pub(super) fn lower_var_decl(
         }
     }
     Ok(())
+}
+
+/// Bring the entries `precompute_all` seeded for `name` in line with
+/// the value its declaration actually evaluates to at this point of
+/// the body: overwrite them with `live`, or evict them when the
+/// initialiser is no longer a compile-time constant — together with
+/// the `bound_const_vars` entry an earlier declaration of the same
+/// name may have left (`var z = 1; var z = in;`). Entries that do
+/// not exist are never created — a var that was not seeded keeps
+/// resolving through `bound_const_vars` / its SSA binding.
+fn resync_precomputed_scalar(
+    name: &str,
+    live: Option<ir_forge::types::FieldConst>,
+    env: &mut LoweringEnv,
+    ctx: &mut LoweringContext<'_>,
+) {
+    match live {
+        Some(fc) => {
+            if let Some(slot) = ctx.param_values.get_mut(name) {
+                *slot = fc;
+            }
+            if let Some(slot) = env.known_constants.get_mut(name) {
+                *slot = fc;
+            }
+        }
+        None => {
+            ctx.param_values.remove(name);
+            env.known_constants.remove(name);
+            env.bound_const_vars.remove(name);
+        }
+    }
 }
 
 /// Allocate per-element zero-initialized slots for an uninitialized

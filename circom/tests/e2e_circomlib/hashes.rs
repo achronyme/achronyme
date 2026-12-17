@@ -110,6 +110,72 @@ fn poseidon_real_circomlib() {
 
 // ── MiMCSponge (real circomlib) ────────────────────────────────
 
+/// MiMCSponge(2, 220, 1) over `[1, 2]`, `k = 0` must produce the
+/// circomlibjs reference digest (`mimcsponge.multiHash([1, 2])`).
+///
+/// Pins the round constants: `MiMCFeistel` assigns `c` inside an
+/// `if`/`else` (`c = c_partial[i - 1]`). A stale
+/// `known_constants["c"] = 0` used to survive that assignment and fold
+/// `c` to 0 at its use site, so the circuit verified against its own
+/// witness while computing a different function.
+#[test]
+fn mimcsponge_matches_the_reference_vector() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mimc_path = manifest_dir.join("test/circomlib/mimcsponge_test.circom");
+    if !mimc_path.exists() {
+        eprintln!("Skipping MiMCSponge reference test: {mimc_path:?} not found");
+        return;
+    }
+    let compiled = circom::compile_file(&mimc_path, &[manifest_dir.join("test/circomlib")])
+        .unwrap_or_else(|e| panic!("MiMCSponge compilation failed: {e}"));
+    let expected = FieldElement::<Bn254Fr>::from_hex_str(
+        "0x2bcea035a1251603f1ceaf73cd4ae89427c47075bb8e3a944039ff1e3d6d2a6f",
+    )
+    .expect("reference digest");
+
+    let mut inputs: HashMap<String, FieldElement<Bn254Fr>> = HashMap::new();
+    inputs.insert("ins_0".to_string(), FieldElement::<Bn254Fr>::from_u64(1));
+    inputs.insert("ins_1".to_string(), FieldElement::<Bn254Fr>::from_u64(2));
+    inputs.insert("k".to_string(), FieldElement::<Bn254Fr>::from_u64(0));
+    let mut signals = circom::witness::compute_witness_hints_with_captures(
+        &compiled.prove_ir,
+        &inputs,
+        &compiled.capture_values,
+    )
+    .expect("witness");
+    assert_eq!(signals["outs_0"], expected, "witness-side digest");
+
+    // The constraint system must bind the same value.
+    let fe_captures: HashMap<String, FieldElement<Bn254Fr>> = compiled
+        .capture_values
+        .iter()
+        .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
+        .collect();
+    for (name, fe) in &fe_captures {
+        signals.entry(name.clone()).or_insert(*fe);
+    }
+    let program = compiled
+        .prove_ir
+        .instantiate(&fe_captures, Some(&compiled.output_names))
+        .expect("instantiate");
+    let mut compiler = R1CSCompiler::<Bn254Fr>::new();
+    let witness = compiler
+        .compile_ir_with_witness(&program, &signals)
+        .expect("r1cs compile");
+    compiler.cs.verify(&witness).expect("r1cs verify");
+    let out = compiler.bindings["outs_0"];
+    assert_eq!(witness[out.index()], expected, "constraint-side digest");
+    let mut forged = witness.clone();
+    forged[out.index()] = FieldElement::<Bn254Fr>::from_hex_str(
+        "0x0abc73dc5ed9468e29aab48272fe119c5dd8f35c97b843c48b64494865b378f2",
+    )
+    .expect("stale digest");
+    assert!(
+        compiler.cs.verify(&forged).is_err(),
+        "the pre-fix digest (round constants folded to 0) must be rejected",
+    );
+}
+
 /// MiMCSponge(2, 220, 1) from iden3/circomlib: 220 rounds of MiMC-Feistel.
 ///
 /// Tests: 218-element constant array, computed component array bounds,

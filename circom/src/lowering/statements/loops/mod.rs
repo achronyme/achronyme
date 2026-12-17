@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use diagnostics::SpanRange;
-use ir_forge::types::{CircuitNode, FieldConst, ForRange};
+use ir_forge::types::{CircuitBinOp, CircuitExpr, CircuitNode, FieldConst, ForRange};
 
 use crate::ast::{self, AssignOp, BinOp, CompoundOp, ElseBranch, Expr, PostfixOp, Stmt};
 
@@ -21,7 +21,9 @@ use super::super::loop_var_subst::substitute_loop_var;
 use super::arrays::{body_has_component_array_ops, body_references_known_arrays};
 use super::targets::extract_target_name;
 use super::wiring::{collect_pending_refs_in_stmts, flush_specific_component, PendingComponent};
-use crate::lowering::utils::{const_eval_u64, BigVal, EvalValue};
+use crate::lowering::utils::{
+    any_write_target, const_eval_u64, for_each_write_target, write_target_base, BigVal, EvalValue,
+};
 
 mod array_predicates;
 mod bounds;
@@ -37,6 +39,7 @@ mod replay;
 pub(super) use classify::{classify_loop_body, LoopLowering};
 pub(super) use compile_time::{eval_while_compile_time, stmts_are_var_only};
 pub(super) use for_loop::lower_for_loop;
+pub(super) use memo_predicates::{body_declared_var_names, body_written_var_names};
 
 use array_predicates::{
     body_has_indexed_assign_shape, body_has_local_var_array_indexed_reads,
@@ -51,7 +54,8 @@ use compile_time::stmt_is_var_only;
 use emit::{emit_for_node, resolve_bound_to_u64};
 use memo::{is_memoizable, r1pp_enabled, MemoPlan};
 use memo_predicates::{
-    body_has_component_or_call, body_has_dot_access, body_has_loop_var_dependent_var_decl,
+    body_branches_on_loop_state, body_has_component_or_call, body_has_dot_access,
+    body_has_loop_carried_read, body_has_loop_var_dependent_var_decl,
     body_has_nested_loop_with_loop_var_bound, body_has_state_carrying_var_mutation,
     body_has_witness_call,
 };

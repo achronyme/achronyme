@@ -1,14 +1,22 @@
 use std::collections::HashSet;
 
-use crate::ast::{AssignOp, ElseBranch, Stmt};
+use crate::ast::{AssignOp, ElseBranch, Expr, Stmt};
 
-use super::super::utils::extract_ident_name;
+use super::super::utils::{extract_ident_name, for_each_write_target};
 
 /// Find variables that are reassigned after their initial declaration.
 ///
-/// Scans statements recursively for `Substitution { target: Ident(name), op: Assign, ... }`
-/// and `CompoundAssign { target: Ident(name), ... }`. Returns the set of var names that
-/// are targets of such reassignment. These vars must NOT be injected into
+/// Scans statements recursively for every form that rebinds a scalar
+/// `var` after its declaration:
+///
+/// - `x = expr` (`Substitution` with `AssignOp::Assign`),
+/// - `x += expr` and every other `CompoundAssign`,
+/// - `x++`, `x--`, `++x`, `--x` (bare `Stmt::Expr`),
+/// - any of the above through tuple destructuring
+///   (`(x, y) = (e1, e2)`), which lowers to one rebinding per element.
+///
+/// Returns the set of var names that are targets of such
+/// reassignment. These vars must NOT be injected into
 /// `known_constants` because their value changes during lowering.
 pub(in crate::lowering) fn find_reassigned_vars(stmts: &[Stmt]) -> HashSet<String> {
     let mut reassigned = HashSet::new();
@@ -45,18 +53,31 @@ fn scan_reassignments(
                 op: AssignOp::Assign,
                 ..
             } => {
-                if let Some(name) = extract_ident_name(target) {
-                    if uninitialized.remove(&name) {
-                        // First assignment to a `var X;` — treat as init.
-                        continue;
+                for_each_write_target(target, &mut |leaf| {
+                    if let Some(name) = extract_ident_name(leaf) {
+                        if uninitialized.remove(&name) {
+                            // First assignment to a `var X;` — treat as init.
+                            return;
+                        }
+                        if declared.contains(&name) {
+                            reassigned.insert(name);
+                        }
                     }
-                    if declared.contains(&name) {
-                        reassigned.insert(name);
-                    }
-                }
+                });
             }
             Stmt::CompoundAssign { target, .. } => {
-                if let Some(name) = extract_ident_name(target) {
+                for_each_write_target(target, &mut |leaf| {
+                    if let Some(name) = extract_ident_name(leaf) {
+                        reassigned.insert(name);
+                    }
+                });
+            }
+            // `x++` / `--x` rebind `x` exactly like `x += 1`.
+            Stmt::Expr {
+                expr: Expr::PostfixOp { operand, .. } | Expr::PrefixOp { operand, .. },
+                ..
+            } => {
+                if let Some(name) = extract_ident_name(operand) {
                     reassigned.insert(name);
                 }
             }

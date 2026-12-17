@@ -1,135 +1,218 @@
 use super::*;
 
-/// `true` if the body contains a write (`=` or `+=`/`-=`/`*=`/...) to
-/// a simple-identifier target whose name is bound in the enclosing
-/// scope (`env.locals`) and is not declared inside this body.
+/// `true` if the body writes a `var` that is declared outside the
+/// loop body — the loop-carried shape a rolled `CircuitNode::For`
+/// cannot represent.
 ///
-/// Bug Class A trigger. The instantiator's `LoopUnrollMode::Symbolic`
-/// path emits the body exactly once and propagates `var` updates
-/// through the env. When the update RHS reads a `SymbolicArrayRead`,
-/// arithmetic peephole simplification (`0 + x*1 → x`,
-/// `0 + x → x`) can collapse the chain to the SymArrRead's
-/// loop-local `result_var`. The env binding for the outer `var` then
-/// holds a body-local SsaVar; any post-loop reference resolves to
-/// that var outside its `LoopUnroll` scope and the walker rejects it
-/// as undefined. Forcing eager unroll for these bodies routes them
-/// through the Legacy path that materialises a fresh per-iteration
-/// SSA chain in the outer scope, sidestepping the env-leak entirely.
+/// A rolled loop lowers its body exactly once. Any outer `var` the
+/// body writes then goes wrong in up to three ways:
 ///
-/// Detection is local: walk the body once collecting body-local
-/// `var` decl names, then scan for assignment/compound-assign
-/// statements whose target is a simple identifier in `env.locals`
-/// that wasn't declared inside the body. Signals (`<==`, `<--`,
-/// `==>`, `-->`) are skipped because they don't propagate through
-/// the env binding mechanism.
+/// - lowering-time constant tracking (`bound_const_vars`,
+///   `param_values`) records the first iteration's value only
+///   (`w = w + 10` from 5 folds to `Const(15)`);
+/// - the instantiator's symbolic replay resets every body-defined
+///   SSA var to its pre-loop binding before each iteration, so the
+///   carry is dropped (`w++` three times yields 1, not 3);
+/// - when the update RHS reads a `SymbolicArrayRead`, peephole
+///   simplification (`0 + x*1 → x`) can leave the outer `var` bound
+///   to a body-local SsaVar that the walker rejects as undefined once
+///   the `LoopUnroll` scope closes.
+///
+/// Forcing a lowering-time unroll lowers each iteration in sequence,
+/// which keeps both the compile-time value and the SSA chain exact.
+///
+/// Recognised write forms, at any nesting depth (`if` / `else`,
+/// bare block, nested `for` / `while` / `do-while`, including a
+/// nested loop's `step` clause):
+///
+/// - `w = expr` (`Substitution` with `AssignOp::Assign`),
+/// - `w += expr` and every other `CompoundAssign`,
+/// - `w++`, `w--`, `++w`, `--w` (bare `Stmt::Expr`),
+/// - the same forms through an index chain (`a[i] = …`,
+///   `a[i][j] += …`) — element writes to an outer `var` array,
+/// - the same forms through tuple destructuring, nested or not
+///   (`(w, z) = (w + 10, k)`, `((w, z), u) = …`), which lowers to one
+///   rebinding per element.
+///
+/// Signal writes (`<==`, `<--`, `==>`, `-->`) are skipped: they do
+/// not rebind a name. A target reached through a `DotAccess`
+/// (`sig.tag = …`, `comp.in[i] = …`) is not a `var` write either.
+///
+/// Scoping is lexical and flow-sensitive. A name only counts as
+/// body-local from its `var` (or `component`) declaration onward and
+/// only inside the block that declares it:
+///
+/// ```circom
+/// for (...) { var w = 0; w = w + 1; }        // local  → no outer write
+/// for (...) { w = w + 1; var w = 0; }        // outer  → write precedes decl
+/// for (...) { { var w = 0; } w = w + 1; }    // outer  → decl's block ended
+/// for (...) { for (var j...) { w += j; } }   // outer  → `j` is local, `w` is not
+/// for (...) { for (j = 0; ...) { ... } }     // outer  → `j` is pre-declared
+/// ```
+///
+/// A nested `for (j = 0; …)` over a pre-declared `j` writes the outer
+/// `j` in its `init` and `step` clauses; only `for (var j = 0; …)`
+/// makes the iterator body-local.
+///
+/// The enclosing loop's own iterator (`loop_var`) is excluded — the
+/// loop header owns it. No membership test against `env.locals` is
+/// applied to write targets: a write to a name the body did not
+/// declare is by construction a write to an enclosing scope, whatever
+/// table that name happens to live in.
+///
+/// `env` is consulted for one case only — an uninitialised scalar
+/// redeclaration (`var w;`) of a name the enclosing scope already
+/// binds. See the `VarDecl` arm of `stmt_writes_to_outer_var`.
 pub(super) fn body_writes_to_outer_scope_var(
     stmts: &[Stmt],
     env: &LoweringEnv,
     loop_var: &str,
 ) -> bool {
-    let mut body_decls: HashSet<String> = HashSet::new();
-    for s in stmts {
-        collect_var_decls_in_stmt(s, &mut body_decls);
-    }
+    let mut scopes: Vec<HashSet<String>> = vec![HashSet::new()];
+    block_writes_to_outer_var(stmts, &mut scopes, env, loop_var)
+}
+
+/// Walk one block's statements in order inside a fresh lexical scope
+/// already pushed by the caller.
+fn block_writes_to_outer_var(
+    stmts: &[Stmt],
+    scopes: &mut Vec<HashSet<String>>,
+    env: &LoweringEnv,
+    loop_var: &str,
+) -> bool {
     stmts
         .iter()
-        .any(|s| stmt_writes_to_outer_var(s, env, &body_decls, loop_var))
+        .any(|s| stmt_writes_to_outer_var(s, scopes, env, loop_var))
 }
 
-pub(super) fn collect_var_decls_in_stmt(stmt: &Stmt, acc: &mut HashSet<String>) {
-    match stmt {
-        Stmt::VarDecl { names, .. } => {
-            for n in names {
-                acc.insert(n.clone());
-            }
-        }
-        Stmt::IfElse {
-            then_body,
-            else_body,
-            ..
-        } => {
-            for s in &then_body.stmts {
-                collect_var_decls_in_stmt(s, acc);
-            }
-            match else_body {
-                Some(ElseBranch::Block(b)) => {
-                    for s in &b.stmts {
-                        collect_var_decls_in_stmt(s, acc);
-                    }
-                }
-                Some(ElseBranch::IfElse(s)) => collect_var_decls_in_stmt(s, acc),
-                None => {}
-            }
-        }
-        Stmt::Block(b) => {
-            for s in &b.stmts {
-                collect_var_decls_in_stmt(s, acc);
-            }
-        }
-        Stmt::For { init, body, .. } => {
-            collect_var_decls_in_stmt(init, acc);
-            for s in &body.stmts {
-                collect_var_decls_in_stmt(s, acc);
-            }
-        }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
-            for s in &body.stmts {
-                collect_var_decls_in_stmt(s, acc);
-            }
-        }
-        _ => {}
+/// Run `f` with a fresh innermost scope, popping it afterwards.
+fn in_new_scope(
+    scopes: &mut Vec<HashSet<String>>,
+    f: impl FnOnce(&mut Vec<HashSet<String>>) -> bool,
+) -> bool {
+    scopes.push(HashSet::new());
+    let hit = f(scopes);
+    scopes.pop();
+    hit
+}
+
+fn declare_in_scope(scopes: &mut [HashSet<String>], name: &str) {
+    if let Some(top) = scopes.last_mut() {
+        top.insert(name.to_string());
     }
 }
 
-pub(super) fn stmt_writes_to_outer_var(
+/// `true` if writing through `target` rebinds a name that no
+/// enclosing in-body scope has declared yet. Tuple targets are
+/// flattened: one outer element is enough.
+fn target_is_outer_var(target: &Expr, scopes: &[HashSet<String>], loop_var: &str) -> bool {
+    any_write_target(target, &mut |leaf| match write_target_base(leaf) {
+        Some(name) => name != loop_var && !scopes.iter().any(|scope| scope.contains(name)),
+        None => false,
+    })
+}
+
+/// `true` if the enclosing scope already binds `name` in any of the
+/// tables a `var` can live in.
+fn env_binds_name(env: &LoweringEnv, name: &str) -> bool {
+    env.locals.contains(name)
+        || env.inputs.contains(name)
+        || env.captures.contains(name)
+        || env.bound_const_vars.contains_key(name)
+        || env.known_constants.contains_key(name)
+}
+
+fn stmt_writes_to_outer_var(
     stmt: &Stmt,
+    scopes: &mut Vec<HashSet<String>>,
     env: &LoweringEnv,
-    body_decls: &HashSet<String>,
     loop_var: &str,
 ) -> bool {
     match stmt {
-        Stmt::CompoundAssign { target, .. } => simple_ident_name(target)
-            .map(|name| {
-                name != loop_var && env.locals.contains(&name) && !body_decls.contains(&name)
-            })
-            .unwrap_or(false),
+        Stmt::VarDecl {
+            names,
+            dimensions,
+            init,
+            ..
+        } => {
+            for n in names {
+                // `var w;` (scalar, no initialiser) over a name the
+                // enclosing scope already binds does NOT open a fresh
+                // body-local `w`: lowering has no Circom block scoping
+                // and `lower_var_decl` emits nothing for it (no
+                // zero-init `Let`), so a following `w = w + 10` reads
+                // and rebinds the outer binding. Leave such a name
+                // undeclared here so its writes count as outer writes
+                // and the loop unrolls. Initialised declarations
+                // (`var w = 0;`) and array declarations (`var w[N];`,
+                // zero-filled per element) do rebind per iteration, and
+                // a name the enclosing scope has never seen is
+                // genuinely loop-local scratch (`var t; t = i;`).
+                let aliases_outer =
+                    init.is_none() && dimensions.is_empty() && env_binds_name(env, n);
+                if !aliases_outer {
+                    declare_in_scope(scopes, n);
+                }
+            }
+            false
+        }
+        // `component c;` followed by `c = T();` in the same body is a
+        // deferred instantiation of a body-local component, not a
+        // `var` write.
+        Stmt::ComponentDecl { names, .. } => {
+            for n in names {
+                declare_in_scope(scopes, &n.name);
+            }
+            false
+        }
+        Stmt::CompoundAssign { target, .. } => target_is_outer_var(target, scopes, loop_var),
         Stmt::Substitution {
             target,
             op: AssignOp::Assign,
             ..
-        } => simple_ident_name(target)
-            .map(|name| {
-                name != loop_var && env.locals.contains(&name) && !body_decls.contains(&name)
-            })
-            .unwrap_or(false),
+        } => target_is_outer_var(target, scopes, loop_var),
+        Stmt::Expr {
+            expr: Expr::PostfixOp { operand, .. } | Expr::PrefixOp { operand, .. },
+            ..
+        } => target_is_outer_var(operand, scopes, loop_var),
         Stmt::IfElse {
             then_body,
             else_body,
             ..
         } => {
-            then_body
-                .stmts
-                .iter()
-                .any(|s| stmt_writes_to_outer_var(s, env, body_decls, loop_var))
-                || match else_body {
-                    Some(ElseBranch::Block(b)) => b
-                        .stmts
-                        .iter()
-                        .any(|s| stmt_writes_to_outer_var(s, env, body_decls, loop_var)),
-                    Some(ElseBranch::IfElse(s)) => {
-                        stmt_writes_to_outer_var(s, env, body_decls, loop_var)
-                    }
-                    None => false,
-                }
+            in_new_scope(scopes, |sc| {
+                block_writes_to_outer_var(&then_body.stmts, sc, env, loop_var)
+            }) || match else_body {
+                Some(ElseBranch::Block(b)) => in_new_scope(scopes, |sc| {
+                    block_writes_to_outer_var(&b.stmts, sc, env, loop_var)
+                }),
+                Some(ElseBranch::IfElse(s)) => stmt_writes_to_outer_var(s, scopes, env, loop_var),
+                None => false,
+            }
         }
-        Stmt::Block(b) => b
-            .stmts
-            .iter()
-            .any(|s| stmt_writes_to_outer_var(s, env, body_decls, loop_var)),
-        Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => body
-            .stmts
-            .iter()
-            .any(|s| stmt_writes_to_outer_var(s, env, body_decls, loop_var)),
+        Stmt::Block(b) => in_new_scope(scopes, |sc| {
+            block_writes_to_outer_var(&b.stmts, sc, env, loop_var)
+        }),
+        // The nested loop's header gets its own scope. `init` and
+        // `step` are checked like body statements: `for (var j = 0; …)`
+        // declares `j` in the header scope, so its `j++` is local,
+        // while `for (j = 0; …)` over a pre-declared `j` assigns the
+        // enclosing scope's `j` — an outer write (its value after the
+        // nested loop is visible to the rest of the enclosing body and
+        // past it). So is any other write in `init` / `step`
+        // (`for (…; …; w++)`).
+        Stmt::For {
+            init, step, body, ..
+        } => in_new_scope(scopes, |sc| {
+            stmt_writes_to_outer_var(init, sc, env, loop_var)
+                || in_new_scope(sc, |inner| {
+                    block_writes_to_outer_var(&body.stmts, inner, env, loop_var)
+                })
+                || stmt_writes_to_outer_var(step, sc, env, loop_var)
+        }),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => in_new_scope(scopes, |sc| {
+            block_writes_to_outer_var(&body.stmts, sc, env, loop_var)
+        }),
         _ => false,
     }
 }
@@ -187,7 +270,7 @@ pub(super) fn stmt_writes_subcomp_array(stmt: &Stmt, env: &LoweringEnv, loop_var
             target,
             op: AssignOp::ConstraintAssign | AssignOp::SignalAssign | AssignOp::Assign,
             ..
-        } => target_is_subcomp_array_with_loop_idx(target, env, loop_var),
+        } => any_subcomp_array_target(target, env, loop_var),
         // `==>`, `-->`: the destination is on the RHS — `value` —
         // because lowering desugars `src ==> dest` to `dest <== src`.
         // The classifier runs before that swap, so the predicate must
@@ -199,10 +282,8 @@ pub(super) fn stmt_writes_subcomp_array(stmt: &Stmt, env: &LoweringEnv, loop_var
             value,
             op: AssignOp::RConstraintAssign | AssignOp::RSignalAssign,
             ..
-        } => target_is_subcomp_array_with_loop_idx(value, env, loop_var),
-        Stmt::CompoundAssign { target, .. } => {
-            target_is_subcomp_array_with_loop_idx(target, env, loop_var)
-        }
+        } => any_subcomp_array_target(value, env, loop_var),
+        Stmt::CompoundAssign { target, .. } => any_subcomp_array_target(target, env, loop_var),
         Stmt::ConstraintEq { lhs, rhs, .. } => {
             target_is_subcomp_array_with_loop_idx(lhs, env, loop_var)
                 || target_is_subcomp_array_with_loop_idx(rhs, env, loop_var)
@@ -235,6 +316,15 @@ pub(super) fn stmt_writes_subcomp_array(stmt: &Stmt, env: &LoweringEnv, loop_var
             .any(|s| stmt_writes_subcomp_array(s, env, loop_var)),
         _ => false,
     }
+}
+
+/// [`target_is_subcomp_array_with_loop_idx`] over every leaf of a
+/// (possibly tuple) write destination: `(c.in[i], x) <== (a, b)`
+/// writes `c.in[i]` just like the plain form.
+fn any_subcomp_array_target(dest: &Expr, env: &LoweringEnv, loop_var: &str) -> bool {
+    any_write_target(dest, &mut |leaf| {
+        target_is_subcomp_array_with_loop_idx(leaf, env, loop_var)
+    })
 }
 
 /// `true` if `expr` matches `<chain of Index>(DotAccess { Ident(c), f })`

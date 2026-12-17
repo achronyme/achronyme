@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use memory::{FieldBackend, FieldElement};
+use rustc_hash::FxHashMap;
 
 use super::super::utils::fe_to_u64;
 use super::super::{InstEnvValue, Instantiator, MAX_INSTANTIATE_ITERATIONS};
@@ -79,6 +80,17 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     ///    SymbolicShift chains. This is the path that closes the
     ///    SHA-256 outer-wrapper +N c-per-input-bit residual.
     ///
+    ///    Eager unroll is also **mandatory** — regardless of
+    ///    tractability — for two body shapes the symbolic replay
+    ///    cannot represent: a body containing `CircuitNode::If`
+    ///    (a symbolic `var` would emit both branches), and a body
+    ///    with a *loop-carried rebinding* (see
+    ///    [`Self::loop_carried_rebinds`]): `Let w = w + 10` over a
+    ///    `w` bound before the loop. The replay resets every
+    ///    body-defined SSA var to its pre-loop binding before each
+    ///    iteration, so a rolled carry would silently compute
+    ///    `f(w₀)` instead of `fⁿ(w₀)`.
+    ///
     /// 2. **Symbolic loop** (fallback) — allocate one fresh SSA slot
     ///    for `var`, switch the sink to a sub-buffer via
     ///    [`InstrSink::begin_symbolic_loop`], emit body **once** with
@@ -112,7 +124,21 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // SymbolicShift IR. Also mandatory whenever the body contains
         // `CircuitNode::If`, because a symbolic `iter_var` would fail
         // `eval_const_expr(cond)` and unsoundly emit BOTH branches.
-        if self.body_is_const_tractable(body, var) || body_contains_if(body) {
+        //
+        // Likewise mandatory when the body rebinds an outer binding
+        // it also reads before rebinding (a loop carry). ProveIR
+        // `Let` is a sequential rebind; only per-iteration emission
+        // threads iteration `i`'s value into iteration `i + 1`. The
+        // frontends unroll these loops themselves — this guard keeps
+        // every producer of ProveIR (Circom, `.ach`, direct builders)
+        // sound even if one of them leaves such a loop rolled.
+        // Only computed when the cheaper triggers did not already
+        // decide for eager unroll.
+        let eager = self.body_is_const_tractable(body, var) || body_contains_if(body) || {
+            let rebinds = self.outer_rebinds(body, var);
+            body_reads_before_rebinding(body, &rebinds)
+        };
+        if eager {
             return self.with_saved_var(var, |this| {
                 for i in start..end {
                     let const_v = this.emit_const(FieldElement::<F>::from_u64(i));
@@ -129,6 +155,28 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // in the outer scope, so the LoopUnroll node refers to a slot
         // declared in the parent's namespace (the executor's loop
         // machinery binds it per iteration there).
+        //
+        // A zero-iteration range (`start >= end`) still takes this
+        // path — the extended stream keeps its `LoopUnroll(start,
+        // start)` node, which every consumer expands to nothing — but
+        // the single symbolic emission of a body that never runs must
+        // leave no trace in the environment. It would otherwise
+        // re-point everything the body binds at SSA vars no iteration
+        // defines: outer `Let`s, `LetArray` / `Decompose` element
+        // names, const-index array slots, `comp.x` wiring (which also
+        // evicts the matching entry from the child table), child
+        // component frames, and loop-local scratch that should not
+        // exist at all. The whole active frame is snapshotted and put
+        // back, so no per-node bookkeeping can fall out of sync with
+        // the node set.
+        //
+        // The same holds for the walk-wide fact tables the body feeds:
+        // `const_cache` / `const_values` would keep handing out the
+        // SSA var of a `Const` no iteration emits, and `proven_bool`
+        // would remember a `RangeCheck` that never reaches the
+        // circuit — letting a later `!x` skip its boolean enforcement.
+        let empty_range_frame = (iterations == 0).then(|| self.snapshot_active_frame());
+        let empty_range_facts = (iterations == 0).then(|| self.proven_bool.clone());
         let iter_var = self.fresh_var();
         if self.keeps_metadata() {
             let full = self.qualify_full_name(var);
@@ -150,7 +198,88 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             // instead of folding (or replaying) the partial stream.
             Err(_) => self.sink.abort_symbolic_loop(),
         }
+        // Restored on `Ok` and `Err` alike.
+        if let Some(frame) = empty_range_frame {
+            self.restore_active_frame(frame);
+        }
+        if let Some(proven_bool) = empty_range_facts {
+            self.proven_bool = proven_bool;
+            // Every `Const` the dead body emitted got a var allocated
+            // after `iter_var` (`fresh_var` is monotonic); older
+            // entries are untouched because `emit_const` never
+            // replaces a cached value.
+            self.const_values.retain(|var, _| var.0 < iter_var.0);
+            self.const_cache.retain(|_, var| var.0 < iter_var.0);
+        }
         result
+    }
+
+    /// Clone the active frame's bindings: its locals and the exported
+    /// locals of its direct child components.
+    fn snapshot_active_frame(&self) -> FrameSnapshot<'a> {
+        if self.active_depth == 0 {
+            (self.env.clone(), self.root_children.clone())
+        } else {
+            let frame = &self.comp_stack[self.active_depth - 1];
+            (frame.locals.clone(), frame.children.clone())
+        }
+    }
+
+    /// Put back a frame captured by [`Self::snapshot_active_frame`],
+    /// dropping every binding made since.
+    fn restore_active_frame(&mut self, (locals, children): FrameSnapshot<'a>) {
+        if self.active_depth == 0 {
+            self.env = locals;
+            self.root_children = children;
+        } else {
+            let frame = &mut self.comp_stack[self.active_depth - 1];
+            frame.locals = locals;
+            frame.children = children;
+        }
+    }
+
+    /// Bindings `body` (re)binds, at any nesting depth, that already
+    /// exist when the loop starts — the bindings a rolled loop could
+    /// carry across iterations. See [`Rebinds`] for what is collected.
+    ///
+    /// Excluded: the loop's own iteration variable, and scalar writes
+    /// onto a public output wire (those emit an `AssertEq` and never
+    /// rebind). A name first bound inside the body is loop-local
+    /// scratch and is not reported, which keeps two sequential loops
+    /// that reuse a scratch name (`tmp`) on the symbolic path as long
+    /// as each writes it before reading it.
+    fn outer_rebinds(&self, body: &'a [CircuitNode], var: &str) -> Rebinds<'a> {
+        let mut rebinds = Rebinds::default();
+        collect_rebound_names(body, Some(var), &mut rebinds);
+        rebinds.scalars.retain(|name| {
+            *name != var && self.output_pub_var(name).is_none() && self.env_get(name).is_some()
+        });
+        rebinds
+            .arrays
+            .retain(|name| *name != var && self.env_get(name).is_some());
+        rebinds
+            .components
+            .retain(|name| self.has_child_component(name));
+        for names in [
+            &mut rebinds.scalars,
+            &mut rebinds.arrays,
+            &mut rebinds.components,
+        ] {
+            names.sort_unstable();
+            names.dedup();
+        }
+        rebinds
+    }
+
+    /// True iff the active frame already holds the outputs of a
+    /// component instance named `comp_name`.
+    fn has_child_component(&self, comp_name: &str) -> bool {
+        let children = if self.active_depth == 0 {
+            &self.root_children
+        } else {
+            &self.comp_stack[self.active_depth - 1].children
+        };
+        children.contains_key(comp_name)
     }
 
     /// True iff `body` would emit only constant SSAs / pure constraint
@@ -316,10 +445,324 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     }
 }
 
+type FrameLocals<'a> = FxHashMap<Cow<'a, str>, InstEnvValue>;
+
+/// Locals and direct-children table of one instantiation frame.
+type FrameSnapshot<'a> = (FrameLocals<'a>, FxHashMap<&'a str, FrameLocals<'a>>);
+
 fn body_contains_if(body: &[CircuitNode]) -> bool {
     body.iter().any(|node| match node {
         CircuitNode::If { .. } => true,
         CircuitNode::For { body, .. } => body_contains_if(body),
         _ => false,
     })
+}
+
+/// The bindings a loop body writes, by kind.
+///
+/// - `scalars`: `Let`, `WitnessHint`, and every `WitnessCall` output.
+/// - `arrays`: `LetArray`, `Decompose`, `WitnessArrayDecl`, and a
+///   `LetIndexed` / `WitnessHintIndexed` whose index does not depend
+///   on the loop variable (`a[0] = a[0] + 10` hits the same slot every
+///   iteration; `o[i] <== expr` hits a fresh one and is not a
+///   rebinding). An array entry also stands for its element names
+///   (`a_0`, `a_1`, …), which `LetArray` / `Decompose` / a const-index
+///   write bind alongside the array itself.
+/// - `components`: `ComponentCall` instance names, standing for every
+///   `comp.signal` the call leaves in the parent frame.
+#[derive(Default, Clone)]
+struct Rebinds<'a> {
+    scalars: Vec<&'a str>,
+    arrays: Vec<&'a str>,
+    components: Vec<&'a str>,
+}
+
+impl Rebinds<'_> {
+    fn is_empty(&self) -> bool {
+        self.scalars.is_empty() && self.arrays.is_empty() && self.components.is_empty()
+    }
+
+    /// True iff a read of `name` reads one of these bindings.
+    fn covers(&self, name: &str) -> bool {
+        self.scalars.contains(&name)
+            || self.arrays.contains(&name)
+            || array_of_element(name).is_some_and(|base| self.arrays.contains(&base))
+            || (!self.components.is_empty()
+                && name
+                    .match_indices('.')
+                    .any(|(dot, _)| self.components.contains(&&name[..dot])))
+    }
+}
+
+/// `Some("a")` for an element name `a_<digits>` (see `join_indexed`).
+fn array_of_element(name: &str) -> Option<&str> {
+    let (base, index) = name.rsplit_once('_')?;
+    (!index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+}
+
+/// Every binding written anywhere in `body`, descending into nested
+/// `For` bodies and `If` branches. `var` is the variable of the loop
+/// being judged (`None` once a nested loop shadows it): an indexed
+/// write only counts as a rebinding when its index does not read it.
+///
+/// The match is exhaustive on purpose — a new binding-producing node
+/// must be classified here before it compiles.
+fn collect_rebound_names<'a>(body: &'a [CircuitNode], var: Option<&str>, out: &mut Rebinds<'a>) {
+    for node in body {
+        match node {
+            CircuitNode::Let { name, .. } | CircuitNode::WitnessHint { name, .. } => {
+                out.scalars.push(name.as_str());
+            }
+            CircuitNode::WitnessCall {
+                output_bindings, ..
+            } => out
+                .scalars
+                .extend(output_bindings.iter().map(String::as_str)),
+            CircuitNode::LetArray { name, .. }
+            | CircuitNode::Decompose { name, .. }
+            | CircuitNode::WitnessArrayDecl { name, .. } => out.arrays.push(name.as_str()),
+            CircuitNode::LetIndexed { array, index, .. }
+            | CircuitNode::WitnessHintIndexed { array, index, .. } => {
+                let per_iteration_slot = var.is_some_and(|v| expr_reads_name(index, &|n| n == v));
+                if !per_iteration_slot {
+                    out.arrays.push(array.as_str());
+                }
+            }
+            CircuitNode::ComponentCall { comp_name, .. } => {
+                out.components.push(comp_name.as_str());
+            }
+            CircuitNode::For {
+                var: inner, body, ..
+            } => {
+                let var = var.filter(|v| *v != inner.as_str());
+                collect_rebound_names(body, var, out);
+            }
+            CircuitNode::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_rebound_names(then_body, var, out);
+                collect_rebound_names(else_body, var, out);
+            }
+            CircuitNode::AssertEq { .. }
+            | CircuitNode::Assert { .. }
+            | CircuitNode::Expr { .. } => {}
+        }
+    }
+}
+
+/// True iff `body` reads one of `candidates` before rebinding it on
+/// the same straight-line path — a loop-carried use: the value read
+/// in iteration `i + 1` is the one iteration `i` bound.
+///
+/// `candidates` are the outer bindings the body rebinds (see
+/// `Instantiator::outer_rebinds`). The walk is sequential:
+///
+/// - a read of a candidate that no earlier node on the current path
+///   has (re)bound is a carry — `Let w = w + 10`, or `Let t = w` ahead
+///   of `Let w = …`, or a read inside a nested loop / branch;
+/// - a binding made at the current level covers every later read
+///   (`Let w = k; AssertEq(w, …)` is not a carry: each iteration
+///   overwrites `w` before using it);
+/// - only a WHOLE rebinding covers: `LetArray` / `Decompose` replace
+///   the array and all its elements, whereas an indexed write
+///   (`a[0] = …`) replaces one slot and reads the rest of the array,
+///   so it is itself a read of `a` and never covers it. A
+///   `WitnessArrayDecl` over an array that already exists is a no-op
+///   and covers nothing either;
+/// - bindings made inside a nested `For` body or an `If` branch do not
+///   cover reads after that node, because the nested body may run
+///   zero times / the branch may not be taken.
+///
+/// The nested loop's own carries are judged when `emit_range_loop`
+/// reaches that loop.
+fn body_reads_before_rebinding(body: &[CircuitNode], candidates: &Rebinds<'_>) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut bound = Rebinds::default();
+    seq_reads_before_rebinding(body, candidates, &mut bound)
+}
+
+fn seq_reads_before_rebinding<'n>(
+    body: &'n [CircuitNode],
+    candidates: &Rebinds<'_>,
+    bound: &mut Rebinds<'n>,
+) -> bool {
+    body.iter()
+        .any(|node| node_reads_before_rebinding(node, candidates, bound))
+}
+
+fn node_reads_before_rebinding<'n>(
+    node: &'n CircuitNode,
+    candidates: &Rebinds<'_>,
+    bound: &mut Rebinds<'n>,
+) -> bool {
+    // A candidate read that the current path has not rebound yet.
+    let carried = |name: &str, bound: &Rebinds<'_>| candidates.covers(name) && !bound.covers(name);
+    let reads =
+        |expr: &CircuitExpr, bound: &Rebinds<'_>| expr_reads_name(expr, &|n| carried(n, bound));
+    match node {
+        CircuitNode::Let { name, value, .. } => {
+            if reads(value, bound) {
+                return true;
+            }
+            bound.scalars.push(name.as_str());
+            false
+        }
+        CircuitNode::LetArray { name, elements, .. } => {
+            if elements.iter().any(|e| reads(e, bound)) {
+                return true;
+            }
+            bound.arrays.push(name.as_str());
+            false
+        }
+        CircuitNode::Decompose { name, value, .. } => {
+            if reads(value, bound) {
+                return true;
+            }
+            bound.arrays.push(name.as_str());
+            false
+        }
+        CircuitNode::WitnessHint { name, hint, .. } => {
+            if reads(hint, bound) {
+                return true;
+            }
+            bound.scalars.push(name.as_str());
+            false
+        }
+        CircuitNode::WitnessArrayDecl { .. } => false,
+        CircuitNode::WitnessCall {
+            output_bindings,
+            input_signals,
+            ..
+        } => {
+            if input_signals.iter().any(|e| reads(e, bound)) {
+                return true;
+            }
+            bound
+                .scalars
+                .extend(output_bindings.iter().map(String::as_str));
+            false
+        }
+        CircuitNode::AssertEq { lhs, rhs, .. } => reads(lhs, bound) || reads(rhs, bound),
+        CircuitNode::Assert { expr, .. } | CircuitNode::Expr { expr, .. } => reads(expr, bound),
+        // An indexed write updates one slot of an existing array, so
+        // it reads the array binding as well as its operands — and
+        // leaves the array uncovered for later reads.
+        CircuitNode::LetIndexed {
+            array,
+            index,
+            value,
+            ..
+        }
+        | CircuitNode::WitnessHintIndexed {
+            array,
+            index,
+            hint: value,
+            ..
+        } => carried(array, bound) || reads(index, bound) || reads(value, bound),
+        // The expanded body reads its input wiring (`comp.in`) from
+        // this frame and rebinds every `comp.signal` on return.
+        CircuitNode::ComponentCall {
+            comp_name,
+            param_subs,
+            ..
+        } => {
+            let prefix_len = comp_name.len();
+            // Wiring is a scalar (`c.in`) or a whole array (`c.in`
+            // bound by `LetArray`).
+            let mut wiring = candidates.scalars.iter().chain(candidates.arrays.iter());
+            let reads_wiring = wiring.any(|name| {
+                name.len() > prefix_len
+                    && name.starts_with(comp_name.as_str())
+                    && name.as_bytes()[prefix_len] == b'.'
+                    && !bound.covers(name)
+            });
+            if reads_wiring || param_subs.iter().any(|(_, e)| reads(e, bound)) {
+                return true;
+            }
+            bound.components.push(comp_name.as_str());
+            false
+        }
+        CircuitNode::For { range, body, .. } => {
+            let range_reads = match range {
+                ForRange::WithExpr { end_expr, .. } => reads(end_expr, bound),
+                ForRange::Array(name) => carried(name, bound),
+                ForRange::Literal { .. } | ForRange::WithCapture { .. } => false,
+            };
+            if range_reads {
+                return true;
+            }
+            let mut inner = bound.clone();
+            seq_reads_before_rebinding(body, candidates, &mut inner)
+        }
+        CircuitNode::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            if reads(cond, bound) {
+                return true;
+            }
+            let mut then_bound = bound.clone();
+            if seq_reads_before_rebinding(then_body, candidates, &mut then_bound) {
+                return true;
+            }
+            let mut else_bound = bound.clone();
+            seq_reads_before_rebinding(else_body, candidates, &mut else_bound)
+        }
+    }
+}
+
+/// True iff `expr` references a name for which `hit` returns true —
+/// as a scalar (`Var` / `Input`), an array (`ArrayIndex`, `ArrayLen`)
+/// or a Merkle path / index array.
+fn expr_reads_name(expr: &CircuitExpr, hit: &dyn Fn(&str) -> bool) -> bool {
+    match expr {
+        CircuitExpr::Const(_) | CircuitExpr::Capture(_) | CircuitExpr::LoopVar(_) => false,
+        CircuitExpr::Var(name) | CircuitExpr::Input(name) | CircuitExpr::ArrayLen(name) => {
+            hit(name)
+        }
+        CircuitExpr::ArrayIndex { array, index } => hit(array) || expr_reads_name(index, hit),
+        CircuitExpr::BinOp { lhs, rhs, .. }
+        | CircuitExpr::IntDiv { lhs, rhs, .. }
+        | CircuitExpr::IntMod { lhs, rhs, .. }
+        | CircuitExpr::BitAnd { lhs, rhs, .. }
+        | CircuitExpr::BitOr { lhs, rhs, .. }
+        | CircuitExpr::BitXor { lhs, rhs, .. }
+        | CircuitExpr::Comparison { lhs, rhs, .. }
+        | CircuitExpr::BoolOp { lhs, rhs, .. } => {
+            expr_reads_name(lhs, hit) || expr_reads_name(rhs, hit)
+        }
+        CircuitExpr::ShiftR { operand, shift, .. } | CircuitExpr::ShiftL { operand, shift, .. } => {
+            expr_reads_name(operand, hit) || expr_reads_name(shift, hit)
+        }
+        CircuitExpr::UnaryOp { operand, .. } | CircuitExpr::BitNot { operand, .. } => {
+            expr_reads_name(operand, hit)
+        }
+        CircuitExpr::Mux {
+            cond,
+            if_true,
+            if_false,
+        } => {
+            expr_reads_name(cond, hit)
+                || expr_reads_name(if_true, hit)
+                || expr_reads_name(if_false, hit)
+        }
+        CircuitExpr::Pow { base, .. } => expr_reads_name(base, hit),
+        CircuitExpr::PoseidonHash { left, right } => {
+            expr_reads_name(left, hit) || expr_reads_name(right, hit)
+        }
+        CircuitExpr::PoseidonMany(args) => args.iter().any(|a| expr_reads_name(a, hit)),
+        CircuitExpr::RangeCheck { value, .. } => expr_reads_name(value, hit),
+        CircuitExpr::MerkleVerify {
+            root,
+            leaf,
+            path,
+            indices,
+        } => hit(path) || hit(indices) || expr_reads_name(root, hit) || expr_reads_name(leaf, hit),
+    }
 }

@@ -144,19 +144,30 @@ pub(crate) fn pin_poseidon_2() -> FrozenBaseline {
     }
 }
 
+/// Re-pinned for PR #124 (review round 2, finding 3 follow-through).
+///
+/// The previous pin (2581 pre-O1 constraints, 2585 variables) froze a
+/// WRONG circuit: `MiMCFeistel`'s round constant `c` is assigned
+/// inside an `if`/`else` (`c = c_partial[i - 1]`), and the stale
+/// `known_constants["c"] = 0` left by round 0 kept folding `c` to 0
+/// at its use site, so all 218 non-zero round constants were dropped.
+/// `lower_var_assign` now refreshes an existing `known_constants`
+/// entry on every assignment. With that the circuit computes the
+/// circomlibjs reference vector — pinned by
+/// `e2e_circomlib::hashes::mimcsponge_matches_the_reference_vector`.
 pub(crate) fn pin_mimcsponge() -> FrozenBaseline {
     FrozenBaseline {
         pre_o1_hash: [
-            21, 105, 6, 67, 74, 40, 158, 193, 201, 7, 18, 192, 184, 196, 52, 95, 74, 88, 34, 20,
-            154, 59, 164, 25, 222, 238, 171, 19, 106, 13, 234, 132,
+            62, 101, 221, 82, 183, 158, 221, 163, 139, 114, 87, 137, 121, 87, 218, 231, 198, 49,
+            68, 92, 241, 68, 145, 252, 51, 28, 232, 179, 131, 18, 242, 164,
         ],
-        pre_o1_count: 2581,
+        pre_o1_count: 2639,
         post_o1_hash: [
-            45, 191, 197, 109, 188, 143, 168, 55, 69, 120, 60, 219, 204, 194, 36, 219, 105, 209,
-            254, 97, 158, 53, 126, 207, 72, 168, 197, 219, 204, 180, 6, 23,
+            170, 108, 255, 78, 116, 134, 57, 1, 238, 97, 216, 28, 34, 79, 79, 95, 191, 178, 221,
+            56, 167, 157, 104, 111, 6, 143, 149, 77, 36, 78, 219, 141,
         ],
         post_o1_count: 1317,
-        num_variables: 2585,
+        num_variables: 2643,
         public_inputs: vec!["outs_0".into()],
     }
 }

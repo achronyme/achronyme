@@ -40,6 +40,8 @@ mod tests;
 #[cfg(test)]
 mod tests_direct;
 #[cfg(test)]
+mod tests_loop_carry;
+#[cfg(test)]
 mod tests_symbolic;
 
 use std::collections::{HashMap, HashSet};
