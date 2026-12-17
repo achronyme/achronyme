@@ -88,11 +88,12 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         }
 
         // Register outer scope values as potential captures
+        let mut capture_elements = std::collections::HashSet::new();
         for (name, entry) in &outer_scope.values {
             match entry {
                 OuterScopeEntry::Scalar => {
                     compiler.reserve_name(name);
-                    compiler.capture_elements.insert(name.clone());
+                    capture_elements.insert(name.clone());
                     compiler
                         .env
                         .insert(name.clone(), CompEnvValue::Capture(name.clone()));
@@ -102,7 +103,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     compiler.reserve_name(name);
                     for ename in &elem_names {
                         compiler.reserve_name(ename);
-                        compiler.capture_elements.insert(ename.clone());
+                        capture_elements.insert(ename.clone());
                         compiler
                             .env
                             .insert(ename.clone(), CompEnvValue::Capture(ename.clone()));
@@ -113,6 +114,8 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 }
             }
         }
+
+        compiler.capture_elements = std::sync::Arc::new(capture_elements);
 
         // Register outer scope functions in fn_table for inlining.
         // When resolver state is available, embed the owning ModuleId
@@ -126,6 +129,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             .resolver_state
             .as_ref()
             .map(|s| &s.availability_by_key);
+        // They are declared outside the block: the only bindings they see
+        // are the outer-scope captures registered above, never a name
+        // the block itself declares.
+        let outer_fn_scope = compiler.capture_fn_scope();
         for stmt in &outer_scope.functions {
             if let Stmt::FnDecl {
                 name,
@@ -143,6 +150,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                         params: params.clone(),
                         body: body.clone(),
                         return_type: return_type.clone(),
+                        scope: outer_fn_scope.clone(),
                         owner_module,
                         availability,
                     },
@@ -173,8 +181,14 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         }
 
-        // Compile all statements in the block
-        compiler.compile_block_stmts(block)?;
+        // Compile all statements in the block, in a lexical scope of its
+        // own: everything registered above belongs to the enclosing
+        // scope, so a `fn` the block declares shadows an outer function
+        // of the same name for the block only — an outer function that
+        // calls that name still reaches the outer one (see
+        // `enter_fn_view`). Inputs, captures and the emitted body are
+        // not scoped state and come out unchanged.
+        compiler.scoped(|c| c.compile_block_stmts(block))?;
 
         // Classify captures
         let captures = crate::capture::classify_captures(&compiler.captured_names, &compiler.body);

@@ -138,3 +138,108 @@ fn fn_call_as_own_argument_is_not_recursion() {
         .unwrap_err();
     assert!(matches!(err, ProveIrError::RecursiveFunction { .. }));
 }
+
+// ----------------------------------------------------------------------
+// Lexical scoping of inlined functions
+// ----------------------------------------------------------------------
+
+fn undeclared(source: &str) -> String {
+    match compile_circuit(source) {
+        Err(ProveIrError::UndeclaredVariable { name, .. }) => name,
+        other => panic!("{source}: expected UndeclaredVariable, got {other:?}"),
+    }
+}
+
+/// A free identifier of a function body resolves where the function was
+/// declared. A name that only exists at the call site is not in scope.
+#[test]
+fn fn_does_not_see_call_site_bindings() {
+    // declared after the function
+    assert_eq!(
+        undeclared("public out\nfn f() { y }\nlet y = 5\nassert_eq(f(), out)"),
+        "y"
+    );
+    // a caller's parameter
+    assert_eq!(
+        undeclared("public out\nwitness v\nfn f() { k }\nfn g(k) { f() }\nassert_eq(g(v), out)"),
+        "k"
+    );
+    // a caller's local
+    assert_eq!(
+        undeclared(
+            "public out\nwitness v\nfn f() { t }\nfn g(x) { let t = x\n f() }\n\
+             assert_eq(g(v), out)"
+        ),
+        "t"
+    );
+    // a block-local at the call site
+    assert_eq!(
+        undeclared("public out\nfn f() { t }\nif true { let t = 1\n assert_eq(f(), out) }"),
+        "t"
+    );
+    // a loop variable at the call site
+    assert_eq!(
+        undeclared("public out\nfn f() { i }\nfor i in 0..2 { assert_eq(f(), out) }"),
+        "i"
+    );
+    // array-returning functions go through the same scope
+    assert_eq!(
+        undeclared(
+            "public out\nwitness v\nfn mk() -> Field[2] { [k, k + 1] }\n\
+             fn g(k) { let a = mk()\n a[0] }\nassert_eq(g(v), out)"
+        ),
+        "k"
+    );
+}
+
+/// A function declared outside the circuit sees none of its inputs.
+#[test]
+fn top_level_fn_does_not_see_circuit_inputs() {
+    let err = ProveIrCompiler::<Bn254Fr>::compile_circuit(
+        "fn top(a) { a + out }\ncircuit c(out: Public, v: Witness) { assert_eq(top(v), out) }",
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProveIrError::UndeclaredVariable { ref name, .. } if name == "out"),
+        "got {err:?}"
+    );
+}
+
+/// A caller's local `fn` does not replace the function a callee names.
+#[test]
+fn fn_does_not_see_call_site_functions() {
+    let err = compile_circuit(
+        "public out\nfn f() { h() }\nif true { fn h() { 2 }\n assert_eq(f(), out) }",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProveIrError::UndeclaredVariable { ref name, .. } if name == "h"),
+        "got {err:?}"
+    );
+}
+
+/// The caller's bindings are intact after an inlined call, whether it
+/// succeeded or failed to compile.
+#[test]
+fn caller_scope_survives_an_inlined_call() {
+    compile_circuit(
+        "public out\nwitness v\nlet k = 1\nfn f(a) { let k = a\n k }\n\
+         mut m = v\nlet r = f(v)\nm = m + k\nassert_eq(m + r, out)",
+    )
+    .unwrap();
+    // The failing call must not leave the callee's scope behind: `a`
+    // is still undeclared afterwards.
+    let (program, errors) = parse_program("fn f(a) { a + nope }\nlet r = f(1)\nlet s = a");
+    assert!(errors.is_empty());
+    let mut compiler = ProveIrCompiler::<Bn254Fr>::new();
+    compiler.compile_stmt(&program.stmts[0]).unwrap();
+    assert!(compiler.compile_stmt(&program.stmts[1]).is_err());
+    assert!(compiler.env.is_empty(), "{:?}", compiler.env);
+    assert!(compiler.suspended_envs.is_empty());
+    assert!(compiler.scopes.is_empty());
+    assert!(matches!(
+        compiler.compile_stmt(&program.stmts[2]),
+        Err(ProveIrError::UndeclaredVariable { ref name, .. }) if name == "a"
+    ));
+}

@@ -134,10 +134,20 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // sound even if one of them leaves such a loop rolled.
         // Only computed when the cheaper triggers did not already
         // decide for eager unroll.
-        let eager = self.body_is_const_tractable(body, var) || body_contains_if(body) || {
-            let rebinds = self.outer_rebinds(body, var);
-            body_reads_before_rebinding(body, &rebinds)
-        };
+        //
+        // And when a `Mux` in the body selects on the loop variable
+        // (`if i == 1 { range_check(arr[i], 4) }` with no statement in
+        // either branch lowers to exactly that): against a symbolic
+        // `var` the condition is not a constant, so both operands —
+        // and the constraints they carry — would be emitted for every
+        // iteration instead of the selected one only.
+        let eager = self.body_is_const_tractable(body, var)
+            || body_contains_if(body)
+            || body_muxes_on_loop_var(body, var)
+            || {
+                let rebinds = self.outer_rebinds(body, var);
+                body_reads_before_rebinding(body, &rebinds)
+            };
         if eager {
             return self.with_saved_var(var, |this| {
                 for i in start..end {
@@ -456,6 +466,161 @@ fn body_contains_if(body: &[CircuitNode]) -> bool {
         CircuitNode::For { body, .. } => body_contains_if(body),
         _ => false,
     })
+}
+
+/// True iff `body` evaluates a `Mux` whose condition depends on the
+/// loop variable `var` — read directly, or through a binding the body
+/// derives from it (`Let $cond = i == 1; Mux($cond, …)`).
+///
+/// Nested `For` bodies and `If` branches are searched too. Derived
+/// bindings are tracked in emission order and never dropped, which can
+/// only over-approximate; the cost of a false positive is an eager
+/// unroll of a loop that could have stayed rolled.
+fn body_muxes_on_loop_var(body: &[CircuitNode], var: &str) -> bool {
+    let mut derived = LoopVarDerived {
+        scalars: vec![var],
+        arrays: Vec::new(),
+    };
+    seq_muxes_on_loop_var(body, &mut derived)
+}
+
+/// Names whose value depends on a loop variable.
+struct LoopVarDerived<'n> {
+    scalars: Vec<&'n str>,
+    /// Arrays with a derived element; covers their element names too.
+    arrays: Vec<&'n str>,
+}
+
+impl LoopVarDerived<'_> {
+    fn covers(&self, name: &str) -> bool {
+        self.scalars.contains(&name)
+            || self.arrays.contains(&name)
+            || array_of_element(name).is_some_and(|base| self.arrays.contains(&base))
+    }
+
+    fn reads(&self, expr: &CircuitExpr) -> bool {
+        expr_reads_name(expr, &|n| self.covers(n))
+    }
+
+    /// True iff `expr` contains a `Mux` whose condition reads one of
+    /// these names.
+    fn muxed_in(&self, expr: &CircuitExpr) -> bool {
+        expr_any(
+            expr,
+            &|e| matches!(e, CircuitExpr::Mux { cond, .. } if self.reads(cond)),
+        )
+    }
+}
+
+fn seq_muxes_on_loop_var<'n>(body: &'n [CircuitNode], derived: &mut LoopVarDerived<'n>) -> bool {
+    body.iter().any(|node| match node {
+        CircuitNode::Let { name, value, .. } => {
+            if derived.muxed_in(value) {
+                return true;
+            }
+            if derived.reads(value) {
+                derived.scalars.push(name.as_str());
+            }
+            false
+        }
+        CircuitNode::LetArray { name, elements, .. } => {
+            if elements.iter().any(|e| derived.muxed_in(e)) {
+                return true;
+            }
+            if elements.iter().any(|e| derived.reads(e)) {
+                derived.arrays.push(name.as_str());
+            }
+            false
+        }
+        CircuitNode::Decompose { name, value, .. } => {
+            if derived.muxed_in(value) {
+                return true;
+            }
+            if derived.reads(value) {
+                derived.arrays.push(name.as_str());
+            }
+            false
+        }
+        CircuitNode::LetIndexed {
+            array,
+            index,
+            value,
+            ..
+        } => {
+            if derived.muxed_in(index) || derived.muxed_in(value) {
+                return true;
+            }
+            if derived.reads(value) {
+                derived.arrays.push(array.as_str());
+            }
+            false
+        }
+        CircuitNode::AssertEq { lhs, rhs, .. } => derived.muxed_in(lhs) || derived.muxed_in(rhs),
+        CircuitNode::Assert { expr, .. } | CircuitNode::Expr { expr, .. } => derived.muxed_in(expr),
+        CircuitNode::WitnessHint { hint, .. } | CircuitNode::WitnessHintIndexed { hint, .. } => {
+            derived.muxed_in(hint)
+        }
+        CircuitNode::WitnessCall { input_signals, .. } => {
+            input_signals.iter().any(|e| derived.muxed_in(e))
+        }
+        CircuitNode::ComponentCall { param_subs, .. } => {
+            param_subs.iter().any(|(_, e)| derived.muxed_in(e))
+        }
+        CircuitNode::For { body, .. } => seq_muxes_on_loop_var(body, derived),
+        CircuitNode::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            derived.muxed_in(cond)
+                || seq_muxes_on_loop_var(then_body, derived)
+                || seq_muxes_on_loop_var(else_body, derived)
+        }
+        CircuitNode::WitnessArrayDecl { .. } => false,
+    })
+}
+
+/// True iff `pred` holds for `expr` or one of its sub-expressions.
+fn expr_any(expr: &CircuitExpr, pred: &dyn Fn(&CircuitExpr) -> bool) -> bool {
+    if pred(expr) {
+        return true;
+    }
+    match expr {
+        CircuitExpr::Const(_)
+        | CircuitExpr::Capture(_)
+        | CircuitExpr::LoopVar(_)
+        | CircuitExpr::Var(_)
+        | CircuitExpr::Input(_)
+        | CircuitExpr::ArrayLen(_) => false,
+        CircuitExpr::ArrayIndex { index, .. } => expr_any(index, pred),
+        CircuitExpr::BinOp { lhs, rhs, .. }
+        | CircuitExpr::IntDiv { lhs, rhs, .. }
+        | CircuitExpr::IntMod { lhs, rhs, .. }
+        | CircuitExpr::BitAnd { lhs, rhs, .. }
+        | CircuitExpr::BitOr { lhs, rhs, .. }
+        | CircuitExpr::BitXor { lhs, rhs, .. }
+        | CircuitExpr::Comparison { lhs, rhs, .. }
+        | CircuitExpr::BoolOp { lhs, rhs, .. } => expr_any(lhs, pred) || expr_any(rhs, pred),
+        CircuitExpr::ShiftR { operand, shift, .. } | CircuitExpr::ShiftL { operand, shift, .. } => {
+            expr_any(operand, pred) || expr_any(shift, pred)
+        }
+        CircuitExpr::UnaryOp { operand, .. } | CircuitExpr::BitNot { operand, .. } => {
+            expr_any(operand, pred)
+        }
+        CircuitExpr::Mux {
+            cond,
+            if_true,
+            if_false,
+        } => expr_any(cond, pred) || expr_any(if_true, pred) || expr_any(if_false, pred),
+        CircuitExpr::Pow { base, .. } => expr_any(base, pred),
+        CircuitExpr::PoseidonHash { left, right } => expr_any(left, pred) || expr_any(right, pred),
+        CircuitExpr::PoseidonMany(args) => args.iter().any(|a| expr_any(a, pred)),
+        CircuitExpr::RangeCheck { value, .. } => expr_any(value, pred),
+        CircuitExpr::MerkleVerify { root, leaf, .. } => {
+            expr_any(root, pred) || expr_any(leaf, pred)
+        }
+    }
 }
 
 /// The bindings a loop body writes, by kind.

@@ -251,25 +251,6 @@ fn division() {
     assert!(!sat(&[1, 0], 1, bound));
 }
 
-/// R1CS-only verdict on a circuit over the witness array `arr`.
-fn r1cs_sat(arr: &[u64], out: u64, source: &str) -> bool {
-    let decl = format!("arr[{}]", arr.len());
-    let program =
-        lower_circuit::<Bn254Fr>(source, &["out"], &[decl.as_str()]).expect("source should lower");
-    let mut inputs: HashMap<String, FieldElement> = arr
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (format!("arr_{i}"), FieldElement::from_u64(*v)))
-        .collect();
-    inputs.insert("out".to_string(), FieldElement::from_u64(out));
-    let mut compiler = R1CSCompiler::<Bn254Fr>::new();
-    compiler.compile_ir(&program).expect("R1CS compile");
-    match WitnessGenerator::from_compiler(&compiler).generate(&inputs) {
-        Ok(w) => compiler.cs.verify(&w).is_ok(),
-        Err(_) => false,
-    }
-}
-
 #[test]
 fn integer_division() {
     for builtin in ["int_div", "int_mod"] {
@@ -280,12 +261,11 @@ fn integer_division() {
             format!("for i in 0..2 {{ {builtin}(7, arr[i], 4) }}\nassert_eq(arr[0] + arr[1], out)");
         assert!(sat(&[3, 2], 5, &by_element), "{builtin}");
 
-        // Rejections are checked on the constraint system alone: the
-        // IR evaluator computes the quotient without enforcing the
-        // `max_bits` bound or the non-zero divisor, at any position.
-        // The quotient 48 / 3 = 16 does not fit in 4 bits.
-        assert!(!r1cs_sat(&[7, 48], 55, &source), "{builtin}");
-        assert!(!r1cs_sat(&[3, 0], 3, &by_element), "{builtin}");
+        // The quotient 48 / 3 = 16 does not fit in 4 bits, and a zero
+        // divisor is rejected — by the IR evaluator as well as by the
+        // constraint systems.
+        assert!(!sat(&[7, 48], 55, &source), "{builtin}");
+        assert!(!sat(&[3, 0], 3, &by_element), "{builtin}");
     }
 }
 

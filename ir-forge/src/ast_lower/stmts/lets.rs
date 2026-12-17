@@ -257,15 +257,24 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         // Bind the parameters and compile the function body — all
         // statements except the last one (which is the array return
-        // expression, not a real statement) — in the function's own
-        // lexical scope. The returned array is resolved to element
-        // expressions before that scope is popped; scope, module stack,
-        // and call stack are restored on error too.
-        let result = self.scoped_fn(|this| {
+        // expression, not a real statement) — in the function's
+        // definition-site scope. The returned array is resolved to
+        // element expressions before that scope is popped; scope, module
+        // stack, and call stack are restored on error too.
+        let result = self.scoped_fn(&fn_def.scope, |this| {
             for (key, val) in pending_bindings {
                 this.declare(&key, val);
             }
+            // A direct `return` ends the body: statements after it are
+            // dead code, exactly as in a scalar function. A `return`
+            // nested in an `if`, a block or a `for` is rejected by
+            // `compile_stmt` / `compile_block_as_expr`.
             let stmts = &fn_def.body.stmts;
+            let live = stmts
+                .iter()
+                .position(|s| matches!(s, Stmt::Return { .. }))
+                .map_or(stmts.len(), |i| i + 1);
+            let stmts = &stmts[..live];
             if let Some((_, init)) = stmts.split_last() {
                 for stmt in init {
                     this.compile_stmt(stmt)?;
@@ -295,11 +304,12 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         result.map(Some)
     }
 
-    /// Find the array returned by the last statement/expression in a
-    /// function body and return its element names. The last statement should be either:
-    /// - A bare `Expr::Ident` referencing an array
-    /// - A `Stmt::Return` with an `Expr::Ident` referencing an array
-    /// - Any other statement (compiled normally) followed by checking env
+    /// Find the array returned by the last statement of a function body
+    /// (`stmts` ends at the body's first direct `return`, if it has one)
+    /// and return its element names. The last statement is either:
+    /// - a bare array variable, or `return` of one;
+    /// - a bare array literal, or `return` of one — bound to a
+    ///   function-local temporary first.
     pub(in crate::ast_lower) fn find_array_result(
         &mut self,
         stmts: &[Stmt],
@@ -312,23 +322,44 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 span: to_span(span),
             })?;
 
+        let not_an_array = || ProveIrError::UnsupportedOperation {
+            description: "array-returning function must end with an array variable name \
+                          or an array literal (e.g., `return arr`, `arr` or `[a, b]`)"
+                .into(),
+            span: to_span(span),
+        };
+
         // Extract the array identifier from the last statement
         let ident = match last {
-            Stmt::Expr(Expr::Ident { name, .. }) => name.clone(),
-            Stmt::Return {
+            Stmt::Expr(Expr::Ident { name, .. })
+            | Stmt::Return {
                 value: Some(Expr::Ident { name, .. }),
                 ..
             } => name.clone(),
+            Stmt::Expr(Expr::Array {
+                elements,
+                span: arr_span,
+                ..
+            })
+            | Stmt::Return {
+                value:
+                    Some(Expr::Array {
+                        elements,
+                        span: arr_span,
+                        ..
+                    }),
+                ..
+            } => {
+                let elements = self.compile_array_literal(elements, arr_span)?;
+                return Ok(self.bind_let_array("$ret", elements, span));
+            }
+            // A direct `return` of anything else is not an array.
+            Stmt::Return { .. } => return Err(not_an_array()),
             // If the last statement is something else (e.g. a let that creates
             // the array), compile it and then we can't determine the name.
             other => {
                 self.compile_stmt(other)?;
-                return Err(ProveIrError::UnsupportedOperation {
-                    description: "array-returning function must end with an array variable name \
-                                  (e.g., `return arr` or just `arr`)"
-                        .into(),
-                    span: to_span(span),
-                });
+                return Err(not_an_array());
             }
         };
 

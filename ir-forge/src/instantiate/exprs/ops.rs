@@ -156,6 +156,21 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     ) -> Result<SsaVar, ProveIrError> {
         let l = self.emit_expr(lhs)?;
         let r = self.emit_expr(rhs)?;
+
+        // Const-fold a comparison of two known constants, so a condition
+        // such as `0 == 1` or `i == 1` (with `i` an unrolled loop index)
+        // is a constant like `false` is: `CircuitNode::If` then emits
+        // only the taken branch and `emit_mux` only the selected operand.
+        if let (Some(a), Some(b)) = (self.const_value_of(l), self.const_value_of(r)) {
+            if let Some(truth) = fold_comparison(op, &a, &b) {
+                return Ok(self.emit_const(if truth {
+                    FieldElement::<F>::one()
+                } else {
+                    FieldElement::<F>::zero()
+                }));
+            }
+        }
+
         // See "lower at emission time" note in UnaryOp branch.
         let v = match op {
             CircuitCmpOp::Eq => {
@@ -239,6 +254,25 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         // Enforce boolean operands before desugaring to field Mul / Add-Mul.
         self.enforce_bool(l);
         self.enforce_bool(r);
+
+        // Const-fold two known boolean constants. This comes after the
+        // enforcement above on purpose: a constant outside {0, 1} is not
+        // folded and keeps the (unsatisfiable) boolean check on it.
+        if let (Some(a), Some(b)) = (self.const_value_of(l), self.const_value_of(r)) {
+            let one = FieldElement::<F>::one();
+            if (a.is_zero() || a == one) && (b.is_zero() || b == one) {
+                let truth = match op {
+                    CircuitBoolOp::And => a == one && b == one,
+                    CircuitBoolOp::Or => a == one || b == one,
+                };
+                return Ok(self.emit_const(if truth {
+                    one
+                } else {
+                    FieldElement::<F>::zero()
+                }));
+            }
+        }
+
         // See "lower at emission time" note in UnaryOp branch.
         let v = match op {
             CircuitBoolOp::And => {
@@ -324,4 +358,54 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         }
         Ok(v)
     }
+}
+
+/// Truth value of `a <op> b` for two constants, or `None` when the
+/// comparison must stay in the circuit.
+///
+/// Equality is defined on every field element. The ordering
+/// comparisons are not: `IsLt` constrains both operands to
+/// `modulus_bit_size - 2` bits (252 on BN254, 253 on BLS12-381, 62 on
+/// Goldilocks), so a constant outside that range makes the circuit
+/// unsatisfiable. Folding such a comparison would silently accept it;
+/// it is left to the backend to reject, exactly as
+/// `ir::passes::const_fold` does.
+fn fold_comparison<F: FieldBackend>(
+    op: CircuitCmpOp,
+    a: &FieldElement<F>,
+    b: &FieldElement<F>,
+) -> Option<bool> {
+    match op {
+        CircuitCmpOp::Eq => return Some(a == b),
+        CircuitCmpOp::Neq => return Some(a != b),
+        CircuitCmpOp::Lt | CircuitCmpOp::Le | CircuitCmpOp::Gt | CircuitCmpOp::Ge => {}
+    }
+    let max_cmp_bits = F::PRIME_ID.modulus_bit_size().saturating_sub(2);
+    let la = a.to_canonical();
+    let lb = b.to_canonical();
+    if !fits_in_bits(&la, max_cmp_bits) || !fits_in_bits(&lb, max_cmp_bits) {
+        return None;
+    }
+    let ord = (la[3], la[2], la[1], la[0]).cmp(&(lb[3], lb[2], lb[1], lb[0]));
+    Some(match op {
+        CircuitCmpOp::Lt => ord.is_lt(),
+        CircuitCmpOp::Le => ord.is_le(),
+        CircuitCmpOp::Gt => ord.is_gt(),
+        CircuitCmpOp::Ge => ord.is_ge(),
+        CircuitCmpOp::Eq | CircuitCmpOp::Neq => unreachable!("handled above"),
+    })
+}
+
+/// True iff the 256-bit little-endian value `limbs` is below `2^bits`.
+fn fits_in_bits(limbs: &[u64; 4], bits: u32) -> bool {
+    limbs.iter().enumerate().all(|(i, &limb)| {
+        let limb_start = i as u32 * 64;
+        if bits >= limb_start + 64 {
+            true
+        } else if bits <= limb_start {
+            limb == 0
+        } else {
+            limb >> (bits - limb_start) == 0
+        }
+    })
 }

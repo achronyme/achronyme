@@ -150,8 +150,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 span: Some(SpanRange::from(span)),
             });
             self.set_var_type(&merged_ssa, merged_ty);
-            self.env
-                .insert(name.clone(), CompEnvValue::Scalar(merged_ssa));
+            self.rebind(name, CompEnvValue::Scalar(merged_ssa));
         }
 
         // Same for arrays, element by element: the merged array selects
@@ -319,8 +318,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             }
         }
         // A rebinding, not a declaration: it outlives the branch scope.
-        self.env
-            .insert(name.to_string(), CompEnvValue::Array(elem_names));
+        self.rebind(name, CompEnvValue::Array(elem_names));
         Ok(())
     }
 
@@ -364,12 +362,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     /// Bind every outer `mut` variable in `pre` back to its pre-`if` value.
     fn rebind_pre_if(&mut self, pre: &PreIfBindings) {
         for (name, ssa) in &pre.scalars {
-            self.env
-                .insert(name.clone(), CompEnvValue::Scalar(ssa.clone()));
+            self.rebind(name, CompEnvValue::Scalar(ssa.clone()));
         }
         for array in &pre.arrays {
-            self.env
-                .insert(array.name.clone(), CompEnvValue::Array(array.pre.clone()));
+            self.rebind(&array.name, CompEnvValue::Array(array.pre.clone()));
         }
     }
 
@@ -434,8 +430,14 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     /// Compile a block of statements in its own lexical scope and return
     /// the result of the last expression together with its type.
     /// Intermediate statements (Let, AssertEq, etc.) are appended to self.body.
-    /// The last expression statement becomes the return value.
+    /// The last expression statement becomes the block's value.
     /// If the block has no expression result, returns an untyped Const(ZERO).
+    ///
+    /// A `return` anywhere in the block is rejected: this is the entry
+    /// for `if` / `else` branches and `{ ... }` expressions, where a
+    /// `return` would have to leave the *enclosing function*, which the
+    /// inliner cannot express. Function bodies go through
+    /// [`Self::compile_fn_body_as_expr`].
     ///
     /// Bindings declared inside the block are dropped on exit (also on
     /// error); reassignments of outer `mut` variables survive.
@@ -443,10 +445,26 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         &mut self,
         block: &Block,
     ) -> Result<TypedExpr, ProveIrError> {
-        self.scoped(|this| this.compile_block_body(block))
+        self.scoped(|this| this.compile_block_body(block, false))
     }
 
-    fn compile_block_body(&mut self, block: &Block) -> Result<TypedExpr, ProveIrError> {
+    /// [`Self::compile_block_as_expr`] for the body of an inlined
+    /// function: a `return` that is a direct statement of the body ends
+    /// it and supplies the function's value (later statements are dead
+    /// code and are not compiled). A `return` nested in an `if`, a
+    /// block or a `for` inside the body is still rejected.
+    pub(in crate::ast_lower) fn compile_fn_body_as_expr(
+        &mut self,
+        block: &Block,
+    ) -> Result<TypedExpr, ProveIrError> {
+        self.scoped(|this| this.compile_block_body(block, true))
+    }
+
+    fn compile_block_body(
+        &mut self,
+        block: &Block,
+        allow_return: bool,
+    ) -> Result<TypedExpr, ProveIrError> {
         let unit = || (CircuitExpr::Const(FieldConst::zero()), None);
         let Some((last, init)) = block.stmts.split_last() else {
             return Ok(unit());
@@ -454,8 +472,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         // Compile all but the last statement normally
         for stmt in init {
-            // Handle Return inside function body
-            if let Stmt::Return { value, .. } = stmt {
+            // A direct `return` of a function body ends the body here.
+            // Anywhere else it falls through to `compile_stmt`, which
+            // rejects it.
+            if let (true, Stmt::Return { value, .. }) = (allow_return, stmt) {
                 return match value {
                     Some(expr) => self.compile_expr_typed(expr),
                     None => Ok(unit()),
@@ -466,11 +486,11 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
 
         // The last statement: if it's an Expr, return its value; otherwise compile and return ZERO
         match last {
-            Stmt::Expr(expr)
-            | Stmt::Return {
+            Stmt::Expr(expr) => self.compile_expr_typed(expr),
+            Stmt::Return {
                 value: Some(expr), ..
-            } => self.compile_expr_typed(expr),
-            Stmt::Return { value: None, .. } => Ok(unit()),
+            } if allow_return => self.compile_expr_typed(expr),
+            Stmt::Return { value: None, .. } if allow_return => Ok(unit()),
             other => {
                 self.compile_stmt(other)?;
                 Ok(unit())
