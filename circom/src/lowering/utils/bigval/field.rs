@@ -89,4 +89,30 @@ impl BigVal {
     pub fn to_field_canonical(self) -> Self {
         Self::from_bn254(self.to_bn254())
     }
+
+    /// Circom's signed reading of the value as a BN254 element.
+    ///
+    /// The value is first reduced into `[0, p)` — whatever its
+    /// representation (two's complement `-1`, `p - 1` out of
+    /// `field_sub`, an unreduced `p`, `1 << 255`). A residue in
+    /// `(p/2, p)` is negative with magnitude `p - residue`, which is
+    /// always in `[1, (p-1)/2]`; anything else is non-negative. Both
+    /// payloads are therefore valid BN254 `FieldConst`s.
+    pub fn field_signed(self) -> FieldSigned {
+        let reduced = self.to_field_canonical();
+        if reduced.is_field_negative() {
+            FieldSigned::Negative(reduced.field_neg().to_field_const())
+        } else {
+            FieldSigned::NonNegative(reduced.to_field_const())
+        }
+    }
+}
+
+/// See [`BigVal::field_signed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldSigned {
+    /// The value itself, in `[0, (p-1)/2]`.
+    NonNegative(FieldConst),
+    /// The magnitude `|v|` of a negative value, in `[1, (p-1)/2]`.
+    Negative(FieldConst),
 }

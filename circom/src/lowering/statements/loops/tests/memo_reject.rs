@@ -550,6 +550,32 @@ fn is_memoizable_rejects_anonymous_component_in_body() {
     }
 }
 
+/// An anonymous component is found wherever an expression can sit:
+/// in a compound-assignment target's index and in a `log` argument,
+/// not only in values and conditions.
+#[test]
+fn anon_component_is_found_in_compound_targets_and_log_args() {
+    for body in [
+        "signal input in; var w[8]; for (var k = 0; k < 8; k++) { w[Inv()(in + k)] += 1; }",
+        "signal input in; for (var k = 0; k < 8; k++) { log(Inv()(in + k)); }",
+        "signal input in; for (var k = 0; k < 8; k++) { log(\"v\", 1 + Inv()(in + k)); }",
+    ] {
+        assert!(
+            body_has_anon_component(&first_for_body(body)),
+            "missed: {body}"
+        );
+    }
+    for body in [
+        "signal input in; var w[8]; for (var k = 0; k < 8; k++) { w[k] += 1; }",
+        "signal input in; for (var k = 0; k < 8; k++) { log(\"v\", in + k); }",
+    ] {
+        assert!(
+            !body_has_anon_component(&first_for_body(body)),
+            "false positive: {body}"
+        );
+    }
+}
+
 /// Review round 3, finding 3: `for (j = …)` over a pre-declared `j`
 /// must not leave a pre-loop `known_constants[j]` behind — neither
 /// while the body is lowered nor once the loop is done.

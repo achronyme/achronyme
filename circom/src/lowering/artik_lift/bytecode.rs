@@ -56,8 +56,10 @@ impl<'f> LiftState<'f> {
             BinOp::ShiftL => Some(self.apply_int_binop_u32(IntBinOp::Shl, a, b)),
             BinOp::ShiftR => Some(self.apply_int_binop_u32(IntBinOp::Shr, a, b)),
             // Ordered comparisons run at field precision via
-            // `FCmpLt` (canonical-rep unsigned compare in `[0, p)`),
-            // inverting where necessary. Comparing without demoting to
+            // `FCmpLt` (canonical-rep unsigned compare in `[0, p)`) on
+            // operands biased by `(p - 1) / 2`, which yields circom's
+            // signed ordering — see `apply_field_compare` — inverting
+            // where necessary. Comparing without demoting to
             // a machine width is required by the bigint witness call
             // graph at `n=64`: e.g. `b[i] + borrow` in `long_sub`
             // legitimately equals `2^64`, which a U64 demote would
@@ -75,14 +77,29 @@ impl<'f> LiftState<'f> {
             BinOp::Ge => (a, b, true),
             _ => unreachable!(),
         };
-        // `FCmpLt` compares the field operands' canonical reps as
-        // unsigned integers in `[0, p)` and yields `Int(U8)`. The lift
-        // returns field registers, so promote back through U8 (and the
-        // invert path needs a field operand for the `1 - x`).
+        // circom's relational operators order the signed values
+        // `val(x)` (`x` up to `half = (p - 1) / 2`, `x - p` above it),
+        // while `FCmpLt` compares canonical reps as unsigned integers
+        // in `[0, p)`. Adding `half` to both sides maps `val(x)` to
+        // `val(x) + half ∈ [0, p)` monotonically, so for every odd
+        // prime `val(a) < val(b) ⟺ (a + half) < (b + half)` on
+        // canonical reps. `half` is `(p - 1) >> 1` — an `FSub` and an
+        // `FShr`, with no modulus constant in the bytecode (the
+        // `BnLike256` family is shared by several primes) and no
+        // inversion. Operands below `half` on both sides (every bigint
+        // limb compare) order exactly as before.
+        let zero = self.push_const_unsigned(0)?;
+        let one = self.push_const_unsigned(1)?;
+        let minus_one = self.builder.fsub(zero, one);
+        let half = self.builder.fshr(minus_one, 1);
+        let lhs = self.builder.fadd(lhs, half);
+        let rhs = self.builder.fadd(rhs, half);
+        // `FCmpLt` yields `Int(U8)`. The lift returns field registers,
+        // so promote back through U8 (and the invert path needs a
+        // field operand for the `1 - x`).
         let cmp_int = self.builder.fcmplt(lhs, rhs);
         let cmp_field = self.builder.field_from_int(cmp_int, IntW::U8);
         if invert {
-            let one = self.push_const_unsigned(1)?;
             Some(self.builder.fsub(one, cmp_field))
         } else {
             Some(cmp_field)

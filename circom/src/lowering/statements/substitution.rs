@@ -38,7 +38,7 @@ mod var_assign;
 pub(super) use self::component_calls::extract_component_call;
 #[allow(unused_imports)]
 pub(super) use self::component_calls::ComponentCall;
-pub(super) use self::local_arrays::resolve_local_array_element_name;
+pub(super) use self::local_arrays::{resolve_local_array_element_name, sync_known_array_element};
 pub(super) use self::ops::compound_to_binop;
 
 use self::tuples::lower_tuple_substitution;

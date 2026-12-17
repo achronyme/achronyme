@@ -21,7 +21,9 @@ use ir_forge::types::{CircuitBinOp, ProveIR};
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
 
-use super::error::WitnessError;
+use super::error::{
+    artik_call_error, fault_error, DeferredIf, HintFault, Speculation, WitnessError,
+};
 use super::replay_eval::{eval, eval_u64};
 use super::slot_env::SlotEnv;
 use super::template::{compile_body, ExprId, HintTemplate, NameId, TExpr, TOp, TRange};
@@ -37,6 +39,11 @@ pub(super) struct Cx<'t, 'm, F: FieldBackend> {
     pub scratch: String,
     pub signal_scratch: Vec<FieldElement<F>>,
     pub slot_scratch: Vec<FieldElement<F>>,
+    /// Fault policy for both-branch `If` walks.
+    pub spec: Speculation,
+    /// Stack of both-branch `If`s awaiting settlement, shared by every
+    /// `replay_ops` frame (each owns the tail above its entry mark).
+    pub deferred: Vec<DeferredIf<ExprId>>,
 }
 
 /// One component instance: a template walked under a prefix.
@@ -95,6 +102,16 @@ pub(super) struct SubBinding<F: FieldBackend> {
 }
 
 impl<'t, 'p, F: FieldBackend> Instance<'t, 'p, F> {
+    /// Qualified name of a hint target, for error messages.
+    pub(super) fn display_name(&self, nid: NameId) -> String {
+        let name = &self.template.names[nid as usize];
+        if self.prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}.{name}", self.prefix)
+        }
+    }
+
     fn new(
         prefix: String,
         template: &'t HintTemplate,
@@ -206,6 +223,8 @@ pub(super) fn compute_via_templates_env<F: FieldBackend>(
         scratch: String::new(),
         signal_scratch: Vec::new(),
         slot_scratch: Vec::new(),
+        spec: Speculation::default(),
+        deferred: Vec::new(),
     };
     let top_inst = Instance::new(String::new(), &top, Vec::new(), None);
     replay_ops(&top.ops, &top_inst, &mut cx)?;
@@ -217,10 +236,23 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
     inst: &Instance<'t, '_, F>,
     cx: &mut Cx<'t, '_, F>,
 ) -> Result<(), WitnessError> {
+    // `If`s walked on both branches that parked a fault are pushed on
+    // the shared `cx.deferred` stack and settled once this body has been
+    // walked (see `Speculation`). This frame owns `deferred_mark..`;
+    // nested walks drain their own tail before returning, so a plain
+    // length mark (no per-frame `Vec`, no drop glue) delimits it.
+    let deferred_mark = cx.deferred.len();
     for op in ops {
         match op {
-            TOp::Let { name, value } | TOp::WitnessHint { name, hint: value } => {
-                if let Some(val) = eval(*value, inst, cx) {
+            TOp::Let { name, value } => {
+                if let Ok(val) = eval(*value, inst, cx) {
+                    let slot = resolve(*name, inst, cx);
+                    cx.env.set(slot, val);
+                }
+            }
+            TOp::WitnessHint { name, hint } => {
+                let res = eval(*hint, inst, cx);
+                if let Some(val) = cx.spec.hint_value(res, || inst.display_name(*name))? {
                     let slot = resolve(*name, inst, cx);
                     cx.env.set(slot, val);
                 }
@@ -235,8 +267,16 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 index,
                 hint: value,
             } => {
-                if let (Some(idx), Some(val)) = (eval_u64(*index, inst, cx), eval(*value, inst, cx))
-                {
+                let (idx, val) = (eval_u64(*index, inst, cx), eval(*value, inst, cx));
+                let (idx, val) = if matches!(op, TOp::WitnessHintIndexed { .. }) {
+                    (
+                        cx.spec.hint_value(idx, || inst.display_name(*array))?,
+                        cx.spec.hint_value(val, || inst.display_name(*array))?,
+                    )
+                } else {
+                    (idx.ok(), val.ok())
+                };
+                if let (Some(idx), Some(val)) = (idx, val) {
                     qualify_into(
                         &mut cx.scratch,
                         &inst.prefix,
@@ -249,7 +289,7 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
             }
             TOp::LetArray { name, elements } => {
                 for (i, elem) in elements.iter().enumerate() {
-                    if let Some(val) = eval(*elem, inst, cx) {
+                    if let Ok(val) = eval(*elem, inst, cx) {
                         qualify_into(
                             &mut cx.scratch,
                             &inst.prefix,
@@ -277,20 +317,32 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 cond,
                 then_body,
                 else_body,
-            } => {
-                if let Some(val) = eval(*cond, inst, cx) {
+            } => match eval(*cond, inst, cx) {
+                Ok(val) => {
                     if val != FieldElement::<F>::zero() {
                         replay_ops(then_body, inst, cx)?;
                     } else {
                         replay_ops(else_body, inst, cx)?;
                     }
-                } else {
-                    replay_ops(then_body, inst, cx)?;
-                    replay_ops(else_body, inst, cx)?;
                 }
-            }
+                Err(HintFault::Unevaluable) => {
+                    // Unknown condition: walk both branches, parking
+                    // any hard fault until the condition is known.
+                    let outer = cx.spec.begin();
+                    replay_ops(then_body, inst, cx)?;
+                    let then_fault = cx.spec.take_branch_fault();
+                    replay_ops(else_body, inst, cx)?;
+                    let else_fault = cx.spec.take_branch_fault();
+                    cx.spec.end(outer);
+                    cx.deferred
+                        .extend(DeferredIf::new(*cond, then_fault, else_fault));
+                }
+                // The condition itself faulted with every operand
+                // known: neither branch can be chosen.
+                Err(fault) => cx.spec.raise(fault_error(fault, "`if` condition"))?,
+            },
             TOp::Assert { expr, message } => {
-                if let Some(val) = eval(*expr, inst, cx) {
+                if let Ok(val) = eval(*expr, inst, cx) {
                     if val == FieldElement::<F>::zero() {
                         let msg = message
                             .as_deref()
@@ -313,8 +365,21 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 let mut all_resolved = true;
                 for expr in input_signals {
                     match eval(*expr, inst, cx) {
-                        Some(v) => cx.signal_scratch.push(v),
-                        None => {
+                        Ok(v) => cx.signal_scratch.push(v),
+                        Err(HintFault::Unevaluable) => {
+                            all_resolved = false;
+                            break;
+                        }
+                        // An argument that faulted with every operand
+                        // known is a failed hint, not a missing input.
+                        Err(fault) => {
+                            let target = output_bindings
+                                .first()
+                                .map_or_else(|| "<call>".to_string(), |n| inst.display_name(*n));
+                            cx.spec.raise(fault_error(
+                                fault,
+                                &format!("witness hint for `{target}`"),
+                            ))?;
                             all_resolved = false;
                             break;
                         }
@@ -327,15 +392,19 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 cx.slot_scratch.clear();
                 cx.slot_scratch
                     .resize(output_bindings.len(), FieldElement::<F>::zero());
-                match cx.memo.as_deref_mut() {
+                let ran = match cx.memo.as_deref_mut() {
                     Some(m) => m.run(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch),
                     None => {
                         artik::execute_into(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch)
                     }
+                };
+                if let Err(e) = ran {
+                    // A fault while executing the call is a failed
+                    // hint like a faulting argument: abort, or park it
+                    // when speculating and leave the outputs unbound.
+                    cx.spec.raise(artik_call_error(&e))?;
+                    continue;
                 }
-                .map_err(|e| WitnessError {
-                    message: format!("Artik witness call failed: {e:?}"),
-                })?;
 
                 for (i, name) in output_bindings.iter().enumerate() {
                     let val = cx.slot_scratch[i];
@@ -362,12 +431,37 @@ pub(super) fn replay_ops<'t, F: FieldBackend>(
                 let child_prefix = cx.scratch.clone();
                 let mut subs: Vec<(&'t str, SubBinding<F>)> = Vec::with_capacity(param_subs.len());
                 for (param, expr) in param_subs {
-                    let value = eval(*expr, inst, cx);
+                    let value = eval(*expr, inst, cx).ok();
                     subs.push((param.as_str(), SubBinding { expr: *expr, value }));
                 }
                 let child = Instance::new(child_prefix, template, subs, Some(inst));
                 replay_ops(&template.ops, &child, cx)?;
             }
+        }
+    }
+    if cx.deferred.len() > deferred_mark {
+        settle_deferred_from(deferred_mark, inst, cx)?;
+    }
+    Ok(())
+}
+
+/// Settle the `If`s this body deferred (`cx.deferred[deferred_mark..]`),
+/// in walk order, now that the whole body has been replayed. The tail is
+/// detached up front, so `cx.deferred` is back at `deferred_mark` on
+/// every exit path. Out of line: only bodies that parked a fault in a
+/// both-branch `If` ever get here.
+#[cold]
+#[inline(never)]
+fn settle_deferred_from<'t, F: FieldBackend>(
+    deferred_mark: usize,
+    inst: &Instance<'t, '_, F>,
+    cx: &mut Cx<'t, '_, F>,
+) -> Result<(), WitnessError> {
+    let pending_ifs = cx.deferred.split_off(deferred_mark);
+    for pending in pending_ifs {
+        let taken = eval(pending.cond, inst, cx).map(|v| v != FieldElement::<F>::zero());
+        if let Some(err) = pending.settle(taken) {
+            cx.spec.raise(err)?;
         }
     }
     Ok(())

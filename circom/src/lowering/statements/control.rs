@@ -127,10 +127,16 @@ pub(super) fn lower_if_else<'a>(
                 }
             }
         }
+        // The same holds for a compile-time array: an element write in
+        // a branch (`if (c) { a[0] = 99; }`) patched only that branch's
+        // copy of `known_array_values`, and `env` would keep folding
+        // `a[0]` to the pre-`if` element. Dropping the entry sends
+        // reads to the per-element SSA slots the `If` node rebinds.
         for name in &branch_written {
             ctx.param_values.remove(name);
             env.known_constants.remove(name);
             env.bound_const_vars.remove(name);
+            env.known_array_values.remove(name);
         }
         nodes.push(CircuitNode::If {
             cond,

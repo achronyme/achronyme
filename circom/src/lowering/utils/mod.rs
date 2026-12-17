@@ -17,7 +17,7 @@ use crate::ast::Expr;
 
 // Re-export public API — some are used by sibling lowering modules, some by lib.rs/template.rs
 #[allow(unused_imports)]
-pub use bigval::BigVal;
+pub use bigval::{BigVal, FieldSigned};
 #[allow(unused_imports)]
 pub use eval::{eval_expr, eval_function, eval_function_to_value, VarLookup};
 #[allow(unused_imports)]

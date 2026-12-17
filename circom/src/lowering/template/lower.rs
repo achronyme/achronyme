@@ -105,13 +105,17 @@ pub(crate) fn lower_template_with_ctx<'a>(
     // values if folded. Template params and `var X; X = <const>;` patterns both
     // flow through here; the latter is needed for circomlib SHA256's
     // `var nBlocks; ...; nBlocks = (nBits+64)\512+1; paddedIn[nBlocks*512-k-1]`.
-    let reassigned = super::super::components::find_reassigned_vars(&template.body.stmts);
+    // The same walk also finds the nested array literals written
+    // element-wise, consumed when the env is built below.
+    let (reassigned, written_nested_literals) =
+        super::super::components::scan_template_var_writes(&template.body.stmts);
     for (name, val) in &precomputed.scalars {
         ctx.param_values.insert(name.clone(), *val);
     }
 
     // 2. Build lowering environment
     let mut env = LoweringEnv::new();
+    env.written_nested_literals = written_nested_literals;
 
     // Input signals → env.inputs. Array-valued inputs (e.g.
     // `signal input hin[256]`) additionally register their length

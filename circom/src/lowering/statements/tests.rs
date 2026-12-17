@@ -1,6 +1,6 @@
 use super::*;
 use crate::parser::parse_circom;
-use ir_forge::types::{FieldConst, ForRange};
+use ir_forge::types::{CircuitBinOp, FieldConst, ForRange};
 
 /// Parse a template and lower its body statements.
 fn lower_template(src: &str) -> Result<Vec<CircuitNode>, LoweringError> {
@@ -227,8 +227,46 @@ fn tag_value_assignment_is_noop() {
 #[test]
 fn while_var_only_succeeds() {
     let nodes = lower_template("var i = 0; while (i < 5) { i += 1; }").unwrap();
-    assert_eq!(nodes.len(), 1);
+    // The declaration, then the rebinding to the value the loop left
+    // in `i` — without it the instantiator and the witness replay keep
+    // reading the pre-loop `0`.
+    assert_eq!(nodes.len(), 2);
     assert!(matches!(&nodes[0], CircuitNode::Let { name, .. } if name == "i"));
+    assert!(matches!(
+        &nodes[1],
+        CircuitNode::Let { name, value: CircuitExpr::Const(fc), .. }
+            if name == "i" && fc.to_u64() == Some(5)
+    ));
+}
+
+#[test]
+fn while_leaving_a_negative_var_binds_zero_minus_magnitude() {
+    let nodes = lower_template("var k = 1; while (k >= 0) { k--; }").unwrap();
+    let Some(CircuitNode::Let { name, value, .. }) = nodes.last() else {
+        panic!("expected a trailing Let, got {nodes:?}");
+    };
+    assert_eq!(name, "k");
+    // `-1` is spelled `0 - 1` so it folds to `p - 1` in any field.
+    assert!(matches!(
+        value,
+        CircuitExpr::BinOp { op: CircuitBinOp::Sub, lhs, rhs }
+            if matches!(lhs.as_ref(), CircuitExpr::Const(z) if z.to_u64() == Some(0))
+                && matches!(rhs.as_ref(), CircuitExpr::Const(m) if m.to_u64() == Some(1))
+    ));
+}
+
+#[test]
+fn while_leaves_untouched_vars_alone() {
+    // `w` is read but never written by the loop: no rebinding for it.
+    let nodes = lower_template("var w = 7; var i = 0; while (i < w) { i += 2; }").unwrap();
+    let rebound: Vec<&str> = nodes[2..]
+        .iter()
+        .map(|n| match n {
+            CircuitNode::Let { name, .. } => name.as_str(),
+            other => panic!("unexpected node {other:?}"),
+        })
+        .collect();
+    assert_eq!(rebound, ["i"]);
 }
 
 #[test]

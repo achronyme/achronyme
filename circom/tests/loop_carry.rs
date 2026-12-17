@@ -1648,3 +1648,1281 @@ fn redeclared_var_with_a_signal_initialiser_drops_the_bound_constant() {
         );
     }
 }
+
+// ════════════════════════════════════════════════════════════════════
+// PR #127 — compile-time `while`, negative vars, array-literal writes,
+// anonymous components with loop-local targets
+// ════════════════════════════════════════════════════════════════════
+
+// ── M4: template-level `while` / `do-while` ─────────────────────────
+
+/// Every way of stepping the loop variable evaluates, and the value
+/// the loop leaves behind reaches the constraint system. Pre-fix all
+/// of these were rejected with E209.
+#[test]
+fn compile_time_while_carries_every_update_form() {
+    // (what, setup, coefficient, expected, stale candidates)
+    let cases: &[(&str, &str, &str, u64, &[u64])] = &[
+        ("j++", "var j = 0; var w = 5; while (j < 3) { j++; }", "w + j", 8, &[5, 6]),
+        ("++j", "var j = 0; var w = 5; while (j < 3) { ++j; }", "w + j", 8, &[5, 6]),
+        ("j += 1", "var j = 0; var w = 5; while (j < 3) { j += 1; }", "w + j", 8, &[5, 6]),
+        ("j = j + 1", "var j = 0; var w = 5; while (j < 3) { j = j + 1; }", "w + j", 8, &[5, 6]),
+        ("k -= 1", "var k = 3; while (k > 0) { k -= 1; }", "k + 2", 2, &[5, 4]),
+        ("k = k - 1", "var k = 3; while (k > 0) { k = k - 1; }", "k + 2", 2, &[5, 4]),
+        ("k--", "var k = 3; while (k > 0) { k--; }", "k + 2", 2, &[5, 4]),
+        (
+            "accumulator",
+            "var k = 0; var w = 0; while (k < 3) { w += k; k++; }",
+            "w + 10 * k",
+            33,
+            &[0, 10, 30],
+        ),
+        (
+            "do-while",
+            "var k = 0; var w = 0; do { w += k; k++; } while (k < 3);",
+            "w + 10 * k",
+            33,
+            &[0, 10, 30],
+        ),
+        (
+            "do-while runs once",
+            "var k = 7; var w = 1; do { w *= 2; k++; } while (k < 3);",
+            "w + 10 * k",
+            82,
+            &[71, 1],
+        ),
+        (
+            "zero iterations",
+            "var k = 7; var w = 1; while (k < 3) { w *= 2; k++; }",
+            "w + 10 * k",
+            71,
+            &[82],
+        ),
+        (
+            "shift, integer division and remainder steps",
+            "var k = 1; var n = 0; while (k < 64) { k <<= 1; n++; } \
+             while (n > 5) { k \\= 4; k %= 9; n--; }",
+            "k * 10 + n",
+            75,
+            &[645, 16],
+        ),
+        (
+            "branch in the body",
+            "var k = 0; var w = 0; while (k < 5) { if (k % 2 == 0) { w += 10; } else { w += 1; } k++; }",
+            "w",
+            32,
+            &[0, 10],
+        ),
+        (
+            "nested loop in the body",
+            "var k = 0; var w = 0; while (k < 3) { for (var t = 0; t < k; t++) { w += 1; } k++; }",
+            "w",
+            3,
+            &[0],
+        ),
+        (
+            "var read by a later declaration",
+            "var k = 0; while (k < 4) { k += 3; } var m = k * k + 1;",
+            "m",
+            37,
+            &[1, 10],
+        ),
+        (
+            "loop bound from the result",
+            "var n = 0; while (n < 3) { n++; } var w = 0; for (var k = 0; k < n; k++) { w += 2; }",
+            "w",
+            6,
+            &[0, 2],
+        ),
+    ];
+    for (what, setup, coeff, expected, stale) in cases {
+        check_coeff_of(&format!("while: {what}"), setup, coeff, *expected, stale);
+    }
+}
+
+/// A loop that leaves a negative value behind must not keep the
+/// pre-loop constant: `k` runs 1, 0, -1.
+#[test]
+fn compile_time_while_leaving_a_negative_var() {
+    check_coeff_of(
+        "k == -1 after while (k >= 0) { k--; }",
+        "var k = 1; while (k >= 0) { k--; }",
+        "k + 2",
+        1,
+        &[3, 2],
+    );
+    check_coeff_of(
+        "k == -1 after do { k -= 2; } while (k >= 0)",
+        "var k = 3; do { k -= 2; } while (k >= 0);",
+        "k + 2",
+        1,
+        &[5, 3],
+    );
+    // The negative value feeds a later compile-time expression.
+    check_coeff_of(
+        "m = k * k + 4 with k == -1",
+        "var k = 1; while (k >= 0) { k--; } var m = k * k + 4;",
+        "m",
+        5,
+        &[8, 4],
+    );
+    // …and can be reassigned afterwards.
+    check_coeff_of(
+        "k reassigned from its negative value",
+        "var k = 1; while (k >= 0) { k--; } k = k + 6;",
+        "k",
+        5,
+        &[7, 6],
+    );
+}
+
+/// A negative value is not kept in the compile-time tables, so a
+/// second loop driven by it is rejected explicitly (E209) rather than
+/// evaluated against the pre-loop constant.
+#[test]
+fn compile_time_while_over_a_negative_var_is_rejected_not_stale() {
+    let source = coeff_source_of(
+        "var k = 1; while (k >= 0) { k--; } while (k < 4) { k += 2; }",
+        "k",
+        true,
+    );
+    let err = build(&source, &[("in", IN)], false)
+        .err()
+        .expect("must not compile");
+    assert!(
+        err.contains("could not be evaluated at compile time"),
+        "{err}"
+    );
+}
+
+/// Still an explicit error, not a wrong circuit: a loop driven by a
+/// signal has no compile-time value.
+#[test]
+fn compile_time_while_on_a_runtime_value_is_rejected() {
+    let source = coeff_source("var w = in; while (w < 3) { w += 1; }", true);
+    let err = build(&source, &[("in", IN)], false)
+        .err()
+        .expect("must not compile");
+    assert!(
+        err.contains("could not be evaluated at compile time"),
+        "{err}"
+    );
+}
+
+// ── Negative compile-time `var` in a mixed signal / var loop ────────
+
+/// Body of a `MixedSignalVar` loop (an `if` with signal work plus a
+/// top-level var mutation): `neg` leaves `j` negative, and the
+/// constraint must see that value rather than the last non-negative
+/// one the constant tables held.
+fn mixed_negative_body(n: usize, neg: &str, coeff: &str) -> String {
+    format!(
+        "var j = 99; var e = 1; \
+         for (var k = 0; k < {n}; k++) {{ \
+             {neg} e = e + 1; \
+             if (k == 0) {{ o[k] <== in * ({coeff}); }} else {{ o[k] <== in * ({coeff}); }} \
+         }}"
+    )
+}
+
+#[test]
+fn negative_var_in_a_mixed_loop_is_not_stale() {
+    let shapes = [
+        ("descending inner loop", "for (j = 2; j >= 0; j--) {}"),
+        ("inner while", "j = 2; while (j >= 0) { j--; }"),
+        ("j--", "j = 0; j--;"),
+        ("--j twice", "j = 1; --j; --j;"),
+    ];
+    for (what, neg) in shapes {
+        for n in [2usize, 8] {
+            // `j == -1`, so `j + 2 == 1`; 101 is the stale `j == 99`.
+            check_coeff_array(
+                &format!("mixed loop, {what}, {n} iters"),
+                &mixed_negative_body(n, neg, "j + 2"),
+                &vec![1; n],
+                &[101, 4, 2],
+            );
+        }
+    }
+}
+
+/// The non-mixed form from the PR #124 notes: a var-only descending
+/// inner loop over a pre-declared iterator.
+#[test]
+fn negative_iterator_after_a_var_only_inner_loop() {
+    for n in [2usize, 8] {
+        check_coeff_array(
+            &format!("o[k] <== in * (j + 2), {n} iters"),
+            &format!(
+                "var j = 99; for (var k = 0; k < {n}; k++) {{ \
+                     for (j = 2; j >= 0; j--) {{}} o[k] <== in * (j + 2); }}"
+            ),
+            &vec![1; n],
+            &[101, 4, 2],
+        );
+    }
+}
+
+/// A var that went negative and came back, and one read after the
+/// loop, stay in step with their SSA binding.
+#[test]
+fn negative_var_in_a_mixed_loop_recovers_and_escapes() {
+    check_coeff_array(
+        "j back to 1 inside the body",
+        &mixed_negative_body(2, "j = 0; j--; j = j + 2;", "j"),
+        &[1, 1],
+        &[99, 2],
+    );
+    for public_in in [true, false] {
+        let main = if public_in {
+            "component main {public [in]} = T();"
+        } else {
+            "component main = T();"
+        };
+        let source = format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{ signal input in; signal output o[2]; signal output q; \
+                 {} q <== in * (j + 3); }}\n\
+             {main}\n",
+            mixed_negative_body(2, "j = 0; j--;", "j + 2"),
+        );
+        for optimize in [true, false] {
+            // After the loop `j == -1`: `j + 3 == 2`, not `99 + 3`.
+            check_output(
+                "j read after the mixed loop",
+                &source,
+                &[("in", IN)],
+                "q",
+                2 * IN,
+                &[102 * IN, 3 * IN],
+                public_in,
+                optimize,
+            );
+        }
+    }
+    for body in [
+        mixed_negative_body(8, "for (j = 2; j >= 0; j--) {}", "j + 2"),
+        mixed_negative_body(8, "j = 0; j--; j = j + 2;", "j"),
+    ] {
+        assert_modes_agree(&format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{ signal input in; signal output o[8]; {body} }}\n\
+             component main {{public [in]}} = T();\n"
+        ));
+    }
+}
+
+// ── Writes to array-literal `var`s ──────────────────────────────────
+
+/// `var a = [1, 2, 3];` is precomputed into the compile-time array
+/// table before lowering; an element write must update (or drop) that
+/// entry, or every later `a[i]` read folds to the initial value.
+#[test]
+fn array_literal_var_element_writes_are_not_stale() {
+    let cases: &[(&str, &str, &str, u64, &[u64])] = &[
+        (
+            "a[0] = a[0] + 5",
+            "var a = [1, 2, 3]; a[0] = a[0] + 5; var w = a[0];",
+            "w",
+            6,
+            &[1],
+        ),
+        (
+            "sized declaration",
+            "var a[3] = [1, 2, 3]; a[0] = a[0] + 5; var w = a[0];",
+            "w",
+            6,
+            &[1],
+        ),
+        (
+            "read directly in the constraint",
+            "var a = [1, 2, 3]; a[2] = 40;",
+            "a[0] + a[1] + a[2]",
+            43,
+            &[6],
+        ),
+        (
+            "compound assignment",
+            "var a = [1, 2, 3]; a[1] += 5; a[2] *= 2; a[0] -= 1;",
+            "a[0] + 10 * a[1] + 100 * a[2]",
+            670,
+            &[321],
+        ),
+        (
+            "chained writes",
+            "var a = [1, 2, 3]; a[0] = a[1] + a[2]; a[1] = a[0] * 2; a[0] += a[1];",
+            "a[0] + 100 * a[1]",
+            1015,
+            &[201, 1005],
+        ),
+        (
+            "tuple target",
+            "var a = [1, 2, 3]; var z = 0; (a[0], z) = (a[0] + 5, 2);",
+            "a[0] + 10 * z",
+            26,
+            &[21, 1],
+        ),
+        (
+            "loop writes",
+            "var a[3] = [1, 2, 3]; for (var i = 0; i < 3; i++) { a[i] += 1; } \
+             var w = a[0] + 10 * a[1] + 100 * a[2];",
+            "w",
+            432,
+            &[321],
+        ),
+        (
+            "loop writes through `=`",
+            "var a = [1, 2, 3]; for (var i = 0; i < 3; i++) { a[i] = a[i] * a[i] + i; }",
+            "a[0] + 10 * a[1] + 100 * a[2]",
+            1151,
+            &[321],
+        ),
+        (
+            "index from a var",
+            "var a = [1, 2, 3]; var i = 1; a[i] = 7; a[i + 1] += a[i];",
+            "a[0] + 10 * a[1] + 100 * a[2]",
+            1071,
+            &[321, 371],
+        ),
+        (
+            "feeding a loop bound",
+            "var a = [1, 2, 3]; a[0] = a[0] + 2; var n = a[0]; var w = 0; \
+             for (var k = 0; k < n; k++) { w += 5; }",
+            "w",
+            15,
+            &[5],
+        ),
+    ];
+    for (what, setup, coeff, expected, stale) in cases {
+        check_coeff_of(
+            &format!("array literal: {what}"),
+            setup,
+            coeff,
+            *expected,
+            stale,
+        );
+    }
+}
+
+/// A runtime value written into an array-literal element: the
+/// compile-time entry is dropped and reads follow the SSA slot.
+#[test]
+fn array_literal_var_element_written_with_a_signal_value() {
+    let source = program(
+        "",
+        "signal input in; signal output o;",
+        "var a = [1, 2, 3]; a[1] = in + 4; o <== in * (a[0] + a[1] + a[2]);",
+    );
+    for optimize in [true, false] {
+        // in * (1 + (in + 4) + 3); the stale read gives in * 6.
+        check_output(
+            "a[1] = in + 4",
+            &source,
+            &[("in", IN)],
+            "o",
+            IN * (IN + 8),
+            &[IN * 6],
+            true,
+            optimize,
+        );
+    }
+}
+
+/// Eight iterations take the memoized unroll when it is admitted; the
+/// array writes must agree with the direct unroll either way.
+#[test]
+fn array_literal_var_loop_writes_agree_across_unroll_modes() {
+    for body in [
+        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; \
+         for (var k = 0; k < 8; k++) { a[k] += k; o[k] <== in * a[k]; }",
+        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; \
+         for (var k = 0; k < 8; k++) { a[0] = a[0] + 5; o[k] <== in * a[0]; }",
+    ] {
+        let source = format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{ signal input in; signal output o[8]; {body} }}\n\
+             component main {{public [in]}} = T();\n"
+        );
+        assert_modes_agree(&source);
+    }
+    check_coeff_array(
+        "a[k] += k",
+        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; \
+         for (var k = 0; k < 8; k++) { a[k] += k; o[k] <== in * a[k]; }",
+        &[1, 3, 5, 7, 9, 11, 13, 15],
+        &[],
+    );
+    check_coeff_array(
+        "a[0] accumulates across iterations",
+        "var a = [1, 2, 3, 4, 5, 6, 7, 8]; \
+         for (var k = 0; k < 8; k++) { a[0] = a[0] + 5; o[k] <== in * a[0]; }",
+        &[6, 11, 16, 21, 26, 31, 36, 41],
+        &[1],
+    );
+}
+
+// ── Anonymous component with loop-local targets ─────────────────────
+
+/// `(w, z) = Inv()(in + k)` with `w`, `z` declared in the body: no
+/// outer var is written, so only the anonymous-component gate forces
+/// the unroll. Left rolled, every iteration shared one `_anon_0`
+/// whose input was wired to a different value each time, and the
+/// honest witness was rejected.
+#[test]
+fn anonymous_component_with_loop_local_targets_is_instantiated_per_iteration() {
+    let inv = "template Inv() { signal input a; signal output inv; signal output one; \
+               inv <-- 1 / a; one <== inv * a; one === 1; }";
+    for iters in [4u64, 8] {
+        for public_in in [true, false] {
+            let main = if public_in {
+                "component main {public [in]} = T();"
+            } else {
+                "component main = T();"
+            };
+            let source = format!(
+                "pragma circom 2.0.0;\n{inv}\n\
+                 template T() {{\n\
+                     signal input in; signal output o[{iters}];\n\
+                     for (var k = 0; k < {iters}; k++) {{ \
+                         var w; var z; (w, z) = Inv()(in + k); o[k] <== w; }}\n\
+                 }}\n\
+                 {main}\n"
+            );
+            for optimize in [true, false] {
+                let cfg = format!("{iters} iters, public_in={public_in}, optimize={optimize}");
+                let built = build(&source, &[("in", IN)], optimize)
+                    .unwrap_or_else(|e| panic!("{cfg}: honest witness must be accepted: {e}"));
+                for k in 0..iters {
+                    let got = wire_value(&built, &format!("o_{k}"));
+                    assert_eq!(got.mul(&Fe::from_u64(IN + k)), Fe::one(), "{cfg}: o[{k}]");
+                }
+                if public_in && !optimize {
+                    // o[1] forged to o[0]'s value: 1 / in is not 1 / (in + 1).
+                    let mut forged = built.witness.clone();
+                    let o0 = built.compiler.bindings["o_0"];
+                    let o1 = built.compiler.bindings["o_1"];
+                    forged[o1.index()] = forged[o0.index()];
+                    assert!(
+                        built.compiler.cs.verify(&forged).is_err(),
+                        "{cfg}: forged o[1]"
+                    );
+                }
+            }
+        }
+    }
+    assert_modes_agree(&format!(
+        "pragma circom 2.0.0;\n{inv}\n\
+         template T() {{ signal input in; signal output o[8]; \
+             for (var k = 0; k < 8; k++) {{ var w; var z; (w, z) = Inv()(in + k); o[k] <== w; }} }}\n\
+         component main {{public [in]}} = T();\n"
+    ));
+}
+
+// ── Sign of a compile-time `var` is a property of its field value ───
+
+/// The honest pipeline in an arbitrary field, unoptimized: returns the
+/// value of wire `out`.
+fn output_in_field<F>(source: &str, out: &str) -> FieldElement<F>
+where
+    F: memory::FieldBackend + constraints::poseidon::PoseidonParamsProvider,
+{
+    let compiled = circom::compile_to_prove_ir(source).expect("compile");
+    let captures: HashMap<String, FieldElement<F>> = compiled
+        .capture_values
+        .iter()
+        .map(|(k, v)| (k.clone(), FieldElement::<F>::from_u64(*v)))
+        .collect();
+    let program = compiled
+        .prove_ir
+        .instantiate::<F>(&captures, Some(&compiled.output_names))
+        .unwrap_or_else(|e| panic!("instantiate: {e}"));
+    let inputs: HashMap<String, FieldElement<F>> =
+        HashMap::from([("in".to_string(), FieldElement::<F>::from_u64(IN))]);
+    let mut signals = circom::witness::compute_witness_hints_with_captures(
+        &compiled.prove_ir,
+        &inputs,
+        &compiled.capture_values,
+    )
+    .unwrap_or_else(|e| panic!("witness hints: {e}"));
+    for (name, fe) in &captures {
+        signals.entry(name.clone()).or_insert(*fe);
+    }
+    let mut compiler = R1CSCompiler::<F>::new();
+    let witness = compiler
+        .compile_ir_with_witness(&program, &signals)
+        .unwrap_or_else(|e| panic!("r1cs compile: {e}"));
+    compiler
+        .cs
+        .verify(&witness)
+        .unwrap_or_else(|e| panic!("r1cs verify: {e:?}"));
+    witness[compiler.bindings[out].index()]
+}
+
+/// `-in` in every supported field: the negative constant must be
+/// spelled relative to the *target* modulus, not frozen as the BN254
+/// residue `p_bn254 - 1` (which is not even an element of Goldilocks
+/// and is a different number in BLS12-381).
+fn assert_minus_in_everywhere(source: &str, out: &str) {
+    fn check<F>(source: &str, out: &str, field: &str)
+    where
+        F: memory::FieldBackend + constraints::poseidon::PoseidonParamsProvider,
+    {
+        assert_eq!(
+            output_in_field::<F>(source, out),
+            FieldElement::<F>::from_u64(IN).neg(),
+            "{field}: `{out}` must be -in",
+        );
+    }
+    check::<Bn254Fr>(source, out, "BN254");
+    check::<memory::Bls12_381Fr>(source, out, "BLS12-381");
+    check::<memory::GoldilocksFr>(source, out, "Goldilocks");
+}
+
+/// Every `Let name = <value>` in the top-level body, in order.
+fn top_level_lets(source: &str, name: &str) -> Vec<ir_forge::types::CircuitExpr> {
+    let compiled = circom::compile_to_prove_ir(source).expect("compile");
+    compiled
+        .prove_ir
+        .body
+        .iter()
+        .filter_map(|node| match node {
+            ir_forge::types::CircuitNode::Let { name: n, value, .. } if n == name => {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_zero_minus_one(expr: &ir_forge::types::CircuitExpr) -> bool {
+    use ir_forge::types::{CircuitBinOp, CircuitExpr, FieldConst};
+    matches!(
+        expr,
+        CircuitExpr::BinOp { op: CircuitBinOp::Sub, lhs, rhs }
+            if **lhs == CircuitExpr::Const(FieldConst::zero())
+                && **rhs == CircuitExpr::Const(FieldConst::from_u64(1))
+    )
+}
+
+/// `++` / `--` step in the field, like `+= 1` / `-= 1`: counting a
+/// negative var back up must land on `0`, whichever operator took it
+/// below zero. A raw 256-bit `++` left `p` (not a field element)
+/// behind and compilation failed.
+#[test]
+fn compile_time_loop_counts_a_negative_var_back_to_zero() {
+    for setup in [
+        "var k = -1; while (k < 0) { k++; }",
+        "var k = -3; while (k < 0) { ++k; }",
+        "var k = 0 - 2; while (k < 0) { k += 1; }",
+        "var k = -2; do { k++; } while (k < 0);",
+        "var k = 2; while (k > 0 - 2) { k--; } while (k < 0) { k++; }",
+    ] {
+        if let Err(e) = build(&coeff_source_of(setup, "k + 5", true), &[("in", IN)], false) {
+            // A negative var is not kept in the constant tables, so a
+            // loop over one may be rejected — explicitly, never with a
+            // malformed constant.
+            assert!(
+                e.contains("could not be evaluated at compile time"),
+                "{setup}: {e}"
+            );
+            continue;
+        }
+        check_coeff_of(setup, setup, "k + 5", 5, &[4, 3, 7]);
+    }
+    // The headline shape must compile, not merely fail cleanly.
+    check_coeff_of(
+        "var k = -1; while (k < 0) { k++; }",
+        "var k = -1; while (k < 0) { k++; }",
+        "k + 5",
+        5,
+        &[4],
+    );
+}
+
+/// The same inside a `MixedSignalVar` body, where each var-only
+/// statement is evaluated on its own: `--` and `-=` leave the same
+/// `-1`, and `++` brings either back to `0`.
+#[test]
+fn mixed_loop_counts_a_negative_var_back_to_zero() {
+    for neg in [
+        "j = 0; j--; while (j < 0) { j++; }",
+        "j = 0; j -= 1; while (j < 0) { j++; }",
+        "j = 0; j -= 1; j++;",
+        "j = 0; j--; j += 1;",
+        "j = 0 - 1; while (j < 0) { ++j; }",
+    ] {
+        for n in [2usize, 8] {
+            // `j == 0`, so `j + 2 == 2`; 101 is the stale `j == 99`.
+            check_coeff_array(
+                &format!("mixed loop, {neg}, {n} iters"),
+                &mixed_negative_body(n, neg, "j + 2"),
+                &vec![2; n],
+                &[101, 1, 3],
+            );
+        }
+    }
+}
+
+/// `-=` reaches `-1` as the residue `p - 1`, whose bit 255 is clear.
+/// It is still negative: the binding must be `0 - 1`, not
+/// `Const(p_bn254 - 1)`.
+#[test]
+fn compile_time_loop_negative_via_compound_sub_is_field_polymorphic() {
+    let setups = [
+        "var k = 3; do { k -= 2; } while (k >= 0);",
+        "var k = 1; while (k >= 0) { k -= 1; }",
+        "var k = 1; while (k >= 0) { k = k - 1; }",
+        "var k = 1; while (k >= 0) { k--; }",
+    ];
+    for setup in setups {
+        let source = coeff_source_of(setup, "k", true);
+        let lets = top_level_lets(&source, "k");
+        let last = lets.last().unwrap_or_else(|| panic!("{setup}: no Let k"));
+        assert!(is_zero_minus_one(last), "{setup}: got {last:?}");
+        assert_minus_in_everywhere(&source, "o");
+    }
+}
+
+#[test]
+fn mixed_loop_negative_via_compound_sub_is_field_polymorphic() {
+    for neg in [
+        "for (j = 2; j >= 0; j -= 1) {}",
+        "for (j = 2; j >= 0; j--) {}",
+        "j = 0; j -= 1;",
+        "j = 1; j = j - 2;",
+    ] {
+        for n in [2usize, 8] {
+            check_coeff_array(
+                &format!("mixed loop, {neg}, {n} iters"),
+                &mixed_negative_body(n, neg, "j + 2"),
+                &vec![1; n],
+                &[101, 4, 2],
+            );
+        }
+        let source = format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{ signal input in; signal output o[2]; {} }}\n\
+             component main {{public [in]}} = T();\n",
+            mixed_negative_body(2, neg, "j"),
+        );
+        let lets = top_level_lets(&source, "j");
+        assert!(
+            lets.iter().any(is_zero_minus_one),
+            "{neg}: no `Let j = 0 - 1` in {lets:?}"
+        );
+        assert_minus_in_everywhere(&source, "o_0");
+        assert_minus_in_everywhere(&source, "o_1");
+    }
+}
+
+/// A constant above `p/2` that a mixed loop merely has in scope is a
+/// literal, not a negative counter: it keeps its `Const` spelling.
+#[test]
+fn large_constant_in_scope_of_a_mixed_loop_stays_a_literal() {
+    // p_bn254 - 5
+    let big = "21888242871839275222246405745257275088548364400416034343698204186575808495612";
+    let body = format!(
+        "var c = {big}; var e = 1; \
+         for (var k = 0; k < 2; k++) {{ e = e + 1; \
+             if (k == 0) {{ o[k] <== in * (c + 6); }} else {{ o[k] <== in * (c + 7); }} }}"
+    );
+    check_coeff_array("c == p - 5 read in a mixed loop", &body, &[1, 2], &[6, 7]);
+    let source = format!(
+        "pragma circom 2.0.0;\n\
+         template T() {{ signal input in; signal output o[2]; {body} }}\n\
+         component main {{public [in]}} = T();\n"
+    );
+    for value in top_level_lets(&source, "c") {
+        assert!(
+            matches!(value, ir_forge::types::CircuitExpr::Const(_)),
+            "`c` was rebound as {value:?}"
+        );
+    }
+}
+
+/// A `var` declared in a compile-time loop body is scoped to it: it
+/// must not be written back into the enclosing scope.
+#[test]
+fn compile_time_loop_body_var_does_not_leak() {
+    for setup in [
+        "var i = 0; while (i < 1) { var tmp = 5; i++; }",
+        "var i = 0; do { var tmp = 5; i++; } while (i < 1);",
+    ] {
+        let source = coeff_source_of(setup, "i + 1", true);
+        assert!(
+            top_level_lets(&source, "tmp").is_empty(),
+            "{setup}: `tmp` leaked out of the loop body"
+        );
+        check_coeff_of(setup, setup, "i + 1", 2, &[1, 6]);
+        // An outer var of another name is still carried.
+        let carried = format!("var w = 0; {}", setup.replace("i++;", "i++; w = tmp + i;"));
+        check_coeff("body var feeding an outer var", &carried, 6, &[0, 5]);
+    }
+}
+
+// ── Writes to nested (2D+) array-literal `var`s ─────────────────────
+
+/// `var a[2][2] = [[1, 2], [3, 4]];` used to be a pure compile-time
+/// table with no per-element slots, so an element write either failed
+/// to lower or left every later read on the initial value.
+#[test]
+fn nested_array_literal_var_element_writes_are_not_stale() {
+    let cases: &[(&str, &str, &str, u64, &[u64])] = &[
+        (
+            "a[0][1] = 9",
+            "var a[2][2] = [[1, 2], [3, 4]]; a[0][1] = 9; var w = a[0][1];",
+            "w",
+            9,
+            &[2],
+        ),
+        (
+            "unsized declaration",
+            "var a = [[1, 2], [3, 4]]; a[0][1] = 9; var w = a[0][1];",
+            "w",
+            9,
+            &[2],
+        ),
+        (
+            "a[1][0] += 5",
+            "var a[2][2] = [[1, 2], [3, 4]]; a[1][0] += 5; var w = a[1][0];",
+            "w",
+            8,
+            &[3, 5],
+        ),
+        (
+            "untouched cells keep their value",
+            "var a[2][2] = [[1, 2], [3, 4]]; a[0][1] = 9;",
+            "a[0][0] + 10 * a[0][1] + 100 * a[1][0] + 1000 * a[1][1]",
+            4391,
+            &[4321],
+        ),
+        (
+            "chained writes",
+            "var a[2][2] = [[1, 2], [3, 4]]; a[0][0] = a[1][1] + 1; a[1][1] = a[0][0] * 2; \
+             a[0][0] += a[1][1];",
+            "a[0][0] + 100 * a[1][1]",
+            1015,
+            &[401, 1005],
+        ),
+        (
+            "tuple target",
+            "var a[2][2] = [[1, 2], [3, 4]]; var z = 0; (a[1][1], z) = (a[1][1] + 5, 2);",
+            "a[1][1] + 10 * z",
+            29,
+            &[24, 4],
+        ),
+        (
+            "index from a var",
+            "var a[2][2] = [[1, 2], [3, 4]]; var i = 1; a[i][i - 1] = 7; a[i][i] += a[i][0];",
+            "a[1][0] + 10 * a[1][1]",
+            117,
+            &[43, 47],
+        ),
+        (
+            "write inside a loop",
+            "var a[2][2] = [[1, 2], [3, 4]]; \
+             for (var i = 0; i < 2; i++) { for (var j = 0; j < 2; j++) { a[i][j] += 10 * i + j; } } \
+             var w = a[0][0] + 10 * a[0][1] + 100 * a[1][0] + 1000 * a[1][1];",
+            "w",
+            // [[1, 3], [13, 15]]
+            16331,
+            &[4321],
+        ),
+        (
+            "write inside a loop through `=`",
+            "var a[2][3] = [[1, 2, 3], [4, 5, 6]]; \
+             for (var j = 0; j < 3; j++) { a[1][j] = a[0][j] * a[1][j]; }",
+            "a[1][0] + 10 * a[1][1] + 100 * a[1][2] + 1000 * a[0][2]",
+            // a[1] = [4, 10, 18]
+            4904,
+            &[3654],
+        ),
+        (
+            "three dimensions",
+            "var a[2][2][2] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]; a[1][0][1] = 9; a[0][1][0] += 1;",
+            "a[1][0][1] + 10 * a[0][1][0] + 100 * a[1][1][1] + 1000 * a[1][0][0]",
+            5849,
+            &[5836],
+        ),
+        (
+            "feeding a later declaration",
+            "var a[2][2] = [[1, 2], [3, 4]]; a[0][0] = a[0][0] + 2; var n = a[0][0]; \
+             var w = n * 5;",
+            "w",
+            15,
+            &[5],
+        ),
+    ];
+    for (what, setup, coeff, expected, stale) in cases {
+        check_coeff_of(
+            &format!("nested array literal: {what}"),
+            setup,
+            coeff,
+            *expected,
+            stale,
+        );
+    }
+}
+
+/// A runtime value written into a nested-literal element.
+#[test]
+fn nested_array_literal_var_element_written_with_a_signal_value() {
+    let source = program(
+        "",
+        "signal input in; signal output o;",
+        "var a[2][2] = [[1, 2], [3, 4]]; a[1][0] = in + 4; \
+         o <== in * (a[0][0] + a[0][1] + a[1][0] + a[1][1]);",
+    );
+    for optimize in [true, false] {
+        // in * (1 + 2 + (in + 4) + 4); the stale read gives in * 10.
+        check_output(
+            "a[1][0] = in + 4",
+            &source,
+            &[("in", IN)],
+            "o",
+            IN * (IN + 11),
+            &[IN * 10],
+            true,
+            optimize,
+        );
+    }
+}
+
+/// Writes in a signal-bearing loop, eight iterations so the memoized
+/// unroll is exercised when admitted.
+#[test]
+fn nested_array_literal_var_loop_writes_agree_across_unroll_modes() {
+    let body = "var a[2][4] = [[1, 2, 3, 4], [5, 6, 7, 8]]; \
+                for (var k = 0; k < 8; k++) { a[k \\ 4][k % 4] += k; o[k] <== in * a[k \\ 4][k % 4]; }";
+    let source = format!(
+        "pragma circom 2.0.0;\n\
+         template T() {{ signal input in; signal output o[8]; {body} }}\n\
+         component main {{public [in]}} = T();\n"
+    );
+    assert_modes_agree(&source);
+    check_coeff_array("a[k\\4][k%4] += k", body, &[1, 3, 5, 7, 9, 11, 13, 15], &[]);
+}
+
+/// A nested literal nobody writes stays a pure compile-time table: no
+/// per-element bindings are emitted for it.
+#[test]
+fn read_only_nested_array_literal_is_not_materialised() {
+    let source = coeff_source_of(
+        "var a[2][2] = [[1, 2], [3, 4]];",
+        "a[0][1] + 10 * a[1][0]",
+        true,
+    );
+    for i in 0..4 {
+        assert!(
+            top_level_lets(&source, &format!("a_{i}")).is_empty(),
+            "a_{i} was materialised"
+        );
+    }
+    check_coeff_of(
+        "read-only nested literal",
+        "var a[2][2] = [[1, 2], [3, 4]];",
+        "a[0][1] + 10 * a[1][0]",
+        32,
+        &[],
+    );
+}
+
+// ── Compile-time arrays across a runtime `if` ───────────────────────
+
+/// An element write inside a runtime `if` only patched the branch's
+/// own copy of the compile-time array, so reads after the `if` kept
+/// folding to the pre-`if` element: with the writing branch taken,
+/// `in * a[0]` was silently constrained to the stale `in * 1`.
+///
+/// Each case runs with the input that takes the writing branch. The
+/// other direction needs the instantiator to select between the two
+/// branches' bindings of a `var`, which it does not do for a runtime
+/// `if` (a scalar `var w = 1; if (c != 0) { w = 99; }` behaves the
+/// same way) — there the honest witness is rejected, never accepted
+/// with a wrong value; see `runtime_if_var_write_untaken_direction`.
+#[test]
+fn array_element_written_inside_a_runtime_if_is_not_stale() {
+    // (what, body, value of `c` taking the writing branch, coefficient, stale)
+    let cases: &[(&str, &str, u64, u64, u64)] = &[
+        (
+            "one-armed if",
+            "var a = [1, 2, 3]; if (c != 0) { a[0] = 99; } o <== in * a[0];",
+            1,
+            99,
+            1,
+        ),
+        (
+            "else arm",
+            "var a = [1, 2, 3]; if (c != 0) { } else { a[2] += 10; } o <== in * (a[0] + a[2]);",
+            0,
+            14,
+            4,
+        ),
+        (
+            "read through a later declaration",
+            "var a = [1, 2, 3]; if (c != 0) { a[1] = 50; } var w = a[1] + a[2]; o <== in * w;",
+            1,
+            53,
+            5,
+        ),
+        (
+            "compound write",
+            "var a = [1, 2, 3]; if (c != 0) { a[0] += 4; } o <== in * (a[0] + 10 * a[1]);",
+            1,
+            25,
+            21,
+        ),
+        (
+            "tuple target",
+            "var a = [1, 2, 3]; var z = 0; if (c != 0) { (a[0], z) = (9, 1); } \
+             o <== in * (a[0] + 10 * a[1]);",
+            1,
+            29,
+            21,
+        ),
+        (
+            "nested literal",
+            "var a[2][2] = [[1, 2], [3, 4]]; if (c != 0) { a[1][0] = 9; } \
+             o <== in * (a[1][0] + 10 * a[0][1]);",
+            1,
+            29,
+            23,
+        ),
+        (
+            "written before the if as well",
+            "var a = [1, 2, 3]; a[0] = 5; if (c != 0) { a[0] = a[0] + 1; } o <== in * a[0];",
+            1,
+            6,
+            5,
+        ),
+    ];
+    for (what, body, c, want, stale) in cases {
+        let source = program(
+            "",
+            "signal input c; signal input in; signal output o;",
+            body,
+        );
+        for optimize in [true, false] {
+            let cfg = format!("{what}: c = {c}, optimize={optimize}");
+            let built = build(&source, &[("c", *c), ("in", IN)], optimize)
+                .unwrap_or_else(|e| panic!("{cfg}: honest witness must be accepted: {e}"));
+            assert_eq!(wire_value(&built, "o"), Fe::from_u64(IN * want), "{cfg}");
+            assert_eq!(
+                built.hints.get("o"),
+                Some(&Fe::from_u64(IN * want)),
+                "{cfg}: witness walker"
+            );
+            if !optimize {
+                let mut forged = built.witness.clone();
+                forged[built.compiler.bindings["o"].index()] = Fe::from_u64(IN * stale);
+                assert!(
+                    built.compiler.cs.verify(&forged).is_err(),
+                    "{cfg}: the pre-`if` value in * {stale} must be rejected"
+                );
+            }
+        }
+    }
+}
+
+/// With the writing branch *not* taken, the constraint side still
+/// carries that branch's binding (no runtime selection between `var`
+/// bindings yet — scalars and array elements alike), so the honest
+/// witness is rejected. What must never happen is the witness being
+/// accepted with anything but the untouched value.
+#[test]
+fn runtime_if_var_write_untaken_direction() {
+    for body in [
+        "var w = 1; if (c != 0) { w = 99; } o <== in * w;",
+        "var a = [1, 2, 3]; if (c != 0) { a[0] = 99; } o <== in * a[0];",
+        "var a[2][2] = [[1, 2], [3, 4]]; if (c != 0) { a[0][0] = 99; } o <== in * a[0][0];",
+    ] {
+        let source = program(
+            "",
+            "signal input c; signal input in; signal output o;",
+            body,
+        );
+        // Rejected today; once branches are selected at runtime the
+        // only acceptable value is the untouched `1`.
+        if let Ok(built) = build(&source, &[("c", 0), ("in", IN)], false) {
+            assert_eq!(wire_value(&built, "o"), Fe::from_u64(IN), "{body}");
+        }
+        let taken = build(&source, &[("c", 1), ("in", IN)], false)
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(wire_value(&taken, "o"), Fe::from_u64(IN * 99), "{body}");
+    }
+}
+
+/// A tuple target that writes a var-array element is an indexed write
+/// like `a[k] = …`: the loop classifier must see it.
+#[test]
+fn tuple_target_writing_a_var_array_element_in_a_loop() {
+    check_coeff_of(
+        "(a[k], z) = (k + 1, 0) on var a[4]",
+        "var a[4]; var z = 5; for (var k = 0; k < 4; k++) { (a[k], z) = (k + 1, 0); }",
+        "a[0] + 10 * a[1] + 100 * a[2] + 1000 * a[3] + z",
+        4321,
+        &[5, 0],
+    );
+    check_coeff_of(
+        "(z, a[k]) = (k, a[k] + k) with a compound read",
+        "var a[4]; var z = 5; for (var k = 0; k < 4; k++) { (z, a[k]) = (k, a[k] + k + 1); }",
+        "a[0] + 10 * a[1] + 100 * a[2] + 1000 * a[3] + 10000 * z",
+        34321,
+        &[50000, 0],
+    );
+    let body = "var a[8]; var z = 0; \
+                for (var k = 0; k < 8; k++) { (a[k], z) = (k + 1, k); o[k] <== in * (a[k] + z); }";
+    assert_modes_agree(&format!(
+        "pragma circom 2.0.0;\n\
+         template T() {{ signal input in; signal output o[8]; {body} }}\n\
+         component main {{public [in]}} = T();\n"
+    ));
+    check_coeff_array(
+        "tuple element write next to signal work",
+        body,
+        &[1, 3, 5, 7, 9, 11, 13, 15],
+        &[],
+    );
+}
+
+// ── PR #127 round 3: runtime rebind of a negative-bound var ─────────
+
+/// `signal output o[n]` filled by `body`, built with `in = in_val` in
+/// all four configurations: every `o[i]` must equal `expected[i]`, and
+/// forging it to any of `forged` must be rejected.
+fn check_outputs_at(what: &str, body: &str, in_val: u64, expected: &[u64], forged: &[u64]) {
+    let n = expected.len();
+    for public_in in [true, false] {
+        let main = if public_in {
+            "component main {public [in]} = T();"
+        } else {
+            "component main = T();"
+        };
+        let source = format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{\n\
+                 signal input in;\n\
+                 signal output o[{n}];\n\
+                 {body}\n\
+             }}\n\
+             {main}\n"
+        );
+        for optimize in [true, false] {
+            for (i, &want) in expected.iter().enumerate() {
+                let bad: Vec<u64> = forged.iter().copied().filter(|&f| f != want).collect();
+                check_output(
+                    &format!("{what} (o[{i}])"),
+                    &source,
+                    &[("in", in_val)],
+                    &format!("o_{i}"),
+                    want,
+                    &bad,
+                    public_in,
+                    optimize,
+                );
+            }
+        }
+    }
+}
+
+/// A `MixedSignalVar` body (branched signal work plus a top-level var
+/// mutation, as in [`mixed_negative_body`]): `pre` runs before the
+/// constraint `o[k] <== in * (coeff)`, `post` after it.
+fn mixed_runtime_body(n: usize, decls: &str, pre: &str, coeff: &str, post: &str) -> String {
+    format!(
+        "var j = 99; var e = 1; {decls} \
+         for (var k = 0; k < {n}; k++) {{ \
+             {pre} e = e + 1; \
+             if (k == 0) {{ o[k] <== in * ({coeff}); }} else {{ o[k] <== in * ({coeff}); }} \
+             {post} \
+         }}"
+    )
+}
+
+/// In a `MixedSignalVar` unroll a var bound to a negative value is
+/// rebound with a `Let` once per value. A later statement that falls
+/// through to the runtime lowering (`j = in`) rebinds the var behind
+/// that bookkeeping: the next iteration's identical `j = 0 - 1` was
+/// then taken for "already emitted" and `o[1]` read the runtime
+/// binding — `in * (in + 2)` (63 for `in = 7`) instead of `in * 1`.
+#[test]
+fn negative_var_rebound_at_runtime_in_a_mixed_loop_is_rebound_each_iteration() {
+    for neg in [
+        "j = 0 - 1;",
+        "for (j = 2; j >= 0; j--) {}",
+        "j = 0; j--;",
+        "j = 1; j -= 2;",
+    ] {
+        for n in [2usize, 5] {
+            // `j == -1` at every read: `o[k] == in`. 63 is the forged
+            // `in * (in + 2)`, 707 the stale `j == 99`.
+            let mixed = mixed_runtime_body(n, "", neg, "j + 2", "j = in;");
+            check_outputs_at(&mixed, &mixed, 7, &vec![7; n], &[63, 707, 14]);
+            // The same body without the branch (not a mixed unroll).
+            let plain = format!(
+                "var j = 99; \
+                 for (var k = 0; k < {n}; k++) {{ {neg} o[k] <== in * (j + 2); j = in; }}"
+            );
+            check_outputs_at(&plain, &plain, 7, &vec![7; n], &[63, 707, 14]);
+        }
+    }
+    assert_modes_agree(&format!(
+        "pragma circom 2.0.0;\n\
+         template T() {{ signal input in; signal output o[4]; {} }}\n\
+         component main {{public [in]}} = T();\n",
+        mixed_runtime_body(4, "", "j = 0 - 1;", "j + 2", "j = in;"),
+    ));
+}
+
+/// The same invalidation for the other ways a fallthrough statement
+/// can write the var: compound assignment, a tuple, and a runtime
+/// value that a later var-only statement must not overwrite with the
+/// stale compile-time snapshot.
+#[test]
+fn runtime_writes_in_a_mixed_loop_supersede_the_compile_time_snapshot() {
+    check_outputs_at(
+        "j += in",
+        &mixed_runtime_body(2, "", "j = 0 - 1;", "j + 2", "j += in;"),
+        7,
+        &[7, 7],
+        &[56, 63, 707],
+    );
+    check_outputs_at(
+        "(j, z) = (in, k)",
+        &mixed_runtime_body(2, "var z = 0;", "j = 0 - 1;", "j + 2", "(j, z) = (in, k);"),
+        7,
+        &[7, 7],
+        &[63, 707],
+    );
+    // Runtime value read back after an unrelated var-only statement
+    // (`e = e + 1`): its write-back must not resurrect `j == 5` / -1.
+    // `e` is 2 then 3 at the read, so `o[k] == in * (in + e)`.
+    check_outputs_at(
+        "j = 5; j = in; read j",
+        &mixed_runtime_body(2, "", "j = 5; j = in;", "j + e", ""),
+        7,
+        &[63, 70],
+        &[49, 56, 707],
+    );
+    check_outputs_at(
+        "j = 0 - 1; j = in; read j",
+        &mixed_runtime_body(2, "", "j = 0 - 1; j = in;", "j + e", ""),
+        7,
+        &[63, 70],
+        &[7, 14, 707],
+    );
+}
+
+/// circomlib's `CompConstant` shape: an accumulator fed from a signal
+/// (`sum = sum + parts[i]`) next to var-only bookkeeping in a mixed
+/// unroll. The accumulator's declaration-time constant (`sum = 0`)
+/// stayed in the compile-time snapshot, so the next var-only statement
+/// wrote it back and every iteration lowered `sum = 0 + parts[i]`:
+/// only the last part reached the output.
+#[test]
+fn signal_fed_accumulator_in_a_mixed_loop_keeps_its_carry() {
+    for n in [2usize, 5] {
+        for public_in in [true, false] {
+            let main = if public_in {
+                "component main {public [in]} = T();"
+            } else {
+                "component main = T();"
+            };
+            let source = format!(
+                "pragma circom 2.0.0;\n\
+                 template T() {{\n\
+                     signal input in; signal output o; signal parts[{n}];\n\
+                     var sum = 0; var e = 1;\n\
+                     for (var i = 0; i < {n}; i++) {{\n\
+                         if (i == 0) {{ parts[i] <== in * in; }} else {{ parts[i] <== in * e; }}\n\
+                         sum = sum + parts[i];\n\
+                         e = e * 2;\n\
+                     }}\n\
+                     o <== sum;\n\
+                 }}\n\
+                 {main}\n"
+            );
+            // parts = [in², 2·in, 4·in, …]; `last` is the pre-fix output.
+            let pow = 1u64 << (n - 1);
+            let want = IN * IN + IN * (2 * pow - 2);
+            let last = IN * pow;
+            for optimize in [true, false] {
+                check_output(
+                    &format!("sum over {n} parts"),
+                    &source,
+                    &[("in", IN)],
+                    "o",
+                    want,
+                    &[last],
+                    public_in,
+                    optimize,
+                );
+            }
+        }
+    }
+}
+
+/// The real thing: `CompConstant(5)` must answer `in > 5`.
+#[test]
+fn circomlib_compconstant_sums_every_part() {
+    let lib = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../test/circomlib"));
+    let dir = std::env::temp_dir().join(format!("ach-compconstant-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cc5.circom");
+    std::fs::write(
+        &path,
+        "pragma circom 2.0.0;\n\
+         include \"circuits/compconstant.circom\";\n\
+         include \"circuits/bitify.circom\";\n\
+         template T() { signal input in; signal output out;\n\
+             component n2b = Num2Bits(254); n2b.in <== in;\n\
+             component cc = CompConstant(5);\n\
+             for (var i = 0; i < 254; i++) { cc.in[i] <== n2b.out[i]; }\n\
+             out <== cc.out; }\n\
+         component main {public [in]} = T();\n",
+    )
+    .unwrap();
+    let compiled = circom::compile_file(&path, &[lib]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let compiled = compiled.expect("compile");
+    let fe_captures: HashMap<String, Fe> = compiled
+        .capture_values
+        .iter()
+        .map(|(k, v)| (k.clone(), Fe::from_u64(*v)))
+        .collect();
+    let program = compiled
+        .prove_ir
+        .instantiate(&fe_captures, Some(&compiled.output_names))
+        .expect("instantiate");
+    for (input, want) in [(0u64, 0u64), (4, 0), (5, 0), (6, 1), (7, 1), (1000, 1)] {
+        let inputs: HashMap<String, Fe> = [("in".to_string(), Fe::from_u64(input))].into();
+        let mut signals = circom::witness::compute_witness_hints_with_captures(
+            &compiled.prove_ir,
+            &inputs,
+            &compiled.capture_values,
+        )
+        .expect("witness hints");
+        for (name, fe) in &fe_captures {
+            signals.entry(name.clone()).or_insert(*fe);
+        }
+        let mut compiler = R1CSCompiler::<Bn254Fr>::new();
+        let witness = compiler
+            .compile_ir_with_witness(&program, &signals)
+            .expect("r1cs compile");
+        compiler.cs.verify(&witness).expect("honest witness");
+        let out = compiler.bindings.get("out").copied().expect("out wire");
+        assert_eq!(
+            witness[out.index()],
+            Fe::from_u64(want),
+            "CompConstant(5) on in = {input}"
+        );
+        // The opposite answer must not satisfy the constraints.
+        let mut forged = witness.clone();
+        forged[out.index()] = Fe::from_u64(1 - want);
+        assert!(
+            compiler.cs.verify(&forged).is_err(),
+            "CompConstant(5) on in = {input}: forged out = {} accepted",
+            1 - want
+        );
+    }
+}

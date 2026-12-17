@@ -9,7 +9,6 @@ use super::super::helpers::{
     stmts_have_return,
 };
 use super::super::{ArrayShape, LiftState};
-use super::predicates::is_field_lt_zero_pattern;
 
 /// One pre-branch-tracked 1D array that an if/else arm rebinds via a
 /// whole-array assignment (`name = call(...)`). The arm-selected
@@ -69,15 +68,6 @@ impl<'f> LiftState<'f> {
         if let Some(cond) = eval_const_expr(condition, &self.const_locals) {
             return self.lift_if_else_folded(cond, then_body, else_body);
         }
-        // `field_value < 0` is unreachable in field semantics — every
-        // residue lives in `[0, p)` and `< 0` against a runtime field
-        // value is dead code. Fold it to constant-false so the
-        // surrounding if doesn't drag in a comparison the lift can't
-        // safely emit.
-        if is_field_lt_zero_pattern(condition) {
-            return self.lift_if_else_folded(0, then_body, else_body);
-        }
-
         // Mux-style merge requires both arms to be free of side effects
         // beyond scalar local updates: no `return`, no array writes, no
         // witness writes. Anything else routes through the conditional

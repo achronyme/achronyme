@@ -24,8 +24,12 @@ use ir_forge::types::{CircuitBinOp, CircuitBoolOp, CircuitCmpOp, CircuitUnaryOp,
 use memory::{FieldBackend, FieldElement};
 use rustc_hash::FxHashMap;
 
-use super::error::WitnessError;
-use super::limbs::{bit_mask_limbs, shift_left_limbs, shift_right_limbs};
+use super::error::{
+    artik_call_error, fault_error, DeferredIf, HintFault, HintResult, Speculation, WitnessError,
+};
+use super::limbs::{
+    bit_mask_limbs, int_div_rem_limbs, shift_left_limbs, shift_right_limbs, signed_cmp,
+};
 use super::profile;
 use super::replay::{compute_via_templates_env, push_underscore_u64, SubBinding};
 use super::template::{compile_body, ExprId, HintTemplate, NameId, TExpr, TOp, TRange};
@@ -218,6 +222,11 @@ struct Cx<'t, 'm, F: FieldBackend> {
     children_pool: Vec<FxHashMap<u32, SubNode<F>>>,
     scalar_cache_pool: Vec<Vec<u32>>,
     run_cache_pool: Vec<Vec<(u32, u32, u32)>>,
+    /// Fault policy for both-branch `If` walks.
+    spec: Speculation,
+    /// Stack of both-branch `If`s awaiting settlement, shared by every
+    /// `replay_ops` frame (each owns the tail above its entry mark).
+    deferred: Vec<DeferredIf<ExprId>>,
 }
 
 impl<F: FieldBackend> Cx<'_, '_, F> {
@@ -300,6 +309,11 @@ struct SubScope<'t, 'p, F: FieldBackend> {
 }
 
 impl<'t, F: FieldBackend> SubScope<'t, '_, F> {
+    /// Template-local name of a hint target, for error messages.
+    fn display_name(&self, nid: NameId) -> String {
+        self.template.inner.names[nid as usize].clone()
+    }
+
     #[inline]
     fn lookup_sub(&self, name: &str) -> Option<&SubBinding<F>> {
         self.subs
@@ -406,6 +420,8 @@ pub fn compute_witness_hints_slotted<F: FieldBackend>(
         children_pool: Vec::new(),
         scalar_cache_pool: Vec::new(),
         run_cache_pool: Vec::new(),
+        spec: Speculation::default(),
+        deferred: Vec::new(),
     };
 
     let top_scope = SubScope {
@@ -780,10 +796,22 @@ fn replay_ops<'t, F: FieldBackend>(
     scope: &SubScope<'t, '_, F>,
     cx: &mut Cx<'t, '_, F>,
 ) -> Result<(), WitnessError> {
+    // `If`s walked on both branches that parked a fault are pushed on
+    // the shared `cx.deferred` stack and settled once this body has been
+    // walked (see `Speculation`). This frame owns `deferred_mark..`;
+    // nested walks drain their own tail before returning, so a plain
+    // length mark (no per-frame `Vec`, no drop glue) delimits it.
+    let deferred_mark = cx.deferred.len();
     for op in ops {
         match op {
-            TOp::Let { name, value } | TOp::WitnessHint { name, hint: value } => {
-                if let Some(val) = eval(*value, frame, scope, cx) {
+            TOp::Let { name, value } => {
+                if let Ok(val) = eval(*value, frame, scope, cx) {
+                    write_scalar(*name, val, frame, scope, cx);
+                }
+            }
+            TOp::WitnessHint { name, hint } => {
+                let res = eval(*hint, frame, scope, cx);
+                if let Some(val) = cx.spec.hint_value(res, || scope.display_name(*name))? {
                     write_scalar(*name, val, frame, scope, cx);
                 }
             }
@@ -791,22 +819,26 @@ fn replay_ops<'t, F: FieldBackend>(
                 array,
                 index,
                 value,
-            }
-            | TOp::WitnessHintIndexed {
-                array,
-                index,
-                hint: value,
             } => {
-                if let (Some(idx), Some(val)) = (
+                if let (Ok(idx), Ok(val)) = (
                     eval_u64(*index, frame, scope, cx),
                     eval(*value, frame, scope, cx),
                 ) {
                     write_elem(*array, idx, val, frame, scope, cx);
                 }
             }
+            TOp::WitnessHintIndexed { array, index, hint } => {
+                let idx = eval_u64(*index, frame, scope, cx);
+                let idx = cx.spec.hint_value(idx, || scope.display_name(*array))?;
+                let val = eval(*hint, frame, scope, cx);
+                let val = cx.spec.hint_value(val, || scope.display_name(*array))?;
+                if let (Some(idx), Some(val)) = (idx, val) {
+                    write_elem(*array, idx, val, frame, scope, cx);
+                }
+            }
             TOp::LetArray { name, elements } => {
                 for (i, elem) in elements.iter().enumerate() {
-                    if let Some(val) = eval(*elem, frame, scope, cx) {
+                    if let Ok(val) = eval(*elem, frame, scope, cx) {
                         write_elem(*name, i as u64, val, frame, scope, cx);
                     }
                 }
@@ -826,20 +858,32 @@ fn replay_ops<'t, F: FieldBackend>(
                 cond,
                 then_body,
                 else_body,
-            } => {
-                if let Some(val) = eval(*cond, frame, scope, cx) {
+            } => match eval(*cond, frame, scope, cx) {
+                Ok(val) => {
                     if val != FieldElement::<F>::zero() {
                         replay_ops(then_body, frame, scope, cx)?;
                     } else {
                         replay_ops(else_body, frame, scope, cx)?;
                     }
-                } else {
-                    replay_ops(then_body, frame, scope, cx)?;
-                    replay_ops(else_body, frame, scope, cx)?;
                 }
-            }
+                Err(HintFault::Unevaluable) => {
+                    // Unknown condition: walk both branches, parking
+                    // any hard fault until the condition is known.
+                    let outer = cx.spec.begin();
+                    replay_ops(then_body, frame, scope, cx)?;
+                    let then_fault = cx.spec.take_branch_fault();
+                    replay_ops(else_body, frame, scope, cx)?;
+                    let else_fault = cx.spec.take_branch_fault();
+                    cx.spec.end(outer);
+                    cx.deferred
+                        .extend(DeferredIf::new(*cond, then_fault, else_fault));
+                }
+                // The condition itself faulted with every operand
+                // known: neither branch can be chosen.
+                Err(fault) => cx.spec.raise(fault_error(fault, "`if` condition"))?,
+            },
             TOp::Assert { expr, message } => {
-                if let Some(val) = eval(*expr, frame, scope, cx) {
+                if let Ok(val) = eval(*expr, frame, scope, cx) {
                     if val == FieldElement::<F>::zero() {
                         let msg = message
                             .as_deref()
@@ -859,8 +903,21 @@ fn replay_ops<'t, F: FieldBackend>(
                 let mut all_resolved = true;
                 for expr in input_signals {
                     match eval(*expr, frame, scope, cx) {
-                        Some(v) => cx.signal_scratch.push(v),
-                        None => {
+                        Ok(v) => cx.signal_scratch.push(v),
+                        Err(HintFault::Unevaluable) => {
+                            all_resolved = false;
+                            break;
+                        }
+                        // An argument that faulted with every operand
+                        // known is a failed hint, not a missing input.
+                        Err(fault) => {
+                            let target = output_bindings
+                                .first()
+                                .map_or_else(|| "<call>".to_string(), |n| scope.display_name(*n));
+                            cx.spec.raise(fault_error(
+                                fault,
+                                &format!("witness hint for `{target}`"),
+                            ))?;
                             all_resolved = false;
                             break;
                         }
@@ -873,15 +930,19 @@ fn replay_ops<'t, F: FieldBackend>(
                 cx.slot_scratch.clear();
                 cx.slot_scratch
                     .resize(output_bindings.len(), FieldElement::<F>::zero());
-                match cx.memo.as_deref_mut() {
+                let ran = match cx.memo.as_deref_mut() {
                     Some(m) => m.run(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch),
                     None => {
                         artik::execute_into(program_bytes, &cx.signal_scratch, &mut cx.slot_scratch)
                     }
+                };
+                if let Err(e) = ran {
+                    // A fault while executing the call is a failed
+                    // hint like a faulting argument: abort, or park it
+                    // when speculating and leave the outputs unbound.
+                    cx.spec.raise(artik_call_error(&e))?;
+                    continue;
                 }
-                .map_err(|e| WitnessError {
-                    message: format!("Artik witness call failed: {e:?}"),
-                })?;
 
                 for (i, name) in output_bindings.iter().enumerate() {
                     let val = cx.slot_scratch[i];
@@ -904,7 +965,7 @@ fn replay_ops<'t, F: FieldBackend>(
 
                 let mut subs: Vec<(&'t str, SubBinding<F>)> = Vec::with_capacity(param_subs.len());
                 for (param, expr) in param_subs {
-                    let value = eval(*expr, frame, scope, cx);
+                    let value = eval(*expr, frame, scope, cx).ok();
                     subs.push((param.as_str(), SubBinding { expr: *expr, value }));
                 }
 
@@ -984,6 +1045,32 @@ fn replay_ops<'t, F: FieldBackend>(
             }
         }
     }
+    if cx.deferred.len() > deferred_mark {
+        settle_deferred_from(deferred_mark, frame, scope, cx)?;
+    }
+    Ok(())
+}
+
+/// Settle the `If`s this body deferred (`cx.deferred[deferred_mark..]`),
+/// in walk order, now that the whole body has been replayed. The tail is
+/// detached up front, so `cx.deferred` is back at `deferred_mark` on
+/// every exit path. Out of line: only bodies that parked a fault in a
+/// both-branch `If` ever get here.
+#[cold]
+#[inline(never)]
+fn settle_deferred_from<'t, F: FieldBackend>(
+    deferred_mark: usize,
+    frame: &mut Frame<F>,
+    scope: &SubScope<'t, '_, F>,
+    cx: &mut Cx<'t, '_, F>,
+) -> Result<(), WitnessError> {
+    let pending_ifs = cx.deferred.split_off(deferred_mark);
+    for pending in pending_ifs {
+        let taken = eval(pending.cond, frame, scope, cx).map(|v| v != FieldElement::<F>::zero());
+        if let Some(err) = pending.settle(taken) {
+            cx.spec.raise(err)?;
+        }
+    }
     Ok(())
 }
 
@@ -992,13 +1079,13 @@ fn eval_u64<F: FieldBackend>(
     frame: &mut Frame<F>,
     scope: &SubScope<'_, '_, F>,
     cx: &mut Cx<'_, '_, F>,
-) -> Option<u64> {
+) -> HintResult<u64> {
     let val = eval(eid, frame, scope, cx)?;
     let limbs = val.to_canonical();
     if limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0 {
-        Some(limbs[0])
+        Ok(limbs[0])
     } else {
-        None
+        Err(HintFault::Unevaluable)
     }
 }
 
@@ -1007,33 +1094,33 @@ fn eval<F: FieldBackend>(
     frame: &mut Frame<F>,
     scope: &SubScope<'_, '_, F>,
     cx: &mut Cx<'_, '_, F>,
-) -> Option<FieldElement<F>> {
+) -> HintResult<FieldElement<F>> {
     match &scope.template.inner.exprs[eid as usize] {
-        TExpr::Const(fc) => fc.to_field::<F>(),
-        TExpr::Name(nid) => read_scalar(*nid, frame, scope, cx),
+        TExpr::Const(fc) => fc.to_field::<F>().ok_or(HintFault::Unevaluable),
+        TExpr::Name(nid) => read_scalar(*nid, frame, scope, cx).ok_or(HintFault::Unevaluable),
         TExpr::Capture(nid) => {
             let name = &scope.template.inner.names[*nid as usize];
             match scope.lookup_sub(name.as_str()) {
-                Some(binding) => binding.value,
-                None => read_scalar(*nid, frame, scope, cx),
+                Some(binding) => binding.value.ok_or(HintFault::Unevaluable),
+                None => read_scalar(*nid, frame, scope, cx).ok_or(HintFault::Unevaluable),
             }
         }
         TExpr::BinOp { op, lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?;
             let r = eval(*rhs, frame, scope, cx)?;
             match op {
-                CircuitBinOp::Add => Some(l.add(&r)),
-                CircuitBinOp::Sub => Some(l.sub(&r)),
-                CircuitBinOp::Mul => Some(l.mul(&r)),
+                CircuitBinOp::Add => Ok(l.add(&r)),
+                CircuitBinOp::Sub => Ok(l.sub(&r)),
+                CircuitBinOp::Mul => Ok(l.mul(&r)),
                 CircuitBinOp::Div => {
                     profile::record_hint_div(r.is_zero());
-                    Some(l.div(&r).unwrap_or_else(FieldElement::<F>::zero))
+                    Ok(l.div(&r).unwrap_or_else(FieldElement::<F>::zero))
                 }
             }
         }
         TExpr::UnaryOp { op, operand } => {
             let v = eval(*operand, frame, scope, cx)?;
-            Some(match op {
+            Ok(match op {
                 CircuitUnaryOp::Neg => v.neg(),
                 CircuitUnaryOp::Not => {
                     if v == FieldElement::<F>::zero() {
@@ -1059,7 +1146,7 @@ fn eval<F: FieldBackend>(
         TExpr::BitAnd { lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?.to_canonical();
             let r = eval(*rhs, frame, scope, cx)?.to_canonical();
-            Some(FieldElement::<F>::from_canonical([
+            Ok(FieldElement::<F>::from_canonical([
                 l[0] & r[0],
                 l[1] & r[1],
                 l[2] & r[2],
@@ -1069,7 +1156,7 @@ fn eval<F: FieldBackend>(
         TExpr::BitOr { lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?.to_canonical();
             let r = eval(*rhs, frame, scope, cx)?.to_canonical();
-            Some(FieldElement::<F>::from_canonical([
+            Ok(FieldElement::<F>::from_canonical([
                 l[0] | r[0],
                 l[1] | r[1],
                 l[2] | r[2],
@@ -1079,7 +1166,7 @@ fn eval<F: FieldBackend>(
         TExpr::BitXor { lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?.to_canonical();
             let r = eval(*rhs, frame, scope, cx)?.to_canonical();
-            Some(FieldElement::<F>::from_canonical([
+            Ok(FieldElement::<F>::from_canonical([
                 l[0] ^ r[0],
                 l[1] ^ r[1],
                 l[2] ^ r[2],
@@ -1089,7 +1176,7 @@ fn eval<F: FieldBackend>(
         TExpr::BitNot { operand, num_bits } => {
             let limbs = eval(*operand, frame, scope, cx)?.to_canonical();
             let mask = bit_mask_limbs(*num_bits);
-            Some(FieldElement::<F>::from_canonical([
+            Ok(FieldElement::<F>::from_canonical([
                 limbs[0] ^ mask[0],
                 limbs[1] ^ mask[1],
                 limbs[2] ^ mask[2],
@@ -1100,7 +1187,7 @@ fn eval<F: FieldBackend>(
             let v = eval(*operand, frame, scope, cx)?;
             let s = eval(*shift, frame, scope, cx)?;
             let shift_val = s.to_canonical()[0] as u32;
-            Some(FieldElement::<F>::from_canonical(shift_right_limbs(
+            Ok(FieldElement::<F>::from_canonical(shift_right_limbs(
                 v.to_canonical(),
                 shift_val,
             )))
@@ -1109,7 +1196,7 @@ fn eval<F: FieldBackend>(
             let v = eval(*operand, frame, scope, cx)?;
             let s = eval(*shift, frame, scope, cx)?;
             let shift_val = s.to_canonical()[0] as u32;
-            Some(FieldElement::<F>::from_canonical(shift_left_limbs(
+            Ok(FieldElement::<F>::from_canonical(shift_left_limbs(
                 v.to_canonical(),
                 shift_val,
             )))
@@ -1120,12 +1207,13 @@ fn eval<F: FieldBackend>(
             let result = match op {
                 CircuitCmpOp::Eq => l == r,
                 CircuitCmpOp::Neq => l != r,
-                CircuitCmpOp::Lt => l.to_canonical() < r.to_canonical(),
-                CircuitCmpOp::Le => l.to_canonical() <= r.to_canonical(),
-                CircuitCmpOp::Gt => l.to_canonical() > r.to_canonical(),
-                CircuitCmpOp::Ge => l.to_canonical() >= r.to_canonical(),
+                // Circom orders the signed values `val(x)` (see `signed_cmp`).
+                CircuitCmpOp::Lt => signed_cmp(&l, &r).is_lt(),
+                CircuitCmpOp::Le => signed_cmp(&l, &r).is_le(),
+                CircuitCmpOp::Gt => signed_cmp(&l, &r).is_gt(),
+                CircuitCmpOp::Ge => signed_cmp(&l, &r).is_ge(),
             };
-            Some(if result {
+            Ok(if result {
                 FieldElement::<F>::one()
             } else {
                 FieldElement::<F>::zero()
@@ -1140,7 +1228,7 @@ fn eval<F: FieldBackend>(
                 CircuitBoolOp::And => l_bool && r_bool,
                 CircuitBoolOp::Or => l_bool || r_bool,
             };
-            Some(if result {
+            Ok(if result {
                 FieldElement::<F>::one()
             } else {
                 FieldElement::<F>::zero()
@@ -1152,45 +1240,29 @@ fn eval<F: FieldBackend>(
             for _ in 0..*exp {
                 result = result.mul(&b);
             }
-            Some(result)
+            Ok(result)
         }
         TExpr::IntDiv { lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?.to_canonical();
             let r = eval(*rhs, frame, scope, cx)?.to_canonical();
-            if l[1] == 0
-                && l[2] == 0
-                && l[3] == 0
-                && r[1] == 0
-                && r[2] == 0
-                && r[3] == 0
-                && r[0] != 0
-            {
-                Some(FieldElement::<F>::from_u64(l[0] / r[0]))
-            } else {
-                None
-            }
+            // Unsigned integer quotient on the canonical representatives,
+            // at full field width; a zero divisor is a hard fault.
+            let qr = int_div_rem_limbs(l, r).ok_or(HintFault::IntDivByZero)?;
+            Ok(FieldElement::<F>::from_canonical(qr.0))
         }
         TExpr::IntMod { lhs, rhs } => {
             let l = eval(*lhs, frame, scope, cx)?.to_canonical();
             let r = eval(*rhs, frame, scope, cx)?.to_canonical();
-            if l[1] == 0
-                && l[2] == 0
-                && l[3] == 0
-                && r[1] == 0
-                && r[2] == 0
-                && r[3] == 0
-                && r[0] != 0
-            {
-                Some(FieldElement::<F>::from_u64(l[0] % r[0]))
-            } else {
-                None
-            }
+            // Unsigned integer remainder on the canonical representatives,
+            // at full field width; a zero divisor is a hard fault.
+            let qr = int_div_rem_limbs(l, r).ok_or(HintFault::IntDivByZero)?;
+            Ok(FieldElement::<F>::from_canonical(qr.1))
         }
         TExpr::ArrayIndex { array, index } => {
             let idx = eval_u64(*index, frame, scope, cx)?;
-            read_elem(*array, idx, frame, scope, cx)
+            read_elem(*array, idx, frame, scope, cx).ok_or(HintFault::Unevaluable)
         }
-        TExpr::Unevaluable => None,
+        TExpr::Unevaluable => Err(HintFault::Unevaluable),
     }
 }
 
@@ -1355,5 +1427,81 @@ mod tests {
                 inp.name
             );
         }
+    }
+
+    /// `o <-- <expr>` over `a = 29`, `b = 6` through the slotted walk
+    /// (the CLI's witness path).
+    fn slotted_hint(expr: &str) -> Result<FieldElement<Bn254Fr>, WitnessError> {
+        let source = format!(
+            "pragma circom 2.0.0;\n\
+             template T() {{ signal input a; signal input b; signal output o; \
+                 o <-- {expr}; o * 0 === 0; }}\n\
+             component main = T();\n"
+        );
+        let compiled = crate::compile_to_prove_ir(&source).expect("compile");
+        let fe_captures: HashMap<String, FieldElement<Bn254Fr>> = compiled
+            .capture_values
+            .iter()
+            .map(|(k, v)| (k.clone(), FieldElement::<Bn254Fr>::from_u64(*v)))
+            .collect();
+        let bundle = compiled
+            .prove_ir
+            .instantiate_sink(&fe_captures, Some(&compiled.output_names), true)
+            .expect("slotted instantiate");
+        let catalog = bundle.slot_catalog.as_ref().expect("slot catalog");
+        let mut inputs: HashMap<String, FieldElement<Bn254Fr>> = HashMap::new();
+        inputs.insert("a".into(), FieldElement::from_u64(29));
+        inputs.insert("b".into(), FieldElement::from_u64(6));
+        let env = compute_witness_hints_slotted(
+            &compiled.prove_ir,
+            &inputs,
+            &compiled.capture_values,
+            None,
+            catalog,
+        )?;
+        Ok(env.get_name("o").expect("hint value for `o`"))
+    }
+
+    #[test]
+    fn slotted_walk_uses_circom_hint_semantics() {
+        let fe = FieldElement::<Bn254Fr>::from_u64;
+        let neg29 = FieldElement::<Bn254Fr>::zero().sub(&fe(29));
+        // Relational operators compare signed values: -29 < 6.
+        for (expr, want) in [
+            ("(0 - a) < b", 1),
+            ("(0 - a) <= b", 1),
+            ("(0 - a) > b", 0),
+            ("(0 - a) >= b", 0),
+            ("b > (0 - a)", 1),
+            ("a < b", 0),
+            ("a >= b", 1),
+        ] {
+            assert_eq!(slotted_hint(expr).unwrap(), fe(want), "{expr}");
+        }
+        // `\` and `%` act on the full canonical representative.
+        assert_eq!(slotted_hint("(0 - a) \\ 2").unwrap().mul(&fe(2)), neg29);
+        assert_eq!(slotted_hint("(0 - a) % 7").unwrap(), fe(5));
+        assert_eq!(
+            slotted_hint("-a \\ b").unwrap().mul(&fe(6)).add(&fe(2)),
+            neg29
+        );
+        assert_eq!(slotted_hint("a \\ b").unwrap(), fe(4));
+        assert_eq!(slotted_hint("a % b").unwrap(), fe(5));
+    }
+
+    #[test]
+    fn slotted_walk_reports_a_failed_hint() {
+        for expr in ["a \\ 0", "a % (b - 6)", "(0 - a) \\ (b - 6)"] {
+            let err = slotted_hint(expr).expect_err("division by zero must fail the hint");
+            assert!(
+                err.message.contains("`o`") && err.message.contains("division by zero"),
+                "{expr}: {}",
+                err.message
+            );
+        }
+        // A lazily skipped branch and field division keep working.
+        let fe = FieldElement::<Bn254Fr>::from_u64;
+        assert_eq!(slotted_hint("b == 6 ? 9 : a \\ 0").unwrap(), fe(9));
+        assert_eq!(slotted_hint("a / (b - 6)").unwrap(), fe(0));
     }
 }

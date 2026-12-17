@@ -35,9 +35,19 @@ pub(super) fn lower_var_decl(
             // lowered via lower_expr (ArrayLit unsupported), but their values resolve
             // from known_array_values at compile time. Flat 1D array literals are
             // expanded to Let nodes below for use in circuit expressions.
-            if env.known_array_values.contains_key(&names[0]) {
-                if let Expr::ArrayLit { elements, .. } = value {
-                    if elements.iter().any(|e| matches!(e, Expr::ArrayLit { .. })) {
+            //
+            // That shortcut is only sound for a table nobody writes: with
+            // no per-element slots, `a[0][1] = 9;` had nowhere to land.
+            // A nested literal the body writes element-wise is
+            // materialised instead.
+            if let Expr::ArrayLit { elements, .. } = value {
+                if elements.iter().any(|e| matches!(e, Expr::ArrayLit { .. })) {
+                    if env.written_nested_literals.contains(&names[0]) {
+                        return lower_nested_array_literal_var_decl(
+                            &names[0], value, span, env, nodes, ctx,
+                        );
+                    }
+                    if env.known_array_values.contains_key(&names[0]) {
                         return Ok(());
                     }
                 }
@@ -65,9 +75,10 @@ pub(super) fn lower_var_decl(
                 // is only required for the uninit-then-shadowed-write
                 // case (`var X[N]; X[i] = expr;`) where slot values
                 // can be CircuitExprs that the const-fold path cannot
-                // collapse. A future template that writes through
-                // `X[i] +=` after such a literal init would need a
-                // separate gate — none in the current circomlib corpus.
+                // collapse. A later element write (`X[i] = …`,
+                // `X[i] += …`) keeps the precomputed
+                // `env.known_array_values[X]` in step through
+                // `sync_known_array_element`.
             } else if let Some(eval_val) = try_eval_array_init(value, env, ctx) {
                 // Function call or expression that evaluates to an array
                 // at compile time (e.g. `var C[n] = POSEIDON_C(t)`).
@@ -331,6 +342,85 @@ fn lower_uninit_array_var_decl(
     }
 
     Ok(())
+}
+
+/// Materialise `var a = [[1, 2], [3, 4]];` as per-element slots, like
+/// `var a[2][2];` followed by one write per cell: `Let a_<flat>`
+/// bindings in row-major order, registered as a local var array with
+/// its strides. Element writes then go through
+/// `lower_local_array_element_assign`, which also keeps the
+/// precomputed `env.known_array_values[a]` in step.
+///
+/// Only used for literals the body writes element-wise (see
+/// `LoweringEnv::written_nested_literals`).
+fn lower_nested_array_literal_var_decl(
+    base: &str,
+    literal: &Expr,
+    span: &diagnostics::Span,
+    env: &mut LoweringEnv,
+    nodes: &mut Vec<CircuitNode>,
+    ctx: &mut LoweringContext<'_>,
+) -> Result<(), LoweringError> {
+    let mut dims: Vec<usize> = Vec::new();
+    let mut leaves: Vec<&Expr> = Vec::new();
+    if !flatten_array_literal(literal, 0, &mut dims, &mut leaves) {
+        return Err(LoweringError::new(
+            format!(
+                "array literal initialising `{base}` is not rectangular; a nested \
+                 array `var` that is written element-wise must have a uniform shape"
+            ),
+            span,
+        ));
+    }
+    let sr = Some(SpanRange::from_span(span));
+    for (i, leaf) in leaves.iter().enumerate() {
+        let elem_name = format!("{base}_{i}");
+        let lowered = lower_expr(leaf, env, ctx)?;
+        nodes.push(CircuitNode::Let {
+            name: elem_name.clone(),
+            value: lowered,
+            span: sr.clone(),
+        });
+        env.locals.insert(elem_name);
+    }
+    env.register_array(base.to_string(), leaves.len());
+    env.local_var_arrays.insert(base.to_string());
+    let strides = compute_row_major_strides(&dims);
+    if !strides.is_empty() {
+        env.strides.insert(base.to_string(), strides);
+    }
+    env.locals.insert(base.to_string());
+    Ok(())
+}
+
+/// Row-major leaves and shape of a nested array literal. `false` when
+/// the literal is ragged (rows of different length, or a row that
+/// mixes scalars and sub-arrays).
+fn flatten_array_literal<'e>(
+    expr: &'e Expr,
+    depth: usize,
+    dims: &mut Vec<usize>,
+    leaves: &mut Vec<&'e Expr>,
+) -> bool {
+    let Expr::ArrayLit { elements, .. } = expr else {
+        // A scalar leaf is only valid below the deepest dimension.
+        if depth != dims.len() {
+            return false;
+        }
+        leaves.push(expr);
+        return true;
+    };
+    match dims.get(depth) {
+        Some(&len) if len != elements.len() => return false,
+        Some(_) => {}
+        // First visit at this depth fixes the dimension; a sub-array
+        // where the first row had scalars is caught by the depth check.
+        None if depth == dims.len() && leaves.is_empty() => dims.push(elements.len()),
+        None => return false,
+    }
+    elements
+        .iter()
+        .all(|e| flatten_array_literal(e, depth + 1, dims, leaves))
 }
 
 /// Resolve a sequence of array-dimension expressions to `usize` values.

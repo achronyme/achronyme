@@ -34,6 +34,7 @@ pub(super) fn lower_local_array_element_assign(
 
     let elem_name = resolve_local_array_element_name(array, indices, span, env, ctx)?;
     let lowered = lower_expr(value, env, ctx)?;
+    sync_known_array_element(array, indices, Some(&lowered), env, ctx);
     nodes.push(CircuitNode::Let {
         name: elem_name,
         value: lowered,
@@ -157,6 +158,8 @@ fn lower_local_array_row_assign(
         ));
     }
 
+    // A whole-row write: no single element to patch.
+    sync_known_array_element(array, indices, None, env, ctx);
     for (j, elem) in elements.into_iter().enumerate() {
         nodes.push(CircuitNode::Let {
             name: format!("{array}_{}", base + j),
@@ -165,6 +168,55 @@ fn lower_local_array_row_assign(
         });
     }
     Ok(())
+}
+
+/// Keep `env.known_array_values[array]` in step with a write to one of
+/// its elements.
+///
+/// `precompute_all` seeds `known_array_values` from the *initial*
+/// value of `var a = [1, 2, 3];` before lowering starts, and every
+/// `a[i]` read folds through that entry first. An element write
+/// (`a[0] = a[0] + 5;`, `a[i] += 1;`, a tuple target) only rebinds the
+/// element's SSA slot, so without this the entry — and every later
+/// read — kept the pre-write value.
+///
+/// `written` is the lowered value now bound to the element. When it
+/// and every index fold to a constant the entry is patched in place;
+/// otherwise (a runtime value, a row write, a shape mismatch) the
+/// whole entry is dropped and reads fall back to the per-element SSA
+/// slots, which are always current.
+pub(in crate::lowering::statements) fn sync_known_array_element(
+    array: &str,
+    indices: &[&Expr],
+    written: Option<&CircuitExpr>,
+    env: &mut LoweringEnv,
+    ctx: &LoweringContext<'_>,
+) {
+    if !env.known_array_values.contains_key(array) {
+        return;
+    }
+    let patched = (|| {
+        let value = crate::lowering::const_fold::try_fold_const(written?)?;
+        let mut idx_values: Vec<usize> = Vec::with_capacity(indices.len());
+        for idx_expr in indices {
+            let fc = crate::lowering::utils::const_eval_ctx(idx_expr, ctx, env)?;
+            idx_values.push(usize::try_from(fc.to_u64()?).ok()?);
+        }
+        let mut slot = env.known_array_values.get_mut(array)?;
+        for idx in idx_values {
+            let EvalValue::Array(elems) = slot else {
+                return None;
+            };
+            slot = elems.get_mut(idx)?;
+        }
+        // Only a scalar leaf can take a scalar value.
+        matches!(slot, EvalValue::Scalar(_)).then(|| {
+            *slot = EvalValue::Scalar(BigVal::from_field_const(value));
+        })
+    })();
+    if patched.is_none() {
+        env.known_array_values.remove(array);
+    }
 }
 
 /// Resolve `array` + `indices` to a flat element name like `"prod_val_3"`.

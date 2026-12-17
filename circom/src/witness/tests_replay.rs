@@ -382,3 +382,135 @@ fn skipped_hint_is_absent_not_zero() {
     assert_eq!(env.get("x"), None);
     assert_eq!(env.get("p"), None, "off-circuit construct is unevaluable");
 }
+
+// ── `<--` semantics: both interpreters, same values and same errors ──
+
+fn neg(v: u64) -> CircuitExpr {
+    CircuitExpr::BinOp {
+        op: CircuitBinOp::Sub,
+        lhs: Box::new(konst(0)),
+        rhs: Box::new(konst(v)),
+    }
+}
+
+fn int_div(lhs: CircuitExpr, rhs: CircuitExpr) -> CircuitExpr {
+    CircuitExpr::IntDiv {
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        max_bits: 254,
+    }
+}
+
+fn int_mod(lhs: CircuitExpr, rhs: CircuitExpr) -> CircuitExpr {
+    CircuitExpr::IntMod {
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        max_bits: 254,
+    }
+}
+
+#[test]
+fn signed_compare_and_wide_division_match_reference() {
+    use ir_forge::types::CircuitCmpOp;
+    let lt = |lhs, rhs| CircuitExpr::Comparison {
+        op: CircuitCmpOp::Lt,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    let top = vec![
+        hint("lt", lt(neg(29), var("b"))),
+        hint("gt", lt(var("b"), neg(29))),
+        hint("q2", int_div(neg(29), konst(2))),
+        hint("r7", int_mod(neg(29), konst(7))),
+        hint("q6", int_div(neg(29), var("b"))),
+        call("sub", "c", vec![]),
+    ];
+    let sub = vec![hint("r", int_mod(neg(1), konst(3)))];
+    let ir = prove_ir(top, &[("sub", sub)]);
+    let inputs: HashMap<String, Fe> = [("b".to_string(), fe(6))].into_iter().collect();
+    let env = assert_paths_equal(&ir, &inputs, &HashMap::new());
+
+    let neg29 = Fe::zero().sub(&fe(29));
+    assert_eq!(env["lt"], fe(1), "-29 < 6");
+    assert_eq!(env["gt"], fe(0));
+    assert_eq!(env["q2"].mul(&fe(2)), neg29, "(p - 29) is even");
+    assert_eq!(env["r7"], fe(5), "(p - 29) mod 7 on BN254");
+    assert_eq!(env["q6"].mul(&fe(6)).add(&fe(2)), neg29);
+    assert_eq!(env["c.r"], fe(0), "(p - 1) mod 3 on BN254");
+}
+
+/// (top-level body, component bodies, text the error must name).
+type FailingCase = (
+    Vec<CircuitNode>,
+    Vec<(&'static str, Vec<CircuitNode>)>,
+    &'static str,
+);
+
+#[test]
+fn failed_hint_is_an_error_in_both_paths() {
+    let cases: Vec<FailingCase> = vec![
+        (vec![hint("o", int_div(var("a"), konst(0)))], vec![], "`o`"),
+        (vec![hint("o", int_mod(var("a"), var("z")))], vec![], "`o`"),
+        (
+            vec![CircuitNode::WitnessHintIndexed {
+                array: "arr".to_string(),
+                index: konst(1),
+                hint: int_div(var("a"), var("z")),
+                span: None,
+            }],
+            vec![],
+            "`arr`",
+        ),
+        (
+            vec![call("sub", "c", vec![])],
+            vec![("sub", vec![hint("inner", int_div(konst(7), konst(0)))])],
+            "inner`",
+        ),
+    ];
+    let inputs: HashMap<String, Fe> = [("a".to_string(), fe(29)), ("z".to_string(), fe(0))]
+        .into_iter()
+        .collect();
+    for (top, bodies, target) in cases {
+        let ir = prove_ir(top, &bodies);
+        let replay = compute_witness_hints_with_captures(&ir, &inputs, &HashMap::new())
+            .expect_err("replay must surface the failed hint");
+        let reference = compute_witness_hints_reference(&ir, &inputs, &HashMap::new())
+            .expect_err("reference must surface the failed hint");
+        for message in [&replay.message, &reference.message] {
+            assert!(
+                message.contains("division by zero") && message.contains(target),
+                "unexpected message: {message}"
+            );
+        }
+    }
+}
+
+/// Only a `<--` hint escalates: a `Let` (or a guarded branch) that
+/// cannot be evaluated keeps the walk's skip semantics, and field
+/// division by zero keeps the Circom-compatible `0`.
+#[test]
+fn non_hint_division_by_zero_keeps_skip_semantics() {
+    let field_div = CircuitExpr::BinOp {
+        op: CircuitBinOp::Div,
+        lhs: Box::new(var("a")),
+        rhs: Box::new(konst(0)),
+    };
+    let top = vec![
+        let_("skipped", int_div(var("a"), konst(0))),
+        hint("fdiv", field_div),
+        hint(
+            "guarded",
+            CircuitExpr::Mux {
+                cond: Box::new(konst(0)),
+                if_true: Box::new(int_div(var("a"), konst(0))),
+                if_false: Box::new(konst(9)),
+            },
+        ),
+    ];
+    let ir = prove_ir(top, &[]);
+    let inputs: HashMap<String, Fe> = [("a".to_string(), fe(29))].into_iter().collect();
+    let env = assert_paths_equal(&ir, &inputs, &HashMap::new());
+    assert_eq!(env.get("skipped"), None);
+    assert_eq!(env["fdiv"], fe(0));
+    assert_eq!(env["guarded"], fe(9));
+}

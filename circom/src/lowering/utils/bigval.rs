@@ -12,6 +12,8 @@ mod comparison;
 mod display;
 mod field;
 
+pub use field::FieldSigned;
+
 /// A 256-bit two's complement integer stored as 4 little-endian u64 limbs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BigVal(pub [u64; 4]);
