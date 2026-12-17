@@ -1,5 +1,4 @@
 use memory::{FieldBackend, FieldElement};
-use rayon::prelude::*;
 use std::collections::HashMap;
 
 use constraints::PoseidonParamsProvider;
@@ -321,37 +320,21 @@ impl<F: FieldBackend> R1CSCompiler<F> {
         }
         self.artik_memo = artik_memo;
 
-        // 3c. Post-fixup: fill substituted-away wires from substitution map.
-        // The op replay above already pre-filled every wire (eliminated
-        // ones included) with its honest value, so this single arbitrary-
-        // order pass is correct even where a value chains through another
-        // eliminated wire: that wire already holds its honest value. This
-        // relies on `witness_ops` staying un-pruned (the map is never used
-        // as the sole source of an eliminated wire's value).
+        // 3c. Check the eliminated linear equations. The op replay above
+        // filled every wire (eliminated ones included) with the prover's own
+        // value, and `witness_ops` is never pruned, so an honest witness
+        // already satisfies each `x = lc`. Overwriting `x` from the map
+        // instead would hide a violated constraint: the reduced system never
+        // reads `x`, so `cs.verify` cannot notice. Both checks run on the
+        // full-width witness, before `wire_gather` projects the eliminated
+        // wires away.
         if let Some(subs) = &self.substitution_map {
-            const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
-            if subs.len() >= PARALLEL_FIXUP_THRESHOLD && rayon::current_num_threads() > 1 {
-                // Every wire already holds its honest value from Step 3b, so
-                // evaluating each substitution against `&witness` in parallel
-                // produces the exact same values as the sequential loop.
-                let updates: Vec<(usize, FieldElement<F>)> = subs
-                    .par_iter()
-                    .map(|(&var_idx, lc)| {
-                        lc.evaluate(&witness)
-                            .map(|val| (var_idx, val))
-                            .map_err(|e| R1CSError::EvalError(e.to_string()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                for (var_idx, val) in updates {
-                    witness[var_idx] = val;
-                }
-            } else {
-                for (var_idx, lc) in subs {
-                    witness[*var_idx] = lc
-                        .evaluate(&witness)
-                        .map_err(|e| R1CSError::EvalError(e.to_string()))?;
-                }
-            }
+            constraints::r1cs_optimize::verify_substitution_map(subs, &witness)
+                .map_err(|e| R1CSError::WitnessVerification(e.to_string()))?;
+        }
+        if let Some(log) = &self.eliminated_linear_log {
+            log.verify(&witness)
+                .map_err(|e| R1CSError::WitnessVerification(e.to_string()))?;
         }
 
         if let Some(gather) = wire_gather {

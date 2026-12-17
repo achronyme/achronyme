@@ -5,7 +5,6 @@ use constraints::r1cs::Variable;
 use constraints::r1cs_optimize::SubstitutionMap;
 use constraints::PoseidonParamsProvider;
 use memory::{Bn254Fr, FieldBackend, FieldElement};
-use rayon::prelude::*;
 
 use super::{
     dispatch_artik_call_with_scratch, fill_poseidon_witness, int_divmod_field_pub, WitnessError,
@@ -26,10 +25,12 @@ use super::{
 /// compile-once / prove-many flow: `witness_ops` stays the pristine
 /// emission trace through optimization, so the replay computes every
 /// recorded wire (including ones eliminated as R1CS variables, which ops
-/// like `ArtikCall` read directly by index) and then applies the captured
-/// substitution map as a final fixup. That is exactly the order the fused
+/// like `ArtikCall` read directly by index) and then checks the captured
+/// eliminated equations (substitution map or eliminated-equation log)
+/// against it. That is exactly the order the fused
 /// `compile_ir_with_witness` + refill path uses, so the replayed witness
-/// is bit-identical to the fused one.
+/// is bit-identical to the fused one, and inputs violating an eliminated
+/// linear constraint are rejected.
 pub struct WitnessGenerator<F: FieldBackend = Bn254Fr> {
     ops: crate::segmented_vec::SegmentedVec<WitnessOp<F>>,
     num_variables: usize,
@@ -38,6 +39,9 @@ pub struct WitnessGenerator<F: FieldBackend = Bn254Fr> {
     poseidon_params: Option<PoseidonParams<F>>,
     /// Substitution map from R1CS optimization (if optimize_r1cs was called).
     substitution_map: Option<SubstitutionMap<F>>,
+    /// Eliminated-equation log shared with the compiler when it optimized via
+    /// `optimize_r1cs_and_compact()` (which drops the substitution map).
+    eliminated_log: Option<std::sync::Arc<constraints::r1cs_optimize::EliminatedLinearLog<F>>>,
     /// Optional strictly-ascending gather map when the accompanying
     /// `ConstraintSystem` has been wire-compacted.
     wire_gather: Option<Vec<usize>>,
@@ -106,6 +110,7 @@ impl<F: FieldBackend> WitnessGenerator<F> {
             witnesses,
             poseidon_params: compiler.poseidon_params.clone(),
             substitution_map: compiler.substitution_map.clone(),
+            eliminated_log: compiler.eliminated_linear_log.clone(),
             wire_gather: None,
         }
     }
@@ -197,32 +202,18 @@ impl<F: FieldBackend> WitnessGenerator<F> {
             )?;
         }
 
-        // Post-fixup: fill substituted-away wires from substitution map.
-        // The op replay above already pre-filled every wire with its honest
-        // value, so this single arbitrary-order pass is correct even where a
-        // value chains through another eliminated wire (the substitution map
-        // is acyclic but not necessarily fully flattened).
+        // Check the eliminated linear equations on the full-width witness
+        // (see `R1CSCompiler::fill_witness_slotted_and_compacted`, step 3c):
+        // the replay already holds the prover's own value for every wire, so
+        // an honest witness passes unchanged, while inputs that violate an
+        // eliminated constraint are rejected instead of being overwritten.
         if let Some(subs) = &self.substitution_map {
-            const PARALLEL_FIXUP_THRESHOLD: usize = 4096;
-            if subs.len() >= PARALLEL_FIXUP_THRESHOLD && rayon::current_num_threads() > 1 {
-                let updates: Vec<(usize, FieldElement<F>)> = subs
-                    .par_iter()
-                    .map(|(&var_idx, lc)| {
-                        lc.evaluate(&witness)
-                            .map(|val| (var_idx, val))
-                            .map_err(|e| WitnessError::MissingInput(e.to_string()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                for (var_idx, val) in updates {
-                    witness[var_idx] = val;
-                }
-            } else {
-                for (var_idx, lc) in subs {
-                    witness[*var_idx] = lc
-                        .evaluate(&witness)
-                        .map_err(|e| WitnessError::MissingInput(e.to_string()))?;
-                }
-            }
+            constraints::r1cs_optimize::verify_substitution_map(subs, &witness)
+                .map_err(WitnessError::EliminatedLinear)?;
+        }
+        if let Some(log) = &self.eliminated_log {
+            log.verify(&witness)
+                .map_err(WitnessError::EliminatedLinear)?;
         }
 
         if let Some(gather) = &self.wire_gather {

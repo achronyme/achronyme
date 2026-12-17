@@ -31,7 +31,7 @@ impl ProveEngine {
         walk_circom_hints(prove_ir, &mut inputs, &mut artik_memo)?;
         r1cs.set_artik_memo(artik_memo);
 
-        let mut witness = r1cs
+        let witness = r1cs
             .fill_witness(&inputs)
             .map_err(|e| ProveError::Compilation(format!("{e}")))?;
         drop(inputs);
@@ -40,12 +40,14 @@ impl ProveEngine {
         let _ = r1cs.take_artik_memo();
 
         let _ = r1cs.optimize_r1cs();
+        // `witness` was filled before optimization, so every wire holds the
+        // value the prove block actually computed. The reduced system no
+        // longer mentions eliminated wires; check each eliminated equation
+        // here instead of overwriting the wire from it, which would let a
+        // violated linear `assert_eq` prove.
         if let Some(subs) = &r1cs.substitution_map {
-            for (var_idx, lc) in subs {
-                witness[*var_idx] = lc
-                    .evaluate(&witness)
-                    .map_err(|e| ProveError::Compilation(format!("witness fixup failed: {e}")))?;
-            }
+            constraints::r1cs_optimize::verify_substitution_map(subs, &witness)
+                .map_err(|e| ProveError::Verification(format!("{e}")))?;
         }
 
         r1cs.cs

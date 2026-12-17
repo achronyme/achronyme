@@ -299,19 +299,60 @@ impl<F: FieldBackend> ConstraintSystem<F> {
     pub fn optimize_linear_and_compact_in_place(
         &mut self,
     ) -> (Vec<usize>, crate::r1cs_optimize::R1CSOptimizeResult) {
+        self.optimize_linear_and_compact_inner(None)
+    }
+
+    /// [`Self::optimize_linear_and_compact_in_place`] that also returns an
+    /// [`EliminatedLinearLog`](crate::r1cs_optimize::EliminatedLinearLog) of
+    /// every linear equation the pass eliminated.
+    ///
+    /// The surviving constraints and `gather` are bit-identical to the
+    /// unlogged call. A prover must check the log against its full-width
+    /// (pre-compaction) witness before projecting through `gather`: the
+    /// reduced system alone never tests the values held for eliminated wires.
+    pub fn optimize_linear_and_compact_recording_eliminated(
+        &mut self,
+    ) -> (
+        Vec<usize>,
+        crate::r1cs_optimize::R1CSOptimizeResult,
+        crate::r1cs_optimize::EliminatedLinearLog<F>,
+    ) {
+        let mut log = crate::r1cs_optimize::EliminatedLinearLog::new();
+        let (gather, stats) = self.optimize_linear_and_compact_recording_into(&mut log);
+        (gather, stats, log)
+    }
+
+    /// [`Self::optimize_linear_and_compact_recording_eliminated`] appending to
+    /// a caller-configured log (e.g. a custom spill threshold). The log is
+    /// sealed (`finish`) before returning.
+    pub fn optimize_linear_and_compact_recording_into(
+        &mut self,
+        log: &mut crate::r1cs_optimize::EliminatedLinearLog<F>,
+    ) -> (Vec<usize>, crate::r1cs_optimize::R1CSOptimizeResult) {
+        let out = self.optimize_linear_and_compact_inner(Some(log));
+        log.finish();
+        out
+    }
+
+    fn optimize_linear_and_compact_inner(
+        &mut self,
+        log: Option<&mut crate::r1cs_optimize::EliminatedLinearLog<F>>,
+    ) -> (Vec<usize>, crate::r1cs_optimize::R1CSOptimizeResult) {
         if let Some(ref mut pool) = self.pool {
             let stats = crate::r1cs_optimize::optimize_linear_pool_drop_subs(
                 &mut pool.nonlinear,
                 &mut pool.linear,
                 self.num_pub_inputs,
+                log,
             );
             self.constraint_count = pool.len();
             let gather = self.compact_referenced_in_place();
             return (gather, stats);
         }
-        let stats = crate::r1cs_optimize::optimize_linear_drop_subs(
+        let stats = crate::r1cs_optimize::optimize_linear_drop_subs_logged(
             &mut self.constraints,
             self.num_pub_inputs,
+            log,
         );
         self.constraint_count = self.constraints.len();
         for c in &mut self.constraints {

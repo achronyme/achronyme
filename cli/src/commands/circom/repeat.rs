@@ -51,7 +51,12 @@ pub(super) fn run_r1cs_repeat<F: FieldBackend + PoseidonParamsProvider + Groth16
     let witness_vec = prover
         .generator
         .generate_with_memo(all_inputs, memo)
-        .map_err(|e| anyhow::anyhow!("witness generation failed for `{label}`: {e}"))?;
+        .map_err(|e| match e {
+            zkc::witness::WitnessError::EliminatedLinear(inner) => {
+                anyhow::anyhow!("witness verification failed for `{label}`: {inner}")
+            }
+            other => anyhow::anyhow!("witness generation failed for `{label}`: {other}"),
+        })?;
     prover
         .cs
         .verify(&witness_vec)

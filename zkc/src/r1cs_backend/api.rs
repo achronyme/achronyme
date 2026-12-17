@@ -38,6 +38,8 @@ impl<F: FieldBackend> R1CSCompiler<F> {
             const_witness_wires: HashMap::new(),
             skip_eval_validation: false,
             substitution_map: None,
+            eliminated_linear_log: None,
+            wires_compacted: false,
             lc_map: LcMap::new(),
             range_bounds: HashMap::new(),
             divmod_cache: HashMap::new(),
@@ -194,7 +196,12 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// refill path uses.
     ///
     /// The substitution map is stored for witness post-fixup.
+    ///
+    /// # Panics
+    ///
+    /// If called after [`Self::optimize_r1cs_and_compact`].
     pub fn optimize_r1cs(&mut self) -> R1CSOptimizeResult {
+        self.assert_wires_not_compacted();
         let (subs, stats) = self.cs.optimize_linear();
         self.install_finalize_substitutions(subs);
         stats
@@ -207,9 +214,63 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Returns `(gather, stats)` and clears `substitution_map`. Callers use `gather` with
     /// [`Self::fill_witness_seeded_and_compacted`] or
     /// [`crate::witness::WitnessGenerator::from_compiler_compacted`].
+    ///
+    /// The eliminated equations are not lost with the map: each O1 round's
+    /// solved equations are recorded in a compact, disk-spilling
+    /// [`EliminatedLinearLog`](constraints::r1cs_optimize::EliminatedLinearLog)
+    /// that the witness fill (and any `WitnessGenerator` captured afterwards)
+    /// checks against the full-width witness before applying `gather`.
+    ///
+    /// A `substitution_map` left by an earlier pass (`optimize_r1cs()`,
+    /// `optimize_r1cs_o2()`, `optimize_r1cs_o2_sparse()`) is drained into the
+    /// same log first, in ascending wire order, so the equations those passes
+    /// eliminated keep being checked after the map is gone. Its wire ids are
+    /// full-width, the same index space the log is verified in.
+    ///
+    /// This is the terminal optimization pass: it renumbers the wires of
+    /// `cs`, while `witness_ops` and the log keep full-width ids that only
+    /// the returned `gather` relates to the compacted ones.
+    ///
+    /// # Panics
+    ///
+    /// If called more than once, and every `optimize_r1cs*` method panics if
+    /// called afterwards, whether or not anything was eliminated.
     pub fn optimize_r1cs_and_compact(&mut self) -> (Vec<usize>, R1CSOptimizeResult) {
-        self.substitution_map = None;
-        self.cs.optimize_linear_and_compact_in_place()
+        assert!(
+            !self.wires_compacted,
+            "optimize_r1cs_and_compact cannot be called more than once (wires are already compacted)"
+        );
+        assert!(
+            self.eliminated_linear_log.is_none(),
+            "eliminated_linear_log already populated"
+        );
+        let mut log = constraints::r1cs_optimize::EliminatedLinearLog::new();
+        if let Some(subs) = self.substitution_map.take() {
+            log.record_round(&subs);
+        }
+        let res = self.cs.optimize_linear_and_compact_recording_into(&mut log);
+        self.eliminated_linear_log = (!log.is_empty()).then(|| std::sync::Arc::new(log));
+        self.wires_compacted = true;
+        res
+    }
+
+    /// Optimization passes rewrite `cs` in the full-width wire space that
+    /// `witness_ops`, `substitution_map` and `eliminated_linear_log` share.
+    /// After compaction `cs` is renumbered, so a later pass would return
+    /// substitutions in compacted ids and desynchronize all three.
+    fn assert_wires_not_compacted(&self) {
+        assert!(
+            !self.wires_compacted,
+            "cannot run R1CS optimization after optimize_r1cs_and_compact"
+        );
+    }
+
+    /// The eliminated-equation log recorded by
+    /// [`Self::optimize_r1cs_and_compact`], if that pass eliminated anything.
+    pub fn eliminated_linear_log(
+        &self,
+    ) -> Option<&std::sync::Arc<constraints::r1cs_optimize::EliminatedLinearLog<F>>> {
+        self.eliminated_linear_log.as_ref()
     }
 
     /// Install a finalize pass's substitution map for witness
@@ -224,6 +285,7 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// op present — eliminated or not — with the substitution fixup
     /// applied only after the full replay.
     fn install_finalize_substitutions(&mut self, finalize_subs: SubstitutionMap<F>) {
+        self.assert_wires_not_compacted();
         let subs = match self.substitution_map.take() {
             Some(prev_subs) => {
                 constraints::r1cs_optimize::compose_substitution_maps(prev_subs, &finalize_subs)
@@ -241,7 +303,12 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// Includes O1 (linear elimination) plus DEDUCE: extracts linear
     /// constraints implied by quadratic constraints via Gaussian elimination
     /// on the monomial matrix. Matches circom `--O2`.
+    ///
+    /// # Panics
+    ///
+    /// If called after [`Self::optimize_r1cs_and_compact`].
     pub fn optimize_r1cs_o2(&mut self) -> R1CSOptimizeResult {
+        self.assert_wires_not_compacted();
         let (subs, stats) = self.cs.optimize_o2();
         self.install_finalize_substitutions(subs);
         stats
@@ -261,7 +328,12 @@ impl<F: FieldBackend> R1CSCompiler<F> {
     /// without Markowitz pivoting / fill-in management is not
     /// worthwhile in this conservative path. Skipping is safe; the
     /// cluster's quadratic constraints stay in the system unchanged.
+    ///
+    /// # Panics
+    ///
+    /// If called after [`Self::optimize_r1cs_and_compact`].
     pub fn optimize_r1cs_o2_sparse(&mut self) -> R1CSOptimizeResult {
+        self.assert_wires_not_compacted();
         let (subs, stats) = self.cs.optimize_o2_sparse();
         self.install_finalize_substitutions(subs);
         stats

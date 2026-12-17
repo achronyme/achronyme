@@ -29,6 +29,9 @@ pub enum R1CSError {
     },
     /// An error during IR evaluation (early validation).
     EvalError(String),
+    /// The supplied witness violates a constraint that linear elimination
+    /// removed from the reduced system.
+    WitnessVerification(String),
 }
 
 impl fmt::Display for R1CSError {
@@ -75,6 +78,9 @@ impl fmt::Display for R1CSError {
                 )
             }
             R1CSError::EvalError(msg) => write!(f, "evaluation error: {msg}"),
+            R1CSError::WitnessVerification(msg) => {
+                write!(f, "witness verification failed: {msg}")
+            }
         }
     }
 }

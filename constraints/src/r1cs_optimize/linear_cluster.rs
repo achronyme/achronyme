@@ -28,6 +28,7 @@ pub(super) mod parallel;
 mod picker;
 mod touch_profile;
 
+use super::eliminated_log::EliminatedLinearLog;
 use super::flatten::SubKeyFilter;
 use super::linear::deduplicate_constraints;
 use super::predicates::{
@@ -115,8 +116,19 @@ pub fn optimize_linear_clustered_drop_subs<F: FieldBackend>(
     constraints: &mut Vec<Constraint<F>>,
     num_pub_inputs: usize,
 ) -> R1CSOptimizeResult {
+    optimize_linear_clustered_drop_subs_logged(constraints, num_pub_inputs, None)
+}
+
+/// [`optimize_linear_clustered_drop_subs`] that also appends every round's
+/// solved equations to `log` before they are composed and dropped. The log
+/// is write-only here: survivors are bit-identical with or without it.
+pub(crate) fn optimize_linear_clustered_drop_subs_logged<F: FieldBackend>(
+    constraints: &mut Vec<Constraint<F>>,
+    num_pub_inputs: usize,
+    log: Option<&mut EliminatedLinearLog<F>>,
+) -> R1CSOptimizeResult {
     let (_, stats) =
-        optimize_linear_clustered_inner(constraints, num_pub_inputs, &HashSet::new(), true);
+        optimize_linear_clustered_inner(constraints, num_pub_inputs, &HashSet::new(), true, log);
     stats
 }
 
@@ -128,7 +140,7 @@ pub(super) fn optimize_linear_clustered_with_protected<F: FieldBackend>(
     num_pub_inputs: usize,
     extra_protected: &HashSet<usize>,
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
-    optimize_linear_clustered_inner(constraints, num_pub_inputs, extra_protected, false)
+    optimize_linear_clustered_inner(constraints, num_pub_inputs, extra_protected, false, None)
 }
 
 fn optimize_linear_clustered_inner<F: FieldBackend>(
@@ -136,6 +148,7 @@ fn optimize_linear_clustered_inner<F: FieldBackend>(
     num_pub_inputs: usize,
     extra_protected: &HashSet<usize>,
     drop_subs_early: bool,
+    mut log: Option<&mut EliminatedLinearLog<F>>,
 ) -> (SubstitutionMap<F>, R1CSOptimizeResult) {
     let constraints_before = constraints.len();
 
@@ -328,6 +341,12 @@ fn optimize_linear_clustered_inner<F: FieldBackend>(
         round_subs.reserve(total_round_subs);
         let mut unsolved_rows: Vec<(usize, ClusterInput<F>)> = Vec::new();
         for (cluster_idx, solved) in solved_clusters.into_iter().enumerate() {
+            // Record this cluster's raw solved equations before they are
+            // merged, composed into `all_subs` and dropped. Write-only:
+            // survivors are unaffected.
+            if let Some(log) = log.as_deref_mut() {
+                log.record_cluster(&solved.subs);
+            }
             solved.subs.insert_into(&mut round_subs);
             if total_round_subs == 0 {
                 if let Some(rows) = solved.unsolved_rows {

@@ -822,11 +822,19 @@ fn named_input_witness_constraints_survive_and_reject_forged_witness() {
     let mut forged = HashMap::new();
     forged.insert("out".to_string(), FieldElement::<Bn254Fr>::from_u64(99));
     forged.insert("x".to_string(), FieldElement::<Bn254Fr>::from_u64(99));
-    let w_bad = c2.fill_witness(&forged).expect("forged fill");
-    assert!(
-        c2.cs.verify(&w_bad).is_err(),
-        "forged public out=99 must be rejected"
-    );
+    // The forged witness must be rejected: either by the fill, which checks
+    // the eliminated `x == 42` against the supplied `x = 99` instead of
+    // overwriting it, or by `cs.verify` on the reduced system.
+    match c2.fill_witness(&forged) {
+        Ok(w_bad) => assert!(
+            c2.cs.verify(&w_bad).is_err(),
+            "forged public out=99 must be rejected"
+        ),
+        Err(error) => assert!(
+            matches!(error, crate::error::R1CSError::WitnessVerification(_)),
+            "forged witness must fail verification, got: {error}"
+        ),
+    }
 }
 
 #[test]

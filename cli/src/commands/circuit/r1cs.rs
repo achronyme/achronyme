@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use constraints::r1cs_optimize::verify_substitution_map;
 use constraints::PoseidonParamsProvider;
 use constraints::{write_r1cs_to_file, write_wtns_to_file};
 use ir::passes::dense::DenseVarSet;
@@ -138,101 +139,96 @@ pub(super) fn run_r1cs_pipeline<
             None
         };
 
-        let witness_vec = match program {
-            Some(program) => {
-                ir::eval::evaluate(program, input_map).map_err(|error| {
-                    anyhow::anyhow!("R1CS compilation error: evaluation error: {error}")
-                })?;
-                let mut witness_vec = compiler
-                    .fill_witness(input_map)
-                    .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
-                if let Some(subs) = &compiler.substitution_map {
-                    for (var_idx, lc) in subs {
-                        witness_vec[*var_idx] = lc
-                            .evaluate(&witness_vec)
-                            .map_err(|e| anyhow::anyhow!("witness fixup failed: {e}"))?;
+        let witness_vec =
+            match program {
+                Some(program) => {
+                    ir::eval::evaluate(program, input_map).map_err(|error| {
+                        anyhow::anyhow!("R1CS compilation error: evaluation error: {error}")
+                    })?;
+                    // `ir::eval::evaluate` is lenient on some instructions, so it
+                    // is not a substitute for checking the eliminated linear
+                    // equations: take the map so the fill keeps every wire at its
+                    // honest value, then verify (never overwrite) each one.
+                    let subs = compiler.substitution_map.take();
+                    let witness_vec = compiler
+                        .fill_witness(input_map)
+                        .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?;
+                    if let Some(ref subs) = subs {
+                        verify_substitution_map(subs, &witness_vec)
+                            .map_err(|e| anyhow::anyhow!("witness verification failed: {e}"))?;
                     }
-                }
-                if let Err(e) = compiler.cs.verify(&witness_vec) {
-                    return Err(anyhow::anyhow!(
-                        "{}",
-                        crate::commands::r1cs_proof::witness_verification_failure(
-                            &compiler.cs,
-                            &e,
-                            no_optimize,
-                        )
-                    ));
-                }
-                witness_vec
-            }
-            None => {
-                // Temporarily take `substitution_map` so `fill_witness_*` leaves
-                // every wire at its honest seeded/replayed value instead of
-                // overwriting user-supplied witnesses on eliminated linear
-                // constraints. Verify every eliminated linear equation before
-                // `cs.verify`; on any failure, lazily re-evaluate the
-                // materialized IR so the user sees the exact `EvalError` /
-                // custom `assert_eq(..., "msg")` message.
-                let subs = compiler.substitution_map.take();
-                let filled = match slot_catalog.as_deref() {
-                    Some(catalog) => compiler.fill_witness_slotted_and_compacted(
-                        full_num_vars,
-                        None,
-                        true,
-                        |name| input_map.get(name).copied(),
-                        |slot| input_map.get(&catalog.format_name(slot)).copied(),
-                        || {},
-                    ),
-                    None => compiler.fill_witness_seeded_and_compacted(
-                        full_num_vars,
-                        None,
-                        true,
-                        |name| input_map.get(name).copied(),
-                        || {},
-                    ),
-                };
-                let witness_vec = match filled {
-                    Ok(witness_vec) => witness_vec,
-                    Err(fill_error) => {
-                        return Err(
-                            diagnose_witness_failure(prove_ir, input_map).unwrap_or_else(|| {
-                                anyhow::anyhow!("R1CS compilation error: {fill_error}")
-                            }),
-                        );
+                    if let Err(e) = compiler.cs.verify(&witness_vec) {
+                        return Err(anyhow::anyhow!(
+                            "{}",
+                            crate::commands::r1cs_proof::witness_verification_failure(
+                                &compiler.cs,
+                                &e,
+                                no_optimize,
+                            )
+                        ));
                     }
-                };
-                if let Some(ref subs) = subs {
-                    for (&var_idx, lc) in subs {
-                        let expected = lc
-                            .evaluate(&witness_vec)
-                            .map_err(|e| anyhow::anyhow!("witness fixup failed: {e}"))?;
-                        if witness_vec[var_idx] != expected {
+                    witness_vec
+                }
+                None => {
+                    // Temporarily take `substitution_map` so `fill_witness_*` leaves
+                    // every wire at its honest seeded/replayed value instead of
+                    // overwriting user-supplied witnesses on eliminated linear
+                    // constraints. Verify every eliminated linear equation before
+                    // `cs.verify`; on any failure, lazily re-evaluate the
+                    // materialized IR so the user sees the exact `EvalError` /
+                    // custom `assert_eq(..., "msg")` message.
+                    let subs = compiler.substitution_map.take();
+                    let filled = match slot_catalog.as_deref() {
+                        Some(catalog) => compiler.fill_witness_slotted_and_compacted(
+                            full_num_vars,
+                            None,
+                            true,
+                            |name| input_map.get(name).copied(),
+                            |slot| input_map.get(&catalog.format_name(slot)).copied(),
+                            || {},
+                        ),
+                        None => compiler.fill_witness_seeded_and_compacted(
+                            full_num_vars,
+                            None,
+                            true,
+                            |name| input_map.get(name).copied(),
+                            || {},
+                        ),
+                    };
+                    let witness_vec = match filled {
+                        Ok(witness_vec) => witness_vec,
+                        Err(fill_error) => {
                             return Err(diagnose_witness_failure(prove_ir, input_map)
                                 .unwrap_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "witness verification failed: eliminated linear constraint on wire {var_idx} violated"
-                                    )
+                                    anyhow::anyhow!("R1CS compilation error: {fill_error}")
+                                }));
+                        }
+                    };
+                    if let Some(ref subs) = subs {
+                        if let Err(e) = verify_substitution_map(subs, &witness_vec) {
+                            return Err(diagnose_witness_failure(prove_ir, input_map)
+                                .unwrap_or_else(|| {
+                                    anyhow::anyhow!("witness verification failed: {e}")
                                 }));
                         }
                     }
-                }
-                if let Err(e) = compiler.cs.verify(&witness_vec) {
-                    return Err(
-                        diagnose_witness_failure(prove_ir, input_map).unwrap_or_else(|| {
-                            anyhow::anyhow!(
-                                "{}",
-                                crate::commands::r1cs_proof::witness_verification_failure(
-                                    &compiler.cs,
-                                    &e,
-                                    no_optimize,
+                    if let Err(e) = compiler.cs.verify(&witness_vec) {
+                        return Err(
+                            diagnose_witness_failure(prove_ir, input_map).unwrap_or_else(|| {
+                                anyhow::anyhow!(
+                                    "{}",
+                                    crate::commands::r1cs_proof::witness_verification_failure(
+                                        &compiler.cs,
+                                        &e,
+                                        no_optimize,
+                                    )
                                 )
-                            )
-                        }),
-                    );
+                            }),
+                        );
+                    }
+                    witness_vec
                 }
-                witness_vec
-            }
-        };
+            };
 
         let r1cs_bytes = write_r1cs_to_file(&compiler.cs, prime_id, Path::new(r1cs_path))
             .with_context(|| format!("cannot write {r1cs_path}"))?

@@ -58,7 +58,8 @@ where
     }
     compiler.prime_id = prime_id;
     compiler.set_proven_boolean_dense(proven);
-    // The explicit `cs.verify` below validates the witness, so the costly
+    // The witness fill checks every eliminated linear equation and the
+    // explicit `cs.verify` below validates the reduced system, so the costly
     // up-front IR evaluation inside the witness fill is redundant.
     compiler.set_skip_eval_validation(true);
 
@@ -109,7 +110,10 @@ where
         full_num_vars = compiler.cs.num_variables();
         // Run O1 and compact referenced wires in place, dropping the
         // eliminated-wire `substitution_map` BEFORE the flattening apply pass
-        // expands surviving constraints (~350–450 MiB peak RSS cut).
+        // expands surviving constraints (~350–450 MiB peak RSS cut). The
+        // eliminated equations themselves are kept in the compiler's compact,
+        // disk-spilling `EliminatedLinearLog`, which the witness fill below
+        // (and the reusable `WitnessGenerator`) checks before compaction.
         let (gather, r1cs_stats) = compiler.optimize_r1cs_and_compact();
         wire_gather = Some(gather);
         if release_optimized_program {
@@ -178,7 +182,7 @@ where
                             }
                         },
                     )
-                    .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+                    .map_err(fill_error)?
             }
             HintOutput::Slotted(env) => {
                 let env_slot = std::cell::RefCell::new(Some(env));
@@ -197,7 +201,7 @@ where
                             }
                         },
                     )
-                    .map_err(|e| anyhow::anyhow!("R1CS compilation error: {e}"))?
+                    .map_err(fill_error)?
             }
         };
         if stage_prof {
@@ -380,6 +384,16 @@ where
         generator.map(|generator| ReusableProver::new(cs, prime_id, generator, prepared_key)),
         final_constraints,
     ))
+}
+
+/// A witness that violates an eliminated linear constraint is a verification
+/// failure, reported like a `cs.verify` rejection; anything else from the
+/// fill is a compilation/evaluation error.
+fn fill_error(e: zkc::error::R1CSError) -> anyhow::Error {
+    match e {
+        zkc::error::R1CSError::WitnessVerification(_) => anyhow::anyhow!("{e}"),
+        other => anyhow::anyhow!("R1CS compilation error: {other}"),
+    }
 }
 
 fn stage_mem_str() -> String {
