@@ -54,6 +54,7 @@
 
 mod deduce;
 mod deduce_sparse;
+mod eliminated_log;
 mod flatten;
 mod incremental;
 mod linear;
@@ -72,9 +73,11 @@ pub use deduce_sparse::optimize_o2_sparse;
 // implementation is preserved as a private helper
 // (`linear::optimize_linear_with_protected`) and called as the
 // per-cluster fallback for clusters above CLUSTER_FALLBACK_THRESHOLD.
+pub use eliminated_log::{verify_substitution_map, EliminatedLinearError, EliminatedLinearLog};
 pub use incremental::IncrementalCollapse;
 pub use linear_cluster::optimize_linear_clustered as optimize_linear;
 pub use linear_cluster::optimize_linear_clustered_drop_subs as optimize_linear_drop_subs;
+pub(crate) use linear_cluster::optimize_linear_clustered_drop_subs_logged as optimize_linear_drop_subs_logged;
 pub(crate) use pool_opt::optimize_linear_pool_drop_subs;
 pub use substitution::compose_substitution_maps;
 pub use types::{R1CSOptimizeResult, SubstitutionMap};

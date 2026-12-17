@@ -18,6 +18,9 @@ pub enum WitnessError {
         primary_output: usize,
         reason: String,
     },
+    /// The inputs violate a constraint that linear elimination removed from
+    /// the reduced system.
+    EliminatedLinear(constraints::r1cs_optimize::EliminatedLinearError),
 }
 
 impl fmt::Display for WitnessError {
@@ -39,6 +42,7 @@ impl fmt::Display for WitnessError {
                 f,
                 "Artik witness call failed at wire {primary_output}: {reason}"
             ),
+            WitnessError::EliminatedLinear(e) => write!(f, "witness verification failed: {e}"),
         }
     }
 }

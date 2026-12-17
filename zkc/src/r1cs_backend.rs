@@ -122,6 +122,19 @@ pub struct R1CSCompiler<F: FieldBackend = Bn254Fr> {
     /// Set by `optimize_r1cs()`. Used by witness generation to compute
     /// values for substituted-away wires.
     pub substitution_map: Option<SubstitutionMap<F>>,
+    /// Every linear equation eliminated by `optimize_r1cs_and_compact()`
+    /// (plus those of any `substitution_map` an earlier pass had stored),
+    /// which drops `substitution_map` to cap peak RSS. The witness fill
+    /// checks it against the full-width witness before wire compaction, so a
+    /// witness violating an eliminated constraint is rejected rather than
+    /// silently projected away. Shared with `WitnessGenerator`.
+    pub(crate) eliminated_linear_log:
+        Option<std::sync::Arc<constraints::r1cs_optimize::EliminatedLinearLog<F>>>,
+    /// Set once `optimize_r1cs_and_compact()` has renumbered the wires. From
+    /// then on `witness_ops` and `eliminated_linear_log` (full-width wire
+    /// ids) and `cs` (compacted ids) live in different index spaces, so no
+    /// further R1CS optimization pass may run on this compiler.
+    wires_compacted: bool,
     /// Lookup cache: SSA variable → its `LinearCombination`. Populated as the
     /// compiler walks the IR instruction stream. Reset at the start of
     /// every `compile_ir` call.

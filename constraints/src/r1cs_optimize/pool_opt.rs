@@ -20,6 +20,7 @@ use rustc_hash::FxHashMap;
 
 use crate::r1cs::{Constraint, ConstraintPool};
 
+use super::eliminated_log::EliminatedLinearLog;
 use super::flatten::{canonicalize_against_pool_dropping_subs, SubKeyFilter};
 use super::linear::{constraint_hash64, constraints_canon_eq, deduplicate_constraints};
 use super::linear_cluster::parallel::{solve_clusters_ordered, ClusterInput};
@@ -38,12 +39,15 @@ const CHUNK: usize = 1024;
 /// Run O1 cluster elimination directly on split `(nonlinear, linear)` pools,
 /// dropping `all_subs` early before flattening and deduplicating in-pool.
 ///
+/// When `log` is given, every round's solved equations are appended to it.
+///
 /// On return, `linear` is empty and `nonlinear` contains the exact post-O1
 /// deduplicated, non-trivial survivors ready for `compact_referenced_in_place`.
 pub(crate) fn optimize_linear_pool_drop_subs<F: FieldBackend>(
     nonlinear: &mut ConstraintPool<F>,
     linear: &mut ConstraintPool<F>,
     num_pub_inputs: usize,
+    mut log: Option<&mut EliminatedLinearLog<F>>,
 ) -> R1CSOptimizeResult {
     let constraints_before = nonlinear.len() + linear.len();
     let extra_protected = HashSet::new();
@@ -111,6 +115,12 @@ pub(crate) fn optimize_linear_pool_drop_subs<F: FieldBackend>(
         round_subs.reserve(total_round_subs);
         let mut unsolved_rows: Vec<(usize, ClusterInput<F>)> = Vec::new();
         for (cluster_idx, solved) in solved_clusters.into_iter().enumerate() {
+            // Record this cluster's raw solved equations before they are
+            // merged, composed into `all_subs` and dropped. Write-only:
+            // survivors are unaffected.
+            if let Some(log) = log.as_deref_mut() {
+                log.record_cluster(&solved.subs);
+            }
             solved.subs.insert_into(&mut round_subs);
             if total_round_subs == 0 {
                 if let Some(rows) = solved.unsolved_rows {
