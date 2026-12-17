@@ -77,7 +77,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 span: to_span(span),
             }),
             Stmt::Return { span, .. } => Err(ProveIrError::UnsupportedOperation {
-                description: "return is not supported at the top level of a circuit".into(),
+                description: "return is not supported here: it is only allowed as a direct \
+                              statement of a function body (not at the top level of a \
+                              circuit or inside a `for` loop)"
+                    .into(),
                 span: to_span(span),
             }),
             Stmt::Import { path, alias, span } => self.compile_import(path, alias, span),

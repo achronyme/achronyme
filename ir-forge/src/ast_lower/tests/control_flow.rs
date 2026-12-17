@@ -228,3 +228,180 @@ fn for_with_accumulator_circuit() {
         .iter()
         .any(|n| matches!(n, CircuitNode::AssertEq { .. })));
 }
+
+// ----------------------------------------------------------------------------
+// Trailing expressions of a `for` body are statements, not a discarded value
+// ----------------------------------------------------------------------------
+
+/// `true` when `node` is an expression statement whose expression
+/// mentions `needle` in its debug form.
+fn is_expr_stmt_with(node: &CircuitNode, needle: &str) -> bool {
+    matches!(node, CircuitNode::Expr { expr, .. } if format!("{expr:?}").contains(needle))
+}
+
+fn for_bodies(ir: &ProveIR) -> Vec<&Vec<CircuitNode>> {
+    ir.body
+        .iter()
+        .filter_map(|n| match n {
+            CircuitNode::For { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rolled_for_keeps_trailing_range_check() {
+    let ir = compile_circuit("witness arr[3]\nfor i in 0..3 { range_check(arr[i], 4) }").unwrap();
+    let bodies = for_bodies(&ir);
+    assert_eq!(bodies.len(), 1, "loop should stay rolled: {:#?}", ir.body);
+    assert!(
+        bodies[0].iter().any(|n| is_expr_stmt_with(n, "RangeCheck")),
+        "trailing range_check dropped from the loop body: {:#?}",
+        bodies[0]
+    );
+}
+
+#[test]
+fn rolled_for_over_array_keeps_trailing_range_check() {
+    let ir = compile_circuit("witness arr[3]\nfor x in arr { range_check(x, 4) }").unwrap();
+    let bodies = for_bodies(&ir);
+    assert_eq!(bodies.len(), 1, "loop should stay rolled: {:#?}", ir.body);
+    assert!(bodies[0].iter().any(|n| is_expr_stmt_with(n, "RangeCheck")));
+}
+
+#[test]
+fn eager_unrolled_for_keeps_trailing_range_check_per_iteration() {
+    for source in [
+        "public out\nwitness arr[3]\nmut acc = 0\n\
+         for i in 0..3 { acc = acc + arr[i]\n range_check(arr[i], 4) }\nassert_eq(acc, out)",
+        "public out\nwitness arr[3]\nmut acc = 0\n\
+         for x in arr { acc = acc + x\n range_check(x, 4) }\nassert_eq(acc, out)",
+    ] {
+        let ir = compile_circuit(source).unwrap();
+        assert!(for_bodies(&ir).is_empty(), "carry loop should unroll");
+        let checks = ir
+            .body
+            .iter()
+            .filter(|n| is_expr_stmt_with(n, "RangeCheck"))
+            .count();
+        assert_eq!(checks, 3, "one range_check per iteration: {:#?}", ir.body);
+    }
+}
+
+#[test]
+fn rolled_for_keeps_trailing_constraint_carrying_expressions() {
+    for (trailing, needle) in [
+        ("1 / arr[i]", "Div"),
+        ("!arr[i]", "Not"),
+        ("arr[i] && arr[0]", "And"),
+        ("arr[i] || arr[0]", "Or"),
+        ("int_div(arr[i], 3, 8)", "IntDiv"),
+        ("int_mod(arr[i], 3, 8)", "IntMod"),
+        ("mux(arr[i], 1, 2)", "Mux"),
+        ("{ let v = arr[i]\n range_check(v, 4) }", "RangeCheck"),
+        ("if arr[0] { range_check(arr[i], 4) }", "RangeCheck"),
+    ] {
+        let source = format!("witness arr[3]\nfor i in 0..3 {{ {trailing} }}");
+        let ir = compile_circuit(&source).unwrap_or_else(|e| panic!("`{trailing}`: {e:?}"));
+        let bodies = for_bodies(&ir);
+        assert_eq!(bodies.len(), 1, "`{trailing}`: loop should stay rolled");
+        assert!(
+            bodies[0].iter().any(|n| is_expr_stmt_with(n, needle)),
+            "`{trailing}` dropped from the loop body: {:#?}",
+            bodies[0]
+        );
+    }
+}
+
+#[test]
+fn rolled_for_keeps_trailing_helper_call_and_merkle_verify() {
+    let ir = compile_circuit(
+        "witness arr[3]\nfn check(v) { range_check(v, 4) }\nfor i in 0..3 { check(arr[i]) }",
+    )
+    .unwrap();
+    let bodies = for_bodies(&ir);
+    assert!(bodies[0].iter().any(|n| is_expr_stmt_with(n, "RangeCheck")));
+
+    let ir = compile_circuit(
+        "public root\nwitness leaf\nwitness path[2]\nwitness dirs[2]\n\
+         for i in 0..2 { merkle_verify(root, leaf, path, dirs) }",
+    )
+    .unwrap();
+    let bodies = for_bodies(&ir);
+    assert!(
+        bodies[0]
+            .iter()
+            .any(|n| is_expr_stmt_with(n, "MerkleVerify")),
+        "trailing merkle_verify dropped: {:#?}",
+        bodies[0]
+    );
+}
+
+#[test]
+fn for_trailing_assert_still_emits_a_single_assert_node() {
+    let ir = compile_circuit("witness arr[3]\nfor i in 0..3 { assert_eq(arr[i], i) }").unwrap();
+    let bodies = for_bodies(&ir);
+    assert_eq!(bodies[0].len(), 1, "body: {:#?}", bodies[0]);
+    assert!(matches!(bodies[0][0], CircuitNode::AssertEq { .. }));
+}
+
+#[test]
+fn for_body_locals_do_not_escape_the_loop() {
+    // Rolled, eager-unrolled over a range, eager-unrolled over an array.
+    for source in [
+        "witness arr[3]\nfor i in 0..3 { let tmp = arr[i]\n range_check(tmp, 4) }\n\
+         assert_eq(tmp, 0)",
+        "witness arr[3]\nmut acc = 0\n\
+         for i in 0..3 { let tmp = arr[i]\n acc = acc + tmp\n range_check(tmp, 4) }\n\
+         assert_eq(tmp, 0)",
+        "witness arr[3]\nmut acc = 0\n\
+         for x in arr { let tmp = x\n acc = acc + tmp\n range_check(tmp, 4) }\n\
+         assert_eq(tmp, 0)",
+    ] {
+        let err = compile_circuit(source).unwrap_err();
+        assert!(
+            matches!(err, ProveIrError::UndeclaredVariable { .. }),
+            "body-local `tmp` leaked out of the loop: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn for_body_locals_are_fresh_each_iteration() {
+    // `tmp` is declared once per iteration; a leaked binding from the
+    // previous iteration would make the second declaration a duplicate
+    // or let the outer `tmp` be overwritten.
+    let ir = compile_circuit(
+        "public out\nwitness arr[3]\nlet tmp = 5\nmut acc = 0\n\
+         for i in 0..3 { let tmp = arr[i]\n acc = acc + tmp\n range_check(tmp, 4) }\n\
+         assert_eq(acc + tmp, out)",
+    )
+    .unwrap();
+    assert!(for_bodies(&ir).is_empty());
+    assert_eq!(
+        ir.body
+            .iter()
+            .filter(|n| is_expr_stmt_with(n, "RangeCheck"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn return_inside_for_is_an_error() {
+    for source in [
+        "witness arr[3]\nfor i in 0..3 { return arr[i] }",
+        "witness arr[3]\nfor i in 0..3 { let v = arr[i]\n return v }",
+        "witness arr[3]\nmut acc = 0\nfor i in 0..3 { acc = acc + arr[i]\n return acc }",
+        "witness arr[3]\nmut acc = 0\nfor x in arr { acc = acc + x\n return acc }",
+        "witness arr[3]\nfn f(a) { for i in 0..3 { return a }\n a }\nassert_eq(f(arr[0]), arr[0])",
+    ] {
+        match compile_circuit(source).unwrap_err() {
+            ProveIrError::UnsupportedOperation { description, .. } => assert!(
+                description.contains("return is not supported"),
+                "unexpected diagnostic: {description}"
+            ),
+            other => panic!("expected UnsupportedOperation, got {other:?}"),
+        }
+    }
+}
