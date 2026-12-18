@@ -22,6 +22,7 @@ pub mod circom_interop;
 pub mod error;
 pub mod extended;
 pub mod extended_program;
+pub mod flat_names;
 pub mod instantiate;
 pub mod module_loader;
 pub mod resolver_adapter;

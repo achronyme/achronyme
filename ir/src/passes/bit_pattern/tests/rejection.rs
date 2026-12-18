@@ -244,3 +244,87 @@ fn non_contiguous_bits_rejected() {
         "non-contiguous bits should be rejected"
     );
 }
+
+/// A 200,000-step `acc += x` accumulator is a left-deep `Add` chain.
+/// The walk used to recurse once per link and overflow the stack
+/// (process abort) before it ever reached the non-boolean leaf; it now
+/// gives up after a bounded number of nodes.
+#[test]
+fn long_non_bit_accumulator_chain_is_rejected_without_recursion() {
+    let mut p: IrProgram = IrProgram::new();
+    let x = p.fresh_var();
+    p.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: Visibility::Witness,
+    });
+    let out = p.fresh_var();
+    p.push(Instruction::Input {
+        result: out,
+        name: "out".into(),
+        visibility: Visibility::Public,
+    });
+    let mut acc = x;
+    for _ in 0..200_000 {
+        let next = p.fresh_var();
+        p.push(Instruction::Add {
+            result: next,
+            lhs: acc,
+            rhs: x,
+        });
+        acc = next;
+    }
+    let assert_r = p.fresh_var();
+    p.push(Instruction::AssertEq {
+        result: assert_r,
+        lhs: acc,
+        rhs: out,
+        message: None,
+    });
+
+    let booleans = DenseVarSet::new();
+    let result = detect_bit_patterns(&p, &booleans);
+    assert!(result.bounds.is_empty());
+}
+
+/// Same chain, but over a *boolean* leaf: every link contributes bit 0,
+/// so the sum is not a bit pattern either (duplicate position). The
+/// term cap must reject it without collecting 200,000 terms.
+#[test]
+fn long_boolean_accumulator_chain_is_rejected() {
+    let mut p: IrProgram = IrProgram::new();
+    let x = p.fresh_var();
+    p.push(Instruction::Input {
+        result: x,
+        name: "x".into(),
+        visibility: Visibility::Witness,
+    });
+    let out = p.fresh_var();
+    p.push(Instruction::Input {
+        result: out,
+        name: "out".into(),
+        visibility: Visibility::Public,
+    });
+    let mut acc = x;
+    for _ in 0..200_000 {
+        let next = p.fresh_var();
+        p.push(Instruction::Add {
+            result: next,
+            lhs: acc,
+            rhs: x,
+        });
+        acc = next;
+    }
+    let assert_r = p.fresh_var();
+    p.push(Instruction::AssertEq {
+        result: assert_r,
+        lhs: acc,
+        rhs: out,
+        message: None,
+    });
+
+    let mut booleans = DenseVarSet::new();
+    booleans.insert(x);
+    let result = detect_bit_patterns(&p, &booleans);
+    assert!(result.bounds.is_empty());
+}

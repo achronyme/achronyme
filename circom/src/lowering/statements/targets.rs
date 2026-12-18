@@ -319,7 +319,8 @@ pub(super) fn extract_target_name(expr: &Expr) -> Option<String> {
 /// For `arr[i][j]` with strides [s0]: linear = i * s0 + j
 /// For `arr[i][j][k]` with strides [s0, s1]: linear = i * s0 + j * s1 + k
 ///
-/// Falls back to stride=1 if no stride info is available.
+/// Errors when a multi-dimensional access has no stride info: a missing
+/// stride is never treated as 1.
 pub(super) fn linearize_multi_index(
     array_name: &str,
     indices: &[Expr],
@@ -328,6 +329,23 @@ pub(super) fn linearize_multi_index(
 ) -> Result<CircuitExpr, LoweringError> {
     let strides = env.strides.get(array_name);
     let n = indices.len();
+    // Same rule as `lower_multi_index`: no strides, no linearisation.
+    if n > 1 && strides.is_none_or(|s| s.len() < n - 1) {
+        return Err(
+            crate::lowering::expressions::indexing::missing_strides_error(
+                array_name,
+                n,
+                indices[0].span(),
+            ),
+        );
+    }
+    let stride_at = |dim: usize| -> usize {
+        if dim < n - 1 {
+            strides.map_or(1, |s| s[dim])
+        } else {
+            1
+        }
+    };
 
     // Try full constant evaluation first — return a constant index value.
     // Note: we return Const(linear), NOT Var(element_name), because this
@@ -335,27 +353,25 @@ pub(super) fn linearize_multi_index(
     // must be a constant, not a variable reference to the element itself.
     let const_indices: Option<Vec<u64>> = indices.iter().map(const_eval_u64).collect();
     if let Some(vals) = const_indices {
-        let mut linear: usize = 0;
-        for (dim, &val) in vals.iter().enumerate() {
-            let stride = if dim < n - 1 {
-                strides.and_then(|s| s.get(dim)).copied().unwrap_or(1)
-            } else {
-                1
-            };
-            linear += val as usize * stride;
-        }
-        return Ok(CircuitExpr::Const(FieldConst::from_u64(linear as u64)));
+        let linear = vals.iter().enumerate().try_fold(0u64, |acc, (dim, &val)| {
+            acc.checked_add(val.checked_mul(u64::try_from(stride_at(dim)).ok()?)?)
+        });
+        let Some(linear) = linear else {
+            return Err(
+                crate::lowering::expressions::indexing::index_overflow_error(
+                    array_name,
+                    indices[0].span(),
+                ),
+            );
+        };
+        return Ok(CircuitExpr::Const(FieldConst::from_u64(linear)));
     }
 
     // Build symbolic linearized expression
     let mut result: Option<CircuitExpr> = None;
     for (dim, idx_expr) in indices.iter().enumerate() {
         let lowered = lower_expr(idx_expr, env, ctx)?;
-        let stride = if dim < n - 1 {
-            strides.and_then(|s| s.get(dim)).copied().unwrap_or(1)
-        } else {
-            1
-        };
+        let stride = stride_at(dim);
 
         let term = if stride == 1 {
             lowered

@@ -14,7 +14,6 @@ use crate::witness::{compute_witness_hints_with_captures, WitnessError};
 
 use super::error::{check_param_count, find_template, LibraryError};
 use super::instantiate::{iter_multi_index, resolve_output_dims};
-use super::metadata::resolve_entry;
 use super::types::CircomLibrary;
 
 /// Reason a VM-mode witness evaluation was rejected.
@@ -127,8 +126,12 @@ pub fn evaluate_template_witness<F: FieldBackend>(
         .zip(template_args.iter())
         .map(|(name, &v)| (name.clone(), FieldConst::from_u64(v)))
         .collect();
-    let lowered = lower_template_with_captures(template, &fc_captures, &[], &library.program)
-        .map_err(|e| WitnessEvalError::Lowering(e.to_string()))?;
+    // Lower under `F`'s prime: the template's compile-time `var`
+    // arithmetic must be folded in the field the witness lives in.
+    let lowered = crate::lowering::const_fold::with_active_prime(F::PRIME_ID, || {
+        lower_template_with_captures(template, &fc_captures, &[], &library.program)
+    })
+    .map_err(|e| WitnessEvalError::Lowering(e.to_string()))?;
 
     // 3. Run the witness hint pass.
     let u64_captures: HashMap<String, u64> = template
@@ -150,7 +153,9 @@ pub fn evaluate_template_witness<F: FieldBackend>(
     let cached = library
         .template(template_name)
         .expect("find_template succeeded, cached entry must exist");
-    let entry = resolve_entry(cached, &known_params);
+    // Dimension expressions are Circom `var` arithmetic: fold them in
+    // `F`, the field the template was lowered in just above.
+    let entry = super::metadata::resolve_entry_in_field(cached, &known_params, F::PRIME_ID);
 
     let mut outputs = HashMap::new();
     for out in &entry.outputs {

@@ -32,6 +32,103 @@ fn audit_duplicate_witness_witness() {
     );
 }
 
+// C-A3: an array input `a[n]` is flattened to `a_0 .. a_{n-1}`; a
+// separately declared input spelled like one of those elements would
+// share its name and leave one of the two inputs unconstrained.
+fn assert_input_collision(source: &str, name: &str, array: &str, index: usize) {
+    use crate::flat_names::FlatNameCollision;
+    let err = compile_circuit(source).unwrap_err();
+    match &err {
+        ProveIrError::InputNameCollision {
+            collision:
+                FlatNameCollision::ElementAlias {
+                    name: n,
+                    array: a,
+                    index: i,
+                    ..
+                },
+            ..
+        } => {
+            assert_eq!(
+                (n.as_str(), a.as_str(), *i),
+                (name, array, index),
+                "{source}"
+            );
+        }
+        other => panic!("{source}: expected InputNameCollision, got {other:?}"),
+    }
+    let message = err.to_string();
+    assert!(
+        message.contains(name) && message.contains(&format!("{array}[{index}]")),
+        "unhelpful message: {message}"
+    );
+}
+
+#[test]
+fn audit_scalar_input_aliasing_array_element_is_rejected() {
+    // Array first, scalar second — the audit reproducer `a1.ach`:
+    // circuit a1(out: Public, vals: Witness Field[2], vals_0: Witness)
+    assert_input_collision(
+        "public out\nwitness vals[2]\nwitness vals_0\n\
+         assert_eq(vals[0] * vals_0 + vals[1], out)",
+        "vals_0",
+        "vals",
+        0,
+    );
+    assert_input_collision("witness vals[2]\nwitness vals_1", "vals_1", "vals", 1);
+    // Across visibilities.
+    assert_input_collision("public vals[2]\nwitness vals_1", "vals_1", "vals", 1);
+    assert_input_collision("witness vals[2]\npublic vals_0", "vals_0", "vals", 0);
+}
+
+#[test]
+fn audit_array_input_covering_an_earlier_scalar_is_rejected() {
+    // Scalar first, array second.
+    assert_input_collision("witness vals_0\nwitness vals[2]", "vals_0", "vals", 0);
+    assert_input_collision("public vals_1\nwitness vals[2]", "vals_1", "vals", 1);
+    assert_input_collision("witness a_7\npublic a[8]", "a_7", "a", 7);
+}
+
+#[test]
+fn audit_array_input_named_like_another_arrays_element_is_rejected() {
+    // `a_1[..]` binds an array under the name of `a[1]`.
+    assert_input_collision("witness a[2]\nwitness a_1[3]", "a_1", "a", 1);
+    assert_input_collision("witness a_1[3]\nwitness a[2]", "a_1", "a", 1);
+}
+
+#[test]
+fn audit_input_names_that_only_look_like_elements_are_accepted() {
+    // No array `foo`: `foo_0` is an ordinary name.
+    compile_circuit("public foo_0\nwitness foo_1\nassert_eq(foo_0, foo_1)").unwrap();
+    // Index outside the array's range.
+    compile_circuit("witness vals[2]\nwitness vals_2\nassert_eq(vals[0] + vals[1], vals_2)")
+        .unwrap();
+    compile_circuit("witness vals_2\nwitness vals[2]\nassert_eq(vals[0] + vals[1], vals_2)")
+        .unwrap();
+    // Not the canonical spelling of an index.
+    compile_circuit("witness vals[2]\nwitness vals_01\nwitness vals_x\nwitness vals_").unwrap();
+    // A different base.
+    compile_circuit("witness vals[2]\nwitness val_0\nwitness valss_1").unwrap();
+    // Array base named like an out-of-range element of another array.
+    compile_circuit("witness a[2]\nwitness a_2[3]").unwrap();
+}
+
+#[test]
+fn audit_duplicate_array_inputs_are_rejected() {
+    for source in [
+        "witness a[2]\nwitness a[2]",
+        "public a[2]\nwitness a[3]",
+        "witness a\nwitness a[2]",
+        "witness a[2]\npublic a",
+    ] {
+        let err = compile_circuit(source).unwrap_err();
+        assert!(
+            matches!(err, ProveIrError::DuplicateInput { ref name, .. } if name == "a"),
+            "{source}: expected DuplicateInput, got {err:?}"
+        );
+    }
+}
+
 // G2: assert_eq/assert as sub-expressions must emit constraint
 #[test]
 fn audit_assert_eq_in_let_emits_constraint() {

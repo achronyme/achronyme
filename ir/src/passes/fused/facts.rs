@@ -22,6 +22,7 @@ use crate::passes::dense::DenseVarSet;
 use crate::types::SsaVar;
 
 use super::scan::{Scan, NO_EVENT};
+use crate::passes::bit_pattern::weighted_sum_visit_cap;
 
 /// Outputs of the fused analyses.
 pub(super) struct Facts {
@@ -107,43 +108,74 @@ impl<'a, F: FieldBackend> Resolver<'a, F> {
         lhs == expected_base && self.scan.post_fold_one.contains(SsaVar(rhs))
     }
 
-    /// Allocation-free recursive walk mirroring `bit_pattern::sum::decompose_sum`
-    /// and `try_extract_weighted_sum`. Records seen bit positions in a stack
+    /// Iterative walk mirroring `bit_pattern::sum::decompose_sum` and
+    /// `try_extract_weighted_sum`. Records seen bit positions in a stack
     /// `[u64; 4]` bitset (positions `< 256`, falling back to `seen_high` only if a
     /// position `>= 256` ever appears) and aborts immediately on duplicate or
     /// non-bit-sum subexpressions.
+    ///
+    /// Uses an explicit work stack (`rhs` pushed before `lhs`, preserving
+    /// the left-to-right order of the recursive formulation) and the same
+    /// [`weighted_sum_visit_cap`] as the reference, so a long accumulator
+    /// chain that is not a bit sum is abandoned after a bounded number of
+    /// nodes instead of being walked to the bottom of its left spine.
     fn collect_weighted_sum(
         &self,
         var: u64,
         booleans: &DenseVarSet,
         acc: &mut WeightedSumAcc,
     ) -> bool {
-        match self.def_view(var) {
-            DefView::Absent => booleans.contains(SsaVar(var)) && acc.record(0),
-            DefView::Add(lhs, rhs) => {
-                self.collect_weighted_sum(lhs, booleans, acc)
-                    && self.collect_weighted_sum(rhs, booleans, acc)
+        let visit_cap = weighted_sum_visit_cap::<F>();
+        let mut stack: Vec<u64> = vec![var];
+        let mut visited = 0usize;
+        while let Some(var) = stack.pop() {
+            visited += 1;
+            if visited > visit_cap {
+                return false;
             }
-            DefView::Mul(lhs, rhs) => {
-                if booleans.contains(SsaVar(lhs)) {
-                    if let Some(val) = self.const_of(rhs) {
-                        if let Some(exp) = is_power_of_two(&val) {
-                            return acc.record(exp);
-                        }
-                    }
+            let ok = match self.def_view(var) {
+                DefView::Absent => booleans.contains(SsaVar(var)) && acc.record(0),
+                DefView::Add(lhs, rhs) => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                    true
                 }
-                if booleans.contains(SsaVar(rhs)) {
-                    if let Some(val) = self.const_of(lhs) {
-                        if let Some(exp) = is_power_of_two(&val) {
-                            return acc.record(exp);
-                        }
-                    }
+                DefView::Mul(lhs, rhs) => self.record_mul_bit_term(lhs, rhs, booleans, acc),
+                DefView::Const(value) => value.is_zero(),
+                DefView::Sub(..) | DefView::Other => {
+                    booleans.contains(SsaVar(var)) && acc.record(0)
                 }
-                false
+            };
+            if !ok {
+                return false;
             }
-            DefView::Const(value) => value.is_zero(),
-            DefView::Sub(..) | DefView::Other => booleans.contains(SsaVar(var)) && acc.record(0),
         }
+        true
+    }
+
+    /// `Mul(bool, const_pow2)` in either operand order.
+    fn record_mul_bit_term(
+        &self,
+        lhs: u64,
+        rhs: u64,
+        booleans: &DenseVarSet,
+        acc: &mut WeightedSumAcc,
+    ) -> bool {
+        if booleans.contains(SsaVar(lhs)) {
+            if let Some(val) = self.const_of(rhs) {
+                if let Some(exp) = is_power_of_two(&val) {
+                    return acc.record(exp);
+                }
+            }
+        }
+        if booleans.contains(SsaVar(rhs)) {
+            if let Some(val) = self.const_of(lhs) {
+                if let Some(exp) = is_power_of_two(&val) {
+                    return acc.record(exp);
+                }
+            }
+        }
+        false
     }
 
     /// Mirror of `bit_pattern::sum::try_extract_weighted_sum`.

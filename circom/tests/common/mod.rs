@@ -3,6 +3,7 @@
 
 mod e2e;
 mod inputs;
+pub mod pipeline;
 mod runner;
 mod sha256;
 

@@ -14,9 +14,12 @@ use std::sync::Arc;
 use akron::{CircomCallError, CircomCallResult, CircomOutputValue, CircomWitnessHandler};
 use memory::{Bn254Fr, CircomHandle, FieldElement};
 
-use circom::library::{evaluate_template_witness, resolve_entry, TemplateOutputValue};
+use circom::library::{evaluate_template_witness, resolve_entry_in_field, TemplateOutputValue};
 use circom::{CircomLibrary, DimensionExpr};
 use ir_forge::types::FieldConst;
+
+/// Field every VM-mode circom template call is evaluated in.
+const VM_CIRCOM_PRIME: memory::field::PrimeId = memory::field::PrimeId::Bn254;
 
 /// In-process circom witness handler. Owns the same `Arc<CircomLibrary>`
 /// instances the compiler allocated at compile time so the library
@@ -69,7 +72,14 @@ impl CircomWitnessHandler for DefaultCircomWitnessHandler {
         for (param, arg) in entry.params.iter().zip(handle.template_args.iter()) {
             known_params.insert(param.clone(), FieldConst::from_u64(*arg));
         }
-        let resolved = resolve_entry(entry, &known_params);
+        // VM-mode circom calls are evaluated in BN254 (see
+        // `evaluate_template_witness::<Bn254Fr>` below), whatever
+        // `--prime` the surrounding program runs with. The layout is
+        // resolved in that same field — explicitly, not through
+        // whatever prime happens to be active on this thread — and the
+        // compiler flattens the call's arguments with the same choice
+        // (`akronc::…::circom_imports::vm_call`).
+        let resolved = resolve_entry_in_field(entry, &known_params, VM_CIRCOM_PRIME);
 
         // Compute expected flat element count: scalars contribute 1,
         // arrays contribute the product of their resolved dimensions.

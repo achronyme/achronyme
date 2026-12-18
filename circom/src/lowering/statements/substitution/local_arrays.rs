@@ -112,16 +112,32 @@ fn lower_local_array_row_assign(
                 span,
             )
         })?;
-        base += v * stride;
+        let term = v.checked_mul(stride).ok_or_else(|| {
+            LoweringError::new(
+                format!("row index in write to var array `{array}` overflows addressable size"),
+                span,
+            )
+        })?;
+        base = base.checked_add(term).ok_or_else(|| {
+            LoweringError::new(
+                format!("row index in write to var array `{array}` overflows addressable size"),
+                span,
+            )
+        })?;
     }
     let row_len = strides[indices.len() - 1];
 
-    if base + row_len > total_len {
+    let end = base.checked_add(row_len).ok_or_else(|| {
+        LoweringError::new(
+            format!("row write to var array `{array}` overflows addressable size"),
+            span,
+        )
+    })?;
+    if end > total_len {
         return Err(LoweringError::new(
             format!(
-                "row write to var array `{array}` spans flat [{base}, {}) but only \
+                "row write to var array `{array}` spans flat [{base}, {end}) but only \
                  {total_len} elements are registered",
-                base + row_len
             ),
             span,
         ));
@@ -259,11 +275,13 @@ pub(in crate::lowering::statements) fn resolve_local_array_element_name(
                 span,
             )
         })?;
-        idx_values.push(v as usize);
+        idx_values.push(usize::try_from(v).unwrap_or(usize::MAX));
     }
 
     let strides = env.strides.get(array);
     let n = idx_values.len();
+    // Checked: an offset that overflows is out of bounds, not a
+    // wrapped-around slot.
     let mut linear: usize = 0;
     for (dim, &val) in idx_values.iter().enumerate() {
         let stride = if dim < n - 1 {
@@ -271,7 +289,10 @@ pub(in crate::lowering::statements) fn resolve_local_array_element_name(
         } else {
             1
         };
-        linear += val * stride;
+        linear = val
+            .checked_mul(stride)
+            .and_then(|term| linear.checked_add(term))
+            .unwrap_or(usize::MAX);
     }
 
     if linear >= total_len {

@@ -39,8 +39,9 @@ use super::utils::extract_ident_name;
 use component_decl::lower_component_decl;
 use control::lower_if_else;
 use expr_stmt::lower_expr_stmt;
+pub(in crate::lowering) use loops::{body_declared_var_names, body_written_var_names};
 use loops::{eval_while_compile_time, lower_for_loop, stmts_are_var_only};
-use signal_decl::total_dim_size;
+use signal_decl::declare_signal_name;
 use substitution::lower_substitution;
 use vars::lower_var_decl;
 use wiring::{collect_value_component_refs, flush_specific_component, PendingComponent};
@@ -164,6 +165,7 @@ fn lower_stmt<'a>(
             ..
         } => {
             for decl in declarations {
+                declare_signal_name(decl, span, env, ctx)?;
                 let lowered_value = lower_expr(value, env, ctx)?;
                 let sr = Some(SpanRange::from_span(span));
 
@@ -210,6 +212,7 @@ fn lower_stmt<'a>(
             declarations, span, ..
         } => {
             for decl in declarations {
+                let total = declare_signal_name(decl, span, env, ctx)?;
                 env.locals.insert(decl.name.clone());
                 // Two concerns, two conditionals.
                 //
@@ -224,14 +227,11 @@ fn lower_stmt<'a>(
                 //     which at instantiate time can mint fresh
                 //     unconstrained wires when the array binding hasn't
                 //     been populated by an upstream `Let`/`WitnessHint`.
-                //     `extract_signal_array_sizes` (called from
-                //     `components.rs` at inline-time) covers most cases
-                //     but fails for dims computed via user-defined
-                //     functions (e.g. `signal output out[nout]` where
-                //     `nout = nbits((2**n-1)*ops)`); by the time
-                //     lowering reaches this site the preceding `var`
-                //     statements have populated `env.known_constants`,
-                //     so `total_dim_size` resolves cleanly.
+                //     The size is the one `compute_signal_shapes`
+                //     evaluated for this declaration — the same value
+                //     the interface and the parent's view of this
+                //     component were sized from (`signal_array_total`
+                //     rejects any disagreement with the live state).
                 //
                 // (2) The `WitnessArrayDecl` IR node is the binding
                 //     point for upstream slot allocation (the
@@ -244,12 +244,12 @@ fn lower_stmt<'a>(
                 //     unroll for inlined envs and the `WitnessHintIndexed`
                 //     emit handles slot population at instantiate time.
                 if !decl.dimensions.is_empty() {
-                    if let Some(total) = total_dim_size(&decl.dimensions, ctx) {
-                        env.register_array(decl.name.clone(), total as usize);
+                    if let Some(total) = total {
+                        env.register_array(decl.name.clone(), total);
                         if !env.is_inlined {
                             nodes.push(CircuitNode::WitnessArrayDecl {
                                 name: decl.name.clone(),
-                                size: ArraySize::Literal(total as usize),
+                                size: ArraySize::Literal(total),
                                 span: Some(diagnostics::SpanRange::from_span(span)),
                             });
                         }
@@ -390,6 +390,41 @@ fn lower_stmt<'a>(
             })?;
             let current = CircuitExpr::Var(name.clone());
             let rhs = lower_expr(value, env, ctx)?;
+
+            // A var that drives the schedule of a dynamically unrolled
+            // `for` loop (`i += 2`, `n -= 1` in its body or step) has
+            // to stay a compile-time constant: fold the update over the
+            // live value and advance the tables, exactly like `i++`.
+            if ctx.schedule_vars.contains(&name) {
+                let live = ctx
+                    .param_values
+                    .get(&name)
+                    .or_else(|| env.known_constants.get(&name))
+                    .or_else(|| env.bound_const_vars.get(&name))
+                    .copied();
+                if let Some(live) = live {
+                    let stepped = substitution::compound_to_binop(
+                        *op,
+                        &CircuitExpr::Const(live),
+                        rhs.clone(),
+                        span,
+                    )?;
+                    if let Some(val) = super::const_fold::try_fold_const(&stepped) {
+                        ctx.param_values.insert(name.clone(), val);
+                        env.bound_const_vars.insert(name.clone(), val);
+                        if let Some(slot) = env.known_constants.get_mut(&name) {
+                            *slot = val;
+                        }
+                        nodes.push(CircuitNode::Let {
+                            name,
+                            value: CircuitExpr::Const(val),
+                            span: Some(SpanRange::from_span(span)),
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+
             let bin_op = substitution::compound_to_binop(*op, &current, rhs, span)?;
 
             // Evict any stale compile-time value for `name` before/after

@@ -123,6 +123,12 @@ pub(super) struct Instantiator<'a, F: FieldBackend> {
     pub(super) slot_catalog: Option<ir_core::SlotCatalog>,
     /// Concrete capture values (provided by caller).
     pub(super) captures: FxHashMap<String, FieldElement<F>>,
+    /// Declared element count of every array-valued public / witness
+    /// input. A root-level `WitnessArrayDecl` for one of these names
+    /// must agree with it: a different size would mint a second,
+    /// private wire family under the same element names and leave the
+    /// declared input wires detached from every constraint.
+    pub(super) input_array_lens: FxHashMap<&'a str, usize>,
     /// Current source span context — set when entering a CircuitNode,
     /// propagated to all IR instructions emitted within that node.
     pub(super) current_span: Option<SpanRange>,

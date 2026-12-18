@@ -40,6 +40,7 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
             .iter()
             .map(|(name, value)| (name.clone(), *value))
             .collect(),
+        input_array_lens: FxHashMap::default(),
         current_span: None,
         output_pub_vars: FxHashMap::default(),
         has_dotted_output_pub: false,
@@ -55,8 +56,15 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
     // 2. Declare public inputs. For Circom-frontend callers (output_names
     //    is Some), record element-level SSA vars for outputs so body
     //    nodes reuse them instead of creating duplicate witness wires.
+    //    `declared_inputs` spans public and witness inputs: no two of
+    //    them may claim the same flattened name.
+    let mut declared_inputs = crate::flat_names::FlatNameRegistry::new();
     for input in &prove_ir.public_inputs {
-        inst.declare_input(input, Visibility::Public)?;
+        inst.declare_input(input, Visibility::Public, &mut declared_inputs)?;
+        if let Some(array_size) = &input.array_size {
+            let size = inst.resolve_array_size(array_size)?;
+            inst.input_array_lens.insert(input.name.as_str(), size);
+        }
 
         if let Some(outputs) = output_names {
             if outputs.contains(&input.name) {
@@ -89,7 +97,11 @@ pub(super) fn run_walk<'a, F: FieldBackend>(
 
     // 3. Declare witness inputs
     for input in &prove_ir.witness_inputs {
-        inst.declare_input(input, Visibility::Witness)?;
+        inst.declare_input(input, Visibility::Witness, &mut declared_inputs)?;
+        if let Some(array_size) = &input.array_size {
+            let size = inst.resolve_array_size(array_size)?;
+            inst.input_array_lens.insert(input.name.as_str(), size);
+        }
     }
 
     // 4. Declare captures as circuit inputs or inline constants

@@ -28,11 +28,25 @@ pub(super) fn lower_component_decl<'a>(
 
         // Component array: `component muls[n]` — register and skip init
         if !comp_name_decl.dimensions.is_empty() {
+            let dims: Vec<Option<usize>> = comp_name_decl
+                .dimensions
+                .iter()
+                .map(|d| {
+                    crate::lowering::utils::const_eval_ctx(d, ctx, env)
+                        .or_else(|| {
+                            crate::lowering::utils::const_eval_ctx_with_functions(d, ctx, env)
+                        })
+                        .and_then(|fc| fc.to_u64())
+                        .and_then(|n| usize::try_from(n).ok())
+                })
+                .collect();
+            env.declare_flat_component_array(comp_name, &dims, span)?;
             env.component_arrays.insert(comp_name.clone());
             env.locals.insert(comp_name.clone());
             continue;
         }
 
+        env.declare_flat_scalar(comp_name, span)?;
         env.locals.insert(comp_name.clone());
 
         // If there's an initializer (`component c = Template(args)`),
@@ -42,7 +56,14 @@ pub(super) fn lower_component_decl<'a>(
                 if let Some(template) = ctx.templates.get(call.template_name.as_str()) {
                     let template = *template;
                     // Register mangled output/intermediate locals
-                    register_component_locals(comp_name, template, &call.scalar_args, env);
+                    register_component_locals(
+                        comp_name,
+                        template,
+                        &call.scalar_args,
+                        &call.array_args,
+                        env,
+                        ctx,
+                    )?;
 
                     // Collect input signal names for wiring tracking
                     let signals = collect_signal_names(&template.body.stmts);
@@ -59,6 +80,7 @@ pub(super) fn lower_component_decl<'a>(
                             template,
                             &call.scalar_args,
                             &call.array_args,
+                            env,
                             ctx,
                             span,
                         )?;

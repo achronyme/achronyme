@@ -243,6 +243,14 @@ pub enum ProveIrError {
     },
     /// Duplicate input declaration.
     DuplicateInput { name: String, span: OptSpan },
+    /// Two input declarations whose flattened names coincide: an array
+    /// element `a[i]` is bound under the name `a_i`, which a separately
+    /// declared `a_i` would silently replace (or be replaced by),
+    /// leaving one of the two inputs unconstrained.
+    InputNameCollision {
+        collision: crate::flat_names::FlatNameCollision,
+        span: OptSpan,
+    },
     /// Module not found.
     ModuleNotFound(String),
     /// Circular import detected.
@@ -342,6 +350,9 @@ impl fmt::Display for ProveIrError {
             Self::DuplicateInput { name, .. } => {
                 write!(f, "duplicate input declaration: `{name}`")
             }
+            Self::InputNameCollision { collision, .. } => {
+                write!(f, "input name collision: {collision}")
+            }
             Self::ModuleNotFound(path) => write!(f, "module not found: `{path}`"),
             Self::CircularImport(path) => write!(f, "circular import detected: `{path}`"),
             Self::ModuleLoadError(msg) => write!(f, "module load error: {msg}"),
@@ -374,9 +385,9 @@ impl ProveIrError {
             | Self::StaticAccessNotConstrainable { span, .. }
             | Self::MethodNotConstrainable { span, .. }
             | Self::RangeTooLarge { span, .. } => span.as_ref().map(|s| (**s).clone()),
-            Self::DuplicateInput { span, .. } | Self::VmOnlyFunction { span, .. } => {
-                span.as_ref().map(|s| (**s).clone())
-            }
+            Self::DuplicateInput { span, .. }
+            | Self::InputNameCollision { span, .. }
+            | Self::VmOnlyFunction { span, .. } => span.as_ref().map(|s| (**s).clone()),
             Self::CircomDispatch { span, .. } => span.as_ref().map(|s| (**s).clone()),
             Self::ParseError(diag) => return (**diag).clone(),
             // Variants without span information — listed explicitly so new

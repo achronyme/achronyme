@@ -40,7 +40,7 @@ mod replay;
 pub(super) use classify::{classify_loop_body, LoopLowering};
 pub(super) use compile_time::{eval_while_compile_time, stmts_are_var_only};
 pub(super) use for_loop::lower_for_loop;
-pub(super) use memo_predicates::{body_declared_var_names, body_written_var_names};
+pub(in crate::lowering) use memo_predicates::{body_declared_var_names, body_written_var_names};
 
 use array_predicates::{
     body_has_indexed_assign_shape, body_has_local_var_array_indexed_reads,

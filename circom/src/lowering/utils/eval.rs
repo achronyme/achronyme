@@ -92,7 +92,7 @@ pub fn eval_function_to_value(
         }
         // Canonicalize the incoming BigVal to field form. Callers
         // sometimes pass `BigVal::from_i64(-3)` (two's complement),
-        // but the evaluator treats `var` arithmetic as BN254 field
+        // but the evaluator treats `var` arithmetic as active-field
         // arithmetic — `p - 3` is the field representation of -3,
         // not `2^256 - 3`. Without canonicalization, a subsequent
         // `0 - x` would produce garbage.
@@ -293,7 +293,7 @@ fn eval_binop(l: BigVal, op: ast::BinOp, r: BigVal) -> Option<BigVal> {
     match op {
         // Arithmetic in circom `var` context is field arithmetic
         // modulo the scalar field order — division is modular
-        // inverse, not integer division. Route through the BN254
+        // inverse, not integer division. Route through the active
         // field path so patterns like Edwards curve `pointAdd`
         // (`(x1*y2 + y1*x2) / (1 + d*x1*...)`) produce the
         // correct coordinate instead of overflowing to -1.

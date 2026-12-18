@@ -48,6 +48,23 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 });
             }
 
+            // An array input `a[n]` is flattened to the element names
+            // `a_0 .. a_{n-1}`. A scalar input that is itself named
+            // `a_i` (or an array whose base name is) would share that
+            // name: the later binding silently replaces the earlier
+            // one and one of the two inputs is left unconstrained.
+            // Reject the pair, whichever is declared first.
+            let registered = match decl.array_size {
+                Some(size) => self.input_flat_names.declare_array(&decl.name, size),
+                None => self.input_flat_names.declare_scalar(&decl.name),
+            };
+            if let Err(collision) = registered {
+                return Err(ProveIrError::InputNameCollision {
+                    collision,
+                    span: to_span(span),
+                });
+            }
+
             let ir_type = match decl.type_ann.as_ref() {
                 Some(ann) => annotation_to_ir_type(ann, span)?,
                 None => IrType::Field,

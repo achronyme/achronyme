@@ -191,6 +191,7 @@ impl<'a> PendingComponent<'a> {
             &self.template_args,
             &self.array_args,
             &self.const_wired,
+            env,
             ctx,
             span,
         )?;

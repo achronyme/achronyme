@@ -29,9 +29,12 @@ Const { result: SsaVar(35), value: Field(3) }
 Decompose { result: SsaVar(0), bit_results: [SsaVar(36), SsaVar(37), SsaVar(38), SsaVar(39)], operand: SsaVar(0), num_bits: 4 }
 Mul { result: SsaVar(40), lhs: SsaVar(36), rhs: SsaVar(12) }
 AssertEq { result: SsaVar(41), lhs: SsaVar(40), rhs: SsaVar(0), message: None }
-AssertEq { result: SsaVar(42), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
-Const { result: SsaVar(43), value: Field(5) }
-AssertEq { result: SsaVar(44), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
-Const { result: SsaVar(45), value: Field(6) }
+RangeCheck { result: SsaVar(42), operand: SsaVar(0), bits: 4 }
+AssertEq { result: SsaVar(43), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Const { result: SsaVar(44), value: Field(5) }
+RangeCheck { result: SsaVar(45), operand: SsaVar(0), bits: 4 }
 AssertEq { result: SsaVar(46), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
-Add { result: SsaVar(47), lhs: SsaVar(1), rhs: SsaVar(0) }
+Const { result: SsaVar(47), value: Field(6) }
+RangeCheck { result: SsaVar(48), operand: SsaVar(0), bits: 4 }
+AssertEq { result: SsaVar(49), lhs: SsaVar(1), rhs: SsaVar(0), message: None }
+Add { result: SsaVar(50), lhs: SsaVar(1), rhs: SsaVar(0) }

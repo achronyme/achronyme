@@ -20,6 +20,10 @@ use super::types::{CircomTemplateEntry, DimensionExpr, SignalSig};
 /// This is the cheap, O(signals × dims) path used at each call site
 /// (instantiation or witness evaluation) — it reuses the pre-built
 /// library entry and avoids re-walking the template body's AST.
+///
+/// Dimension expressions are Circom `var` arithmetic and are folded in
+/// the lowering's *active* prime field. Callers outside a lowering use
+/// [`resolve_entry_in_field`] to name the field explicitly.
 pub fn resolve_entry(
     entry: &CircomTemplateEntry,
     known_params: &HashMap<String, FieldConst>,
@@ -38,6 +42,22 @@ pub fn resolve_entry(
             .map(|s| resolve_signal(s, known_params))
             .collect(),
     }
+}
+
+/// [`resolve_entry`] with the dimension expressions folded in the
+/// scalar field `prime_id`.
+///
+/// The field a template's layout is resolved in must be the field its
+/// witness is evaluated in: an expression such as `(0 - 1) \ k` has a
+/// different value in each field, and a layout resolved in one while
+/// the body runs in another disagree on how many elements a signal
+/// array has.
+pub fn resolve_entry_in_field(
+    entry: &CircomTemplateEntry,
+    known_params: &HashMap<String, FieldConst>,
+    prime_id: memory::field::PrimeId,
+) -> CircomTemplateEntry {
+    crate::lowering::const_fold::with_active_prime(prime_id, || resolve_entry(entry, known_params))
 }
 
 fn resolve_signal(sig: &SignalSig, known_params: &HashMap<String, FieldConst>) -> SignalSig {

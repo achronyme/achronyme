@@ -534,11 +534,17 @@ fn extract_weighted_sum_steps<F: FieldBackend>(
     booleans: &HashSet<SsaVar>,
     max_cmp_bits: u32,
 ) -> Option<(u32, Vec<WSumStep>)> {
-    let mut steps = Vec::new();
-    let mut exps = Vec::new();
-    let root_step = decompose_sum_steps(
-        root, mid1, def_idx, const_idx, booleans, &mut steps, &mut exps,
-    )?;
+    let mut replay = SumReplay {
+        steps: Vec::new(),
+        exps: Vec::new(),
+        // Same node budget as `bit_pattern::sum::decompose_sum`: the
+        // replay gives up on exactly the inputs the detector gives up
+        // on, and the recursion below can never go deeper than the
+        // budget.
+        budget: crate::passes::bit_pattern::weighted_sum_visit_cap::<F>(),
+    };
+    let root_step = decompose_sum_steps(root, mid1, def_idx, const_idx, booleans, &mut replay)?;
+    let SumReplay { steps, exps, .. } = replay;
     if exps.is_empty() || root_step + 1 != steps.len() {
         return None;
     }
@@ -560,32 +566,38 @@ fn extract_weighted_sum_steps<F: FieldBackend>(
     Some((n, steps))
 }
 
+/// Mutable state of one weighted-sum replay: the steps emitted so far,
+/// the exponent of every bit term, and the remaining node budget.
+struct SumReplay {
+    steps: Vec<WSumStep>,
+    exps: Vec<u32>,
+    budget: usize,
+}
+
 fn decompose_sum_steps<F: FieldBackend>(
     var: SsaVar,
     mid1: &[Instruction<F>],
     def_idx: &FxHashMap<SsaVar, usize>,
     const_idx: &FxHashMap<SsaVar, (usize, FieldElement<F>)>,
     booleans: &HashSet<SsaVar>,
-    steps: &mut Vec<WSumStep>,
-    exps: &mut Vec<u32>,
+    replay: &mut SumReplay,
 ) -> Option<usize> {
+    replay.budget = replay.budget.checked_sub(1)?;
     let Some(&idx) = def_idx.get(&var) else {
         if booleans.contains(&var) {
-            let s = steps.len();
-            steps.push(WSumStep::Bit0 { node_var: var });
-            exps.push(0);
+            let s = replay.steps.len();
+            replay.steps.push(WSumStep::Bit0 { node_var: var });
+            replay.exps.push(0);
             return Some(s);
         }
         return None;
     };
     match mid1[idx] {
         Instruction::Add { lhs, rhs, .. } => {
-            let left_step =
-                decompose_sum_steps(lhs, mid1, def_idx, const_idx, booleans, steps, exps)?;
-            let right_step =
-                decompose_sum_steps(rhs, mid1, def_idx, const_idx, booleans, steps, exps)?;
-            let s = steps.len();
-            steps.push(WSumStep::Add {
+            let left_step = decompose_sum_steps(lhs, mid1, def_idx, const_idx, booleans, replay)?;
+            let right_step = decompose_sum_steps(rhs, mid1, def_idx, const_idx, booleans, replay)?;
+            let s = replay.steps.len();
+            replay.steps.push(WSumStep::Add {
                 node_var: var,
                 add_idx: idx,
                 left_step,
@@ -597,15 +609,15 @@ fn decompose_sum_steps<F: FieldBackend>(
             if booleans.contains(&lhs) {
                 if let Some(&(ci, val)) = const_idx.get(&rhs) {
                     if let Some(exp) = is_power_of_two(&val) {
-                        let s = steps.len();
-                        steps.push(WSumStep::Term {
+                        let s = replay.steps.len();
+                        replay.steps.push(WSumStep::Term {
                             node_var: var,
                             mul_idx: idx,
                             const_idx: ci,
                             bool_var: lhs,
                             exp,
                         });
-                        exps.push(exp);
+                        replay.exps.push(exp);
                         return Some(s);
                     }
                 }
@@ -613,15 +625,15 @@ fn decompose_sum_steps<F: FieldBackend>(
             if booleans.contains(&rhs) {
                 if let Some(&(ci, val)) = const_idx.get(&lhs) {
                     if let Some(exp) = is_power_of_two(&val) {
-                        let s = steps.len();
-                        steps.push(WSumStep::Term {
+                        let s = replay.steps.len();
+                        replay.steps.push(WSumStep::Term {
                             node_var: var,
                             mul_idx: idx,
                             const_idx: ci,
                             bool_var: rhs,
                             exp,
                         });
-                        exps.push(exp);
+                        replay.exps.push(exp);
                         return Some(s);
                     }
                 }
@@ -630,8 +642,8 @@ fn decompose_sum_steps<F: FieldBackend>(
         }
         Instruction::Const { value, .. } => {
             if value.is_zero() {
-                let s = steps.len();
-                steps.push(WSumStep::Zero {
+                let s = replay.steps.len();
+                replay.steps.push(WSumStep::Zero {
                     node_var: var,
                     const_idx: idx,
                 });
@@ -642,9 +654,9 @@ fn decompose_sum_steps<F: FieldBackend>(
         }
         _ => {
             if booleans.contains(&var) {
-                let s = steps.len();
-                steps.push(WSumStep::Bit0 { node_var: var });
-                exps.push(0);
+                let s = replay.steps.len();
+                replay.steps.push(WSumStep::Bit0 { node_var: var });
+                replay.exps.push(0);
                 Some(s)
             } else {
                 None

@@ -116,7 +116,14 @@ fn lower_anon_component_tuple(
     let anon_name = format!("_anon_{}", ctx.next_anon_id());
 
     // Register component locals (output/intermediate signals)
-    register_component_locals(&anon_name, template, &lowered_args, env);
+    register_component_locals(
+        &anon_name,
+        template,
+        &lowered_args,
+        &HashMap::new(),
+        env,
+        ctx,
+    )?;
 
     // Collect output signal names in declaration order
     let signals = collect_signal_names(&template.body.stmts);
@@ -154,7 +161,7 @@ fn lower_anon_component_tuple(
     }
 
     // Inline the component body
-    let body = inline_component_body(&anon_name, template, &lowered_args, ctx, span)?;
+    let body = inline_component_body(&anon_name, template, &lowered_args, env, ctx, span)?;
     nodes.extend(body);
 
     // Wire output signals to tuple targets

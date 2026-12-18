@@ -24,6 +24,35 @@ pub(super) fn lower_var_decl(
     // The polynomial-fingerprint pattern in circomlib's BigMultNoCarry /
     // BigMultShortLong needs this so subsequent `X[i] = expr` writes have
     // a backing slot to land in via the SSA shadow path.
+    // A `var` shares the flattened namespace with signals and
+    // components: `var t_1` next to `signal t[2]` would rebind `t[1]`.
+    //
+    // An array `var` owns `name_0 .. name_{len-1}`, with `len` the
+    // number of *flattened* slots it is materialised into:
+    // - `var a[2][3];` → 6, from the declared dimensions (resolved
+    //   here; only a dimension that genuinely does not resolve falls
+    //   back to "every `name_<i>` is taken");
+    // - `var a = [[1, 2], [3, 4]];` → 4 leaves, not 2 rows.
+    // An initialiser that only turns out to be an array further down
+    // (a function returning one, at compile time or through the Artik
+    // lift) is declared there, before its slots are emitted.
+    for name in names {
+        if !dimensions.is_empty() {
+            let total = try_total_const_dimensions(dimensions, env, ctx);
+            env.declare_flat_array(name, total, span)?;
+        } else if let (Some(literal @ Expr::ArrayLit { .. }), 1) = (init, names.len()) {
+            let leaves = array_literal_leaf_count(literal).ok_or_else(|| {
+                LoweringError::new(
+                    format!("array literal initialising `{name}` has too many elements"),
+                    span,
+                )
+            })?;
+            env.declare_flat_array(name, Some(leaves), span)?;
+        } else {
+            env.declare_flat_var(name, span)?;
+        }
+    }
+
     if init.is_none() && !dimensions.is_empty() {
         return lower_uninit_array_var_decl(names, dimensions, span, env, nodes, ctx);
     }
@@ -83,6 +112,10 @@ pub(super) fn lower_var_decl(
                 // Function call or expression that evaluates to an array
                 // at compile time (e.g. `var C[n] = POSEIDON_C(t)`).
                 let base = &names[0];
+                // `var a = mk_arr();` binds `a_0 .. a_{n-1}`: claim
+                // them before emitting (the declaration above could
+                // only see a scalar-looking `var a = <call>`).
+                env.declare_flat_array(base, eval_value_flat_len(&eval_val), span)?;
                 expand_eval_value_to_nodes(
                     base,
                     &eval_val,
@@ -124,23 +157,26 @@ pub(super) fn lower_var_decl(
                         resync_precomputed_scalar(&names[0], Some(fc), env, ctx);
                         CircuitExpr::Const(fc)
                     } else {
-                        if env.known_constants.contains_key(&names[0])
-                            || ctx.param_values.contains_key(&names[0])
-                        {
-                            // `const_eval_ctx` has no function-call or
-                            // known-array support, so a seeded value can
-                            // be perfectly valid here (`var nout =
-                            // nbits(n);`). Re-run the precompute
-                            // evaluator against the live constants
-                            // before deciding.
-                            let live = crate::lowering::utils::const_eval_with_arrays(
-                                value,
-                                &ctx.all_constants(env),
-                                &env.known_array_values,
-                                &ctx.functions,
-                            );
-                            resync_precomputed_scalar(&names[0], live, env, ctx);
+                        // `const_eval_ctx` has no function-call or
+                        // known-array support, yet `var nout =
+                        // nbits(n);` and `var n = tbl[0];` are
+                        // compile-time constants all the same. Evaluate
+                        // with both against the live state: a value
+                        // seeds `bound_const_vars` (so a loop bound or
+                        // dimension reading the var resolves even when
+                        // `precompute_all` seeded nothing for it — a
+                        // var reassigned later is dropped from the
+                        // precomputed tables) and corrects any seeded
+                        // entry; no value evicts them all.
+                        //
+                        // `known_constants` is only ever updated in
+                        // place, never created: `Ident` folding stays
+                        // off for a var that is reassigned.
+                        let live = crate::lowering::utils::const_eval_ctx_full(value, ctx, env);
+                        if let Some(fc) = live {
+                            env.bound_const_vars.insert(names[0].clone(), fc);
                         }
+                        resync_precomputed_scalar(&names[0], live, env, ctx);
                         lower_expr(value, env, ctx)?
                     };
 
@@ -163,6 +199,11 @@ pub(super) fn lower_var_decl(
                     });
                     if let Some(elements) = matching {
                         let len = elements.len();
+                        // The destination is an array after all: it
+                        // owns `name_0 .. name_{len-1}`, and is not the
+                        // compile-time scalar the evaluation above
+                        // could not have produced anyway.
+                        env.declare_flat_array(&names[0], Some(len), span)?;
                         // Multi-dim destination (`var X[R][C] = call(...)`):
                         // the Artik lift flattens 2D returns to a 1D
                         // `LetArray` with `rows*cols` slots, losing the
@@ -174,7 +215,7 @@ pub(super) fn lower_var_decl(
                         // index lands on a memoization placeholder.
                         if dimensions.len() > 1 {
                             let dim_values = resolve_const_dimensions(dimensions, span, env, ctx)?;
-                            let declared_total: usize = dim_values.iter().product();
+                            let declared_total = checked_dim_product(&dim_values, span)?;
                             if declared_total != len {
                                 return Err(LoweringError::new(
                                     format!(
@@ -186,7 +227,7 @@ pub(super) fn lower_var_decl(
                                     span,
                                 ));
                             }
-                            let strides = compute_row_major_strides(&dim_values);
+                            let strides = compute_row_major_strides(&dim_values, span)?;
                             if !strides.is_empty() {
                                 env.strides.insert(names[0].clone(), strides);
                             }
@@ -301,8 +342,8 @@ fn lower_uninit_array_var_decl(
     ctx: &mut LoweringContext<'_>,
 ) -> Result<(), LoweringError> {
     let dim_values = resolve_const_dimensions(dimensions, span, env, ctx)?;
-    let total_len: usize = dim_values.iter().product();
-    let strides = compute_row_major_strides(&dim_values);
+    let total_len = checked_dim_product(&dim_values, span)?;
+    let strides = compute_row_major_strides(&dim_values, span)?;
     let sr = Some(SpanRange::from_span(span));
 
     for base in names {
@@ -385,7 +426,7 @@ fn lower_nested_array_literal_var_decl(
     }
     env.register_array(base.to_string(), leaves.len());
     env.local_var_arrays.insert(base.to_string());
-    let strides = compute_row_major_strides(&dims);
+    let strides = compute_row_major_strides(&dims, span)?;
     if !strides.is_empty() {
         env.strides.insert(base.to_string(), strides);
     }
@@ -454,23 +495,86 @@ fn resolve_const_dimensions(
                 span,
             ));
         }
-        dim_values.push(v as usize);
+        dim_values.push(usize::try_from(v).map_err(|_| dimension_overflow_error(span))?);
     }
     Ok(dim_values)
+}
+
+/// Flattened size `prod(dimensions)` of an array `var`, when every
+/// dimension is a compile-time constant here and the product fits
+/// `usize`. `None` otherwise — the caller then treats the size as
+/// unknown (the declaration itself reports a bad dimension).
+fn try_total_const_dimensions(
+    dimensions: &[Expr],
+    env: &LoweringEnv,
+    ctx: &LoweringContext<'_>,
+) -> Option<usize> {
+    let mut total: usize = 1;
+    for d in dimensions {
+        let v = crate::lowering::utils::const_eval_ctx(d, ctx, env)?.to_u64()?;
+        total = total.checked_mul(usize::try_from(v).ok()?)?;
+    }
+    Some(total)
+}
+
+/// Number of scalar leaves of a (possibly nested) array literal:
+/// `[[1, 2], [3, 4]]` → 4. This is how many `name_<i>` slots the
+/// literal is flattened into. `None` on overflow.
+fn array_literal_leaf_count(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::ArrayLit { elements, .. } => elements.iter().try_fold(0usize, |acc, e| {
+            acc.checked_add(array_literal_leaf_count(e)?)
+        }),
+        _ => Some(1),
+    }
+}
+
+/// Number of `name_<i>` slots `expand_eval_value_to_nodes` binds for a
+/// compile-time array value (it flattens two levels, row-major).
+/// `None` (size unknown — every `name_<i>` is taken) on overflow.
+pub(super) fn eval_value_flat_len(val: &crate::lowering::utils::EvalValue) -> Option<usize> {
+    use crate::lowering::utils::EvalValue;
+    let EvalValue::Array(elems) = val else {
+        return Some(0);
+    };
+    elems.iter().try_fold(0usize, |acc, e| {
+        acc.checked_add(match e {
+            EvalValue::Array(cols) => cols.len(),
+            _ => 1,
+        })
+    })
+}
+
+fn dimension_overflow_error(span: &diagnostics::Span) -> LoweringError {
+    LoweringError::new(
+        "var array is too large: the product of its dimensions overflows \
+         the addressable size",
+        span,
+    )
+}
+
+/// `prod(dims)`, or an error when it does not fit `usize`.
+fn checked_dim_product(dims: &[usize], span: &diagnostics::Span) -> Result<usize, LoweringError> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| dimension_overflow_error(span))
 }
 
 /// Row-major strides for a multi-dimensional array shape.
 ///
 /// `[a, b, c]` → strides `[b*c, c]` (the trailing stride is implicit
 /// 1 — `lower_multi_index` already treats the last dim that way).
-/// `[a]` → empty vec.
-fn compute_row_major_strides(dims: &[usize]) -> Vec<usize> {
+/// `[a]` → empty vec. Errors when a stride overflows `usize`.
+fn compute_row_major_strides(
+    dims: &[usize],
+    span: &diagnostics::Span,
+) -> Result<Vec<usize>, LoweringError> {
     if dims.len() <= 1 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut strides = Vec::with_capacity(dims.len() - 1);
     for i in 0..dims.len() - 1 {
-        strides.push(dims[i + 1..].iter().product());
+        strides.push(checked_dim_product(&dims[i + 1..], span)?);
     }
-    strides
+    Ok(strides)
 }

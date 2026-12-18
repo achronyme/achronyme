@@ -47,6 +47,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             component_bodies: HashMap::new(),
             public_inputs: Vec::new(),
             witness_inputs: Vec::new(),
+            input_flat_names: crate::flat_names::FlatNameRegistry::new(),
             source_dir: None,
             module_loader: crate::module_loader::ModuleLoader::new(),
             compiling_modules: HashSet::new(),
