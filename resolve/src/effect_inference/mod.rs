@@ -25,15 +25,29 @@ pub struct EffectCause {
     pub label: String,
 }
 
+/// Provenance entry for a block-local `Stmt::FnDecl`.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalEffectCause {
+    pub effects: EffectSet,
+    pub via_symbol: Option<SymbolId>,
+    pub via_local: Option<usize>,
+    pub label: String,
+}
+
 /// Complete output of the effect-inference fixed point.
 #[derive(Clone, Debug, Default)]
 pub struct EffectInferenceResult {
     /// Inferred effect set for every registered user function.
     pub functions: HashMap<SymbolId, EffectSet>,
+    /// Inferred effect set for every block-local `Stmt::FnDecl`, indexed by
+    /// the local function ID stored in `ResolvedProgram::local_fn_calls`.
+    pub local_functions: HashMap<usize, EffectSet>,
     /// Inferred effects for source expressions keyed by module and expression id.
     pub expressions: HashMap<AnnotationKey, EffectSet>,
     /// Provenance used to render transitive effect paths.
     pub causes: HashMap<SymbolId, Vec<EffectCause>>,
+    /// Provenance for block-local `Stmt::FnDecl`s.
+    pub(crate) local_causes: HashMap<usize, Vec<LocalEffectCause>>,
 }
 
 impl EffectInferenceResult {
@@ -41,6 +55,7 @@ impl EffectInferenceResult {
     pub fn all_effects(&self) -> EffectSet {
         self.functions
             .values()
+            .chain(self.local_functions.values())
             .chain(self.expressions.values())
             .copied()
             .fold(EffectSet::empty(), |all, effects| all | effects)

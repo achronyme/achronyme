@@ -32,25 +32,25 @@ fn find_array_size(compiler: &Compiler, name: &str) -> Option<usize> {
     None
 }
 
-/// Check if `name` is an element of a known outer-scope array (type-directed).
+/// Check if `name` is an element of a captured outer-scope array.
 ///
-/// Returns the parent array name if `name` matches `{parent}_{index}` where
-/// `parent` is an `OuterScopeEntry::Array(n)` with `index < n`.
-/// This is NOT a naming-convention heuristic — it uses the enriched outer_scope
-/// as ground truth, so `player_1` won't be falsely matched.
+/// Returns the parent array name iff `name` splits canonically into
+/// `{parent}_{index}` where `parent` is BOTH an `OuterScopeEntry::Array(n)`
+/// with `index < n` AND was actually used as an array inside the prove block.
+/// This ensures an unused host array `arr` never hijacks a distinct host
+/// scalar `arr_0`.
 fn find_array_parent(
     name: &str,
     outer_scope: &std::collections::HashMap<String, ir_forge::OuterScopeEntry>,
+    used_outer_arrays: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    if let Some(pos) = name.rfind('_') {
-        let parent = &name[..pos];
-        let suffix = &name[pos + 1..];
-        if let Ok(idx) = suffix.parse::<usize>() {
-            if let Some(ir_forge::OuterScopeEntry::Array(n)) = outer_scope.get(parent) {
-                if idx < *n {
-                    return Some(parent.to_string());
-                }
-            }
+    let (parent, idx) = ir_forge::flat_names::split_flat_element_name(name)?;
+    if !used_outer_arrays.contains(parent) {
+        return None;
+    }
+    if let Some(ir_forge::OuterScopeEntry::Array(n)) = outer_scope.get(parent) {
+        if idx < *n {
+            return Some(parent.to_string());
         }
     }
     None
@@ -198,15 +198,24 @@ pub(super) fn compile_prove(
     };
 
     // 3. Compile AST Block -> ProveIR template in the target prime field.
-    let mut prove_ir = match compiler.prime_id {
+    let (mut prove_ir, used_outer_arrays) = match compiler.prime_id {
         memory::field::PrimeId::Bn254 => {
-            ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile(&compile_body, &outer_scope)
+            ir_forge::ProveIrCompiler::<memory::Bn254Fr>::compile_with_used_arrays(
+                &compile_body,
+                &outer_scope,
+            )
         }
         memory::field::PrimeId::Bls12_381 => {
-            ir_forge::ProveIrCompiler::<memory::Bls12_381Fr>::compile(&compile_body, &outer_scope)
+            ir_forge::ProveIrCompiler::<memory::Bls12_381Fr>::compile_with_used_arrays(
+                &compile_body,
+                &outer_scope,
+            )
         }
         memory::field::PrimeId::Goldilocks => {
-            ir_forge::ProveIrCompiler::<memory::GoldilocksFr>::compile(&compile_body, &outer_scope)
+            ir_forge::ProveIrCompiler::<memory::GoldilocksFr>::compile_with_used_arrays(
+                &compile_body,
+                &outer_scope,
+            )
         }
         other => {
             return Err(CompilerError::CompileError(
@@ -225,15 +234,16 @@ pub(super) fn compile_prove(
     //    expanded element names) — the VM handler expands TAG_LIST values
     //    into individual scalar entries at runtime.
     let mut capture_names: Vec<String> = Vec::new();
-    let mut emitted_arrays: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut emitted_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for cap in &prove_ir.captures {
-        if let Some(parent) = find_array_parent(&cap.name, &outer_scope.values) {
+        if let Some(parent) = find_array_parent(&cap.name, &outer_scope.values, &used_outer_arrays)
+        {
             // Array element capture — load the parent array once
-            if emitted_arrays.insert(parent.clone()) {
+            if emitted_names.insert(parent.clone()) {
                 capture_names.push(parent);
             }
-        } else {
+        } else if emitted_names.insert(cap.name.clone()) {
             capture_names.push(cap.name.clone());
         }
     }
@@ -241,11 +251,15 @@ pub(super) fn compile_prove(
         match &input.array_size {
             Some(ir_forge::ArraySize::Literal(_)) => {
                 // Array input from outer scope — load the whole list
-                if emitted_arrays.insert(input.name.clone()) {
+                if emitted_names.insert(input.name.clone()) {
                     capture_names.push(input.name.clone());
                 }
             }
-            None => capture_names.push(input.name.clone()),
+            None => {
+                if emitted_names.insert(input.name.clone()) {
+                    capture_names.push(input.name.clone());
+                }
+            }
             Some(ir_forge::ArraySize::Capture(_)) => {
                 return Err(CompilerError::CompileError(
                     "capture-sized arrays in prove blocks are not yet supported".into(),
@@ -257,11 +271,15 @@ pub(super) fn compile_prove(
     for input in &prove_ir.witness_inputs {
         match &input.array_size {
             Some(ir_forge::ArraySize::Literal(_)) => {
-                if emitted_arrays.insert(input.name.clone()) {
+                if emitted_names.insert(input.name.clone()) {
                     capture_names.push(input.name.clone());
                 }
             }
-            None => capture_names.push(input.name.clone()),
+            None => {
+                if emitted_names.insert(input.name.clone()) {
+                    capture_names.push(input.name.clone());
+                }
+            }
             Some(ir_forge::ArraySize::Capture(_)) => {
                 return Err(CompilerError::CompileError(
                     "capture-sized arrays in prove blocks are not yet supported".into(),
@@ -352,76 +370,73 @@ pub(super) fn compile_circuit_call(
     args: &[(String, Expr)],
     span: &Span,
 ) -> Result<u8, CompilerError> {
-    // 1. Resolve the circuit name to its global index (contains ProveIR bytes)
-    let global_idx = compiler
-        .global_symbols
-        .get(name)
+    // 1. Respect lexical shadowing: a local variable, parameter, or upvalue
+    //    named `name` shadows any top-level `circuit` of the same name.
+    if compiler.resolve_local(name).is_some()
+        || compiler
+            .resolve_upvalue(compiler.compilers.len() - 1, name)
+            .is_some()
+    {
+        return Err(CompilerError::CompileError(
+            format!("`{name}` is shadowed by a local variable and cannot be called as a circuit"),
+            span_box(span),
+        ));
+    }
+
+    // 2. Resolve the circuit name in the current module first (if compiling
+    //    inside an imported module), falling back to unprefixed globals.
+    let entry = compiler
+        .module_prefix
+        .as_ref()
+        .and_then(|prefix| compiler.global_symbols.get(&format!("{prefix}::{name}")))
+        .or_else(|| compiler.global_symbols.get(name))
         .ok_or_else(|| {
             CompilerError::CompileError(format!("circuit `{name}` not found"), span_box(span))
-        })?
-        .index;
+        })?;
+    let ir_handle = entry.circuit_ir_handle.ok_or_else(|| {
+        CompilerError::CompileError(
+            format!("`{name}` is not a callable circuit (missing ProveIR handle)"),
+            span_box(span),
+        )
+    })?;
+    let declared_params = entry.param_names.clone();
 
-    // 2. Load the ProveIR bytes from the global into a register
-    let ir_reg = compiler.alloc_reg()?;
-    compiler.emit_abx(OpCode::GetGlobal, ir_reg, global_idx)?;
-
-    // 3. Store the bytes as a constant (we need its index for the Prove opcode)
-    //    The global already holds a Value::bytes — we need to get it into the
-    //    constant pool. We load it into a register and then pass its constant
-    //    index via GetGlobal. But Prove expects K[bx] = bytes constant.
-    //    Approach: store the constant index at circuit-decl time, and here we
-    //    look it up. Alternatively, emit the bytes constant index directly.
-    //    Simplest: search constants for the bytes value matching this global.
-
-    // Actually, the Prove opcode reads bytes from constants[bx]. We need the
-    // constant index of the ProveIR bytes. Since the circuit decl stored the
-    // bytes as a constant AND as a global, we can find the constant by scanning.
-    // But that's fragile. Better approach: use the ir_reg to pass the bytes
-    // directly to a new opcode pattern.
-    //
-    // Simplest working approach: the circuit call builds a map + emits Prove
-    // using the same constant index the circuit decl used. We need to recover
-    // that index. The global stores a Value::bytes(handle), and we interned
-    // that bytes with a specific constant index.
-    //
-    // For now: find the bytes constant that matches. Since globals store
-    // Value::bytes(handle), and the constant pool also has Value::bytes(handle)
-    // with the same handle, we can find it.
-
-    compiler.free_reg(ir_reg)?;
-
-    // Search the constant pool for the bytes value stored at this global
-    // The circuit decl stored: constants[idx] = Value::bytes(handle), global = same
-    // We need `idx`.
-    let ir_idx = compiler
+    // 3. Locate (or add) this specific circuit's ProveIR bytes constant in the
+    //    current function's constant pool so calls inside `fn`s and programs
+    //    with multiple circuits or earlier `prove {}` blocks always dispatch to
+    //    the exact ProveIR blob of `name`.
+    let ir_idx = if let Some(pos) = compiler
         .current()?
         .constants
         .iter()
-        .position(|c| c.is_bytes())
-        .ok_or_else(|| {
-            CompilerError::CompileError(
-                format!("circuit `{name}` has no ProveIR constant in pool"),
-                span_box(span),
-            )
-        })? as u16;
+        .position(|c| c.is_bytes() && c.as_handle() == Some(ir_handle))
+    {
+        if pos > 0xFFFF {
+            return Err(CompilerError::TooManyConstants(span_box(span)));
+        }
+        pos as u16
+    } else {
+        let idx = compiler.add_constant(Value::bytes(ir_handle))?;
+        if idx > 0xFFFF {
+            return Err(CompilerError::TooManyConstants(span_box(span)));
+        }
+        idx as u16
+    };
 
-    // 3. Validate keyword argument names against circuit parameter names
-    if let Some(entry) = compiler.global_symbols.get(name) {
-        if let Some(ref declared_params) = entry.param_names {
-            for (arg_name, _) in args {
-                if !declared_params.contains(arg_name) {
-                    let suggestion = crate::suggest::find_similar(
-                        arg_name,
-                        declared_params.iter().map(|s| s.as_str()),
-                        2,
-                    );
-                    let mut msg =
-                        format!("unknown keyword argument `{arg_name}` in call to `{name}`");
-                    if let Some(did_you_mean) = suggestion {
-                        msg.push_str(&format!("; did you mean `{did_you_mean}`?"));
-                    }
-                    return Err(CompilerError::CompileError(msg, span_box(span)));
+    // 4. Validate keyword argument names against this circuit's parameter names.
+    if let Some(ref declared_params) = declared_params {
+        for (arg_name, _) in args {
+            if !declared_params.contains(arg_name) {
+                let suggestion = crate::suggest::find_similar(
+                    arg_name,
+                    declared_params.iter().map(|s| s.as_str()),
+                    2,
+                );
+                let mut msg = format!("unknown keyword argument `{arg_name}` in call to `{name}`");
+                if let Some(did_you_mean) = suggestion {
+                    msg.push_str(&format!("; did you mean `{did_you_mean}`?"));
                 }
+                return Err(CompilerError::CompileError(msg, span_box(span)));
             }
         }
     }

@@ -16,14 +16,15 @@ impl GrainLfsr {
         let mut bits = [false; 80];
         let mut pos = 0;
 
+        // Field type: 01 = prime field.
         bits[pos] = false;
         bits[pos + 1] = true;
         pos += 2;
 
-        for i in 0..3 {
+        // S-box type: 0000 = x^alpha (0001 in the Poseidon spec is x^-1).
+        for i in 0..4 {
             bits[pos + i] = false;
         }
-        bits[pos + 3] = true;
         pos += 4;
 
         for i in 0..12 {
@@ -83,25 +84,22 @@ impl GrainLfsr {
 
     /// Generate the next random field element (rejection sampling).
     ///
-    /// Generic over the field backend: generates `field_size` random bits,
-    /// interprets as little-endian bytes, and checks via `from_le_bytes`
-    /// that the value is < the field modulus.
+    /// Generic over the field backend: draws `field_size` MSB-first bits,
+    /// packs them into an exact `field_size`-bit unsigned integer (no left
+    /// pad shift), and checks via `from_le_bytes` that the value is < p.
     pub(super) fn next_field_element<F: FieldBackend>(
         &mut self,
         field_size: usize,
     ) -> FieldElement<F> {
+        debug_assert!(field_size <= 256);
         loop {
             let mut bytes = [0u8; 32];
             for bit_idx in 0..field_size {
-                let b = self.next_bit();
-                if b {
-                    let byte_pos = bit_idx / 8;
-                    let bit_pos = 7 - (bit_idx % 8);
-                    let offset = 32 - field_size.div_ceil(8);
-                    bytes[offset + byte_pos] |= 1 << bit_pos;
+                if self.next_bit() {
+                    let shift = field_size - 1 - bit_idx;
+                    bytes[shift / 8] |= 1 << (shift % 8);
                 }
             }
-            bytes.reverse();
             if let Some(fe) = FieldElement::<F>::from_le_bytes(&bytes) {
                 return fe;
             }

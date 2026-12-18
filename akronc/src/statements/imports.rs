@@ -192,6 +192,7 @@ pub(super) fn compile_import(
             type_ann: None,
             is_mutable: false,
             param_names: None,
+            circuit_ir_handle: None,
         },
     );
     compiler.emit_abx(OpCode::DefGlobalLet, map_reg, idx)?;
@@ -317,6 +318,8 @@ pub(super) fn compile_selective_import(
         let global_idx = mangled_entry.index;
         let source_type_ann = mangled_entry.type_ann.clone();
         let source_is_mutable = mangled_entry.is_mutable;
+        let source_param_names = mangled_entry.param_names.clone();
+        let source_circuit_ir_handle = mangled_entry.circuit_ir_handle;
 
         // Emit GetGlobal + DefGlobalLet to copy value to a new global slot
         let tmp_reg = compiler.alloc_reg()?;
@@ -334,7 +337,8 @@ pub(super) fn compile_selective_import(
                 index: new_idx,
                 type_ann: source_type_ann,
                 is_mutable: source_is_mutable,
-                param_names: None,
+                param_names: source_param_names,
+                circuit_ir_handle: source_circuit_ir_handle,
             },
         );
         compiler.emit_abx(OpCode::DefGlobalLet, tmp_reg, new_idx)?;

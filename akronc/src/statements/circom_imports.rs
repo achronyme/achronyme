@@ -343,13 +343,18 @@ pub(super) fn full_circuit(
         .chain(prove_ir.witness_inputs.iter())
         .map(|input| input.name.clone())
         .collect();
+    let global_name = match &compiler.module_prefix {
+        Some(prefix) => format!("{prefix}::{alias}"),
+        None => alias.to_string(),
+    };
     compiler.global_symbols.insert(
-        alias.to_string(),
+        global_name,
         crate::types::GlobalEntry {
             index: global_idx,
             type_ann: None,
             is_mutable: false,
             param_names: Some(circuit_param_names),
+            circuit_ir_handle: Some(handle),
         },
     );
 

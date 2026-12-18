@@ -47,6 +47,19 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         Self::compile_with_source_dir(block, outer_scope, None, None)
     }
 
+    /// Like [`compile`], and also returns the set of outer-scope array names
+    /// whose elements were actually captured by the compiled block.
+    ///
+    /// Used by the VM bytecode compiler (`akronc`) so a captured scalar named
+    /// `arr_0` is never mistaken for an element of an unused outer array `arr`.
+    pub fn compile_with_used_arrays(
+        block: &Block,
+        outer_scope: &OuterScope,
+    ) -> Result<(ProveIR, std::collections::HashSet<String>), ProveIrError> {
+        let (prove_ir, compiler) = Self::compile_into_instance(block, outer_scope, None, None)?;
+        Ok((prove_ir, compiler.used_outer_arrays))
+    }
+
     /// Like [`compile`] but also returns the resolver shadow-hit
     /// trace that was recorded during the walk. Integration tests
     /// (under `ir/tests/prove_ir_resolver_dispatch.rs`) use this to
@@ -87,13 +100,20 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             compiler.compiling_modules.insert(path);
         }
 
-        // Register outer scope values as potential captures
+        // Register outer scope values as potential captures in deterministic
+        // sorted order. Array elements are tracked in `capture_elements` and
+        // `outer_array_elem_owner` without polluting `compiler.env` with fake
+        // scalar bindings `arr_0`, so an outer scalar `arr_0` and an outer
+        // array `arr` never overwrite each other during setup.
         let mut capture_elements = std::collections::HashSet::new();
-        for (name, entry) in &outer_scope.values {
+        let mut outer_array_elem_owner = std::collections::HashMap::new();
+        let mut sorted_outer: Vec<(&String, &OuterScopeEntry)> =
+            outer_scope.values.iter().collect();
+        sorted_outer.sort_by_key(|(a, _)| *a);
+        for (name, entry) in sorted_outer {
             match entry {
                 OuterScopeEntry::Scalar => {
                     compiler.reserve_name(name);
-                    capture_elements.insert(name.clone());
                     compiler
                         .env
                         .insert(name.clone(), CompEnvValue::Capture(name.clone()));
@@ -104,9 +124,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     for ename in &elem_names {
                         compiler.reserve_name(ename);
                         capture_elements.insert(ename.clone());
-                        compiler
-                            .env
-                            .insert(ename.clone(), CompEnvValue::Capture(ename.clone()));
+                        outer_array_elem_owner.insert(ename.clone(), name.clone());
                     }
                     compiler
                         .env
@@ -116,6 +134,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         }
 
         compiler.capture_elements = std::sync::Arc::new(capture_elements);
+        compiler.outer_array_elem_owner = std::sync::Arc::new(outer_array_elem_owner);
 
         // Register outer scope functions in fn_table for inlining.
         // When resolver state is available, embed the owning ModuleId
@@ -190,28 +209,54 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // not scoped state and come out unchanged.
         compiler.scoped(|c| c.compile_block_stmts(block))?;
 
+        // Fail closed when a captured outer array's flattened element names
+        // (`arr_0 .. arr_{n-1}`) collide with an explicit scalar/array input
+        // or a directly captured outer scalar (`arr_0`) in the same block.
+        // Unused outer arrays are not checked, so unrelated host variables
+        // never cause false rejections.
+        let mut capture_flat_names = compiler.input_flat_names.clone();
+        let mut used_arrays: Vec<(&String, usize)> = outer_scope
+            .values
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                OuterScopeEntry::Array(n)
+                    if compiler.used_outer_arrays.contains(name)
+                        && !compiler.overridden_outer_arrays.contains(name) =>
+                {
+                    Some((name, *n))
+                }
+                _ => None,
+            })
+            .collect();
+        used_arrays.sort_by_key(|(a, _)| *a);
+        for (arr_name, len) in &used_arrays {
+            if let Err(collision) = capture_flat_names.declare_array(arr_name, *len) {
+                return Err(ProveIrError::InputNameCollision {
+                    collision,
+                    span: to_span(&block.span),
+                });
+            }
+        }
+        let mut used_scalars: Vec<&String> = compiler.captured_scalar_names.iter().collect();
+        used_scalars.sort();
+        for scalar_name in used_scalars {
+            if let Err(collision) = capture_flat_names.declare_scalar(scalar_name) {
+                return Err(ProveIrError::InputNameCollision {
+                    collision,
+                    span: to_span(&block.span),
+                });
+            }
+        }
+
         // Classify captures
         let captures = crate::capture::classify_captures(&compiler.captured_names, &compiler.body);
 
         // Build capture_arrays: arrays from outer scope whose elements were
-        // all captured. The instantiator rebuilds each listed array from
-        // its element captures, so an array read only through constant
-        // indices (`arr[1]`) — which captures just those elements — is
-        // not listed; its elements resolve as plain scalar captures.
-        // Whole-array operations capture every element (see
-        // `mark_array_elements_captured`). `values` is a hash map: walk
-        // it in name order so the serialized ProveIR is deterministic.
-        let mut outer_arrays: Vec<(&String, usize)> = outer_scope
-            .values
-            .iter()
-            .filter_map(|(name, entry)| match entry {
-                OuterScopeEntry::Array(n) => Some((name, *n)),
-                _ => None,
-            })
-            .collect();
-        outer_arrays.sort();
+        // all captured. Only arrays actually referenced as arrays (never an
+        // unused array whose element names happen to match independent host
+        // scalars `arr_0`, `arr_1`) are included.
         let mut capture_arrays = Vec::new();
-        for (name, n) in outer_arrays {
+        for (name, n) in used_arrays {
             let all_captured =
                 n > 0 && (0..n).all(|i| compiler.captured_names.contains(&format!("{name}_{i}")));
             if all_captured {

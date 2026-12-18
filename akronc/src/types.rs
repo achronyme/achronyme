@@ -20,6 +20,8 @@ pub struct GlobalEntry {
     pub is_mutable: bool,
     /// Parameter names for circuit declarations (used for keyword arg validation).
     pub param_names: Option<Vec<String>>,
+    /// Interned ProveIR bytes handle for `circuit` declarations and imported circuits.
+    pub circuit_ir_handle: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

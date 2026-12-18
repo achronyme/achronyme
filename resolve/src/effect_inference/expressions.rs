@@ -20,6 +20,7 @@ pub(super) fn collect(
             table,
             resolved,
             functions: &result.functions,
+            local_functions: &result.local_functions,
             module: module.id,
             output: &mut result.expressions,
         };
@@ -33,6 +34,7 @@ struct ExpressionCollector<'a> {
     table: &'a SymbolTable,
     resolved: &'a ResolvedProgram,
     functions: &'a HashMap<SymbolId, EffectSet>,
+    local_functions: &'a HashMap<usize, EffectSet>,
     module: ModuleId,
     output: &'a mut HashMap<AnnotationKey, EffectSet>,
 }
@@ -83,6 +85,13 @@ impl ExpressionCollector<'_> {
                 for symbol in targets.symbols {
                     let symbol = self.table.resolve_alias(symbol).unwrap_or(symbol);
                     effects |= effects_for_symbol(self.table, self.functions, symbol);
+                }
+                for local_id in targets.local_fns {
+                    effects |= self
+                        .local_functions
+                        .get(&local_id)
+                        .copied()
+                        .unwrap_or_default();
                 }
                 effects
             }

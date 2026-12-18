@@ -271,6 +271,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     pub(in crate::ast_lower) fn resolve_array_element(&mut self, elem_name: &str) -> CircuitExpr {
         if self.capture_elements.contains(elem_name) {
             self.captured_names.insert(elem_name.to_string());
+            if let Some(owner) = self.outer_array_elem_owner.get(elem_name) {
+                self.used_outer_arrays.insert(owner.clone());
+            }
             CircuitExpr::Capture(elem_name.to_string())
         } else {
             CircuitExpr::Var(elem_name.to_string())

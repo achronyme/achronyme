@@ -437,3 +437,162 @@ fn capture_arrays_order_is_deterministic() {
         assert_eq!(first_bytes.get_or_insert_with(|| bytes.clone()), &bytes);
     }
 }
+
+#[test]
+fn outer_scalar_arr_0_does_not_collide_when_outer_array_arr_is_unused() {
+    let outer = OuterScope {
+        values: [
+            ("arr", OuterScopeEntry::Array(2)),
+            ("arr_0", OuterScopeEntry::Scalar),
+            ("arr_1", OuterScopeEntry::Scalar),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        ..Default::default()
+    };
+    let (block, errors) =
+        achronyme_parser::parse_program("public out\nassert_eq(arr_0 + arr_1, out)");
+    assert!(errors.is_empty());
+    let block = achronyme_parser::ast::Block {
+        stmts: block.stmts,
+        span: achronyme_parser::ast::Span {
+            byte_start: 0,
+            byte_end: 0,
+            line_start: 1,
+            col_start: 1,
+            line_end: 1,
+            col_end: 1,
+        },
+    };
+    let (ir, used_arrays) =
+        ProveIrCompiler::<Bn254Fr>::compile_with_used_arrays(&block, &outer).unwrap();
+    assert!(
+        used_arrays.is_empty(),
+        "unused outer array `arr` must not be marked used: {used_arrays:?}"
+    );
+    assert!(
+        ir.capture_arrays.is_empty(),
+        "independent scalars `arr_0`/`arr_1` must not synthesize CaptureArrayDef for unused `arr`: {:?}",
+        ir.capture_arrays
+    );
+}
+
+#[test]
+fn outer_array_and_outer_scalar_arr_0_both_used_is_rejected() {
+    let outer = OuterScope {
+        values: [
+            ("arr", OuterScopeEntry::Array(2)),
+            ("arr_0", OuterScopeEntry::Scalar),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        ..Default::default()
+    };
+    // Both `arr[1]` and outer scalar `arr_0` captured in the same block.
+    let err = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public out\nassert_eq(arr_0 + arr[1], out)",
+        &outer,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("arr_0") && format!("{err}").contains("arr"),
+        "expected flat-name collision error naming `arr_0` and `arr`, got: {err}"
+    );
+
+    // Public scalar `arr_0` combined with captured outer array `arr[1]`.
+    let err = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public arr_0\npublic out\nassert_eq(arr_0 + arr[1], out)",
+        &outer,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("arr_0") && format!("{err}").contains("arr"),
+        "expected flat-name collision error for public `arr_0` + `arr[1]`, got: {err}"
+    );
+
+    // Public scalar `arr_0` combined with `arr[0]` must NOT silently alias `arr[0]` to `arr_0`.
+    let err = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public arr_0\nassert_eq(arr[0], 1)\nassert_eq(arr_0, 4)",
+        &outer,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("arr_0") && format!("{err}").contains("arr"),
+        "expected flat-name collision error for public `arr_0` + `arr[0]`, got: {err}"
+    );
+}
+
+#[test]
+fn for_loop_var_named_arr_0_over_captured_arr_is_accepted() {
+    let outer = OuterScope {
+        values: [
+            ("arr", OuterScopeEntry::Array(2)),
+            ("arr_0", OuterScopeEntry::Scalar),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        ..Default::default()
+    };
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public out\nmut acc = 0\nfor arr_0 in arr { acc = acc + arr_0 }\nassert_eq(acc, out)",
+        &outer,
+    )
+    .unwrap();
+    assert_eq!(ir.capture_arrays.len(), 1);
+    assert_eq!(ir.capture_arrays[0].name, "arr");
+}
+
+#[test]
+fn public_array_input_does_not_alias_outer_scalar_arr_0() {
+    // Both `arr` and `arr_0` in outer scope, plus `public arr[2]` in block:
+    // reading bare `arr_0` must collide with `public arr[2]`, never silently
+    // read `arr[0]`.
+    let outer = OuterScope {
+        values: [
+            ("arr", OuterScopeEntry::Array(2)),
+            ("arr_0", OuterScopeEntry::Scalar),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        ..Default::default()
+    };
+    let err = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public arr[2]\nassert_eq(arr[0] + arr_0, 2)",
+        &outer,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("arr_0") && format!("{err}").contains("arr"),
+        "expected collision error for `public arr[2]` + outer scalar `arr_0`, got: {err}"
+    );
+
+    // Same when ONLY outer scalar `arr_0` exists (no outer `arr`):
+    let outer_only_scalar = OuterScope {
+        values: [("arr_0", OuterScopeEntry::Scalar)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        ..Default::default()
+    };
+    let err = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public arr[2]\nassert_eq(arr_0, 1)",
+        &outer_only_scalar,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err}").contains("arr_0") && format!("{err}").contains("arr"),
+        "expected collision error for `public arr[2]` + bare outer `arr_0`, got: {err}"
+    );
+
+    // When outer `arr_0` is NOT referenced, `public arr[2]` still succeeds cleanly.
+    let ir = ProveIrCompiler::<Bn254Fr>::compile_prove_block(
+        "public arr[2]\nassert_eq(arr[0] + arr[1], 3)",
+        &outer,
+    )
+    .unwrap();
+    assert!(ir.captures.is_empty());
+}

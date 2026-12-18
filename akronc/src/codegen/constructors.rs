@@ -51,6 +51,7 @@ impl Compiler {
                     type_ann: None,
                     is_mutable: false,
                     param_names: None,
+                    circuit_ir_handle: None,
                 },
             );
         }

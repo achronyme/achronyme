@@ -1,6 +1,6 @@
 use achronyme_parser::ast::{Block, ElseBranch, Expr, ForIterable, Span, Stmt};
 
-use super::graph::{call_targets, chain, effects_for_symbol};
+use super::graph::{call_targets, chain, effects_for_symbol, local_chain};
 use super::EffectInferenceResult;
 use crate::annotate::ResolvedProgram;
 use crate::module_graph::{ModuleGraph, ModuleId};
@@ -186,6 +186,22 @@ impl Validator<'_> {
             if effects_for_symbol(self.table, &self.effects.functions, symbol).intersects(requested)
             {
                 let path = chain(self.effects, self.table, symbol, requested);
+                if !path.is_empty() {
+                    return path;
+                }
+            }
+        }
+        for local_id in targets.local_fns {
+            if self
+                .effects
+                .local_functions
+                .get(&local_id)
+                .copied()
+                .unwrap_or_default()
+                .intersects(requested)
+            {
+                let path =
+                    local_chain(self.effects, self.table, self.resolved, local_id, requested);
                 if !path.is_empty() {
                     return path;
                 }

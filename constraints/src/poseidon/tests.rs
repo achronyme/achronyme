@@ -264,38 +264,35 @@ fn test_lfsr_deterministic() {
 }
 
 #[test]
-fn test_lfsr_vs_circomlibjs_constants_differ() {
-    // Documents that LFSR-generated constants do NOT match circomlibjs.
-    // This is a known divergence (iden3/circomlib#75).
+fn test_lfsr_matches_circomlibjs_round_constants() {
+    // Reference Grain LFSR encoding (sbox=0000 for x^alpha, exact field_size
+    // bit packing) must reproduce every one of circomlibjs's 195 round
+    // constants for BN254 (t=3, R_f=8, R_p=57).
     let lfsr = PoseidonParams::bn254_t3_lfsr();
     let circom = PoseidonParams::bn254_t3();
 
-    // Same structural parameters
     assert_eq!(lfsr.t, circom.t);
     assert_eq!(lfsr.r_f, circom.r_f);
     assert_eq!(lfsr.r_p, circom.r_p);
-    assert_eq!(lfsr.round_constants.len(), circom.round_constants.len());
-
-    // But different round constants
-    assert_ne!(
-        lfsr.round_constants[0], circom.round_constants[0],
-        "LFSR and circomlibjs first round constant must differ"
+    assert_eq!(
+        lfsr.round_constants, circom.round_constants,
+        "Grain LFSR round constants for BN254 t=3 must match CIRCOMLIB_RC exactly"
     );
 
-    // And different MDS matrices
+    // MDS still differs (fixed Cauchy 1/(i+j+t) vs circomlibjs MDS), so full
+    // hashes diverge unless circomlibjs's MDS is used.
     assert_ne!(
         lfsr.mds[0][0], circom.mds[0][0],
-        "LFSR and circomlibjs MDS[0][0] must differ"
+        "fixed Cauchy MDS and circomlibjs MDS differ by design"
     );
 
-    // Therefore different hash outputs
     let one = FieldElement::from_u64(1);
     let two = FieldElement::from_u64(2);
     let h_lfsr = poseidon_hash(&lfsr, one, two);
     let h_circom = poseidon_hash(&circom, one, two);
     assert_ne!(
         h_lfsr, h_circom,
-        "LFSR and circomlibjs must produce different hashes"
+        "different MDS matrices produce different full hashes"
     );
 }
 
@@ -349,6 +346,25 @@ fn test_bls12_381_hash_not_trivial() {
     let h2 = poseidon_hash(&params, BlsFE::from_u64(1), BlsFE::from_u64(2));
     assert!(!h2.is_zero());
     assert_ne!(h, h2, "different inputs must produce different hashes");
+
+    // Round constants must not all be even (regression guard against bit-shift
+    // packing bug that cleared bit 0 of every 255-bit BLS12-381 constant).
+    let odd_count = params
+        .round_constants
+        .iter()
+        .filter(|rc| (rc.to_canonical()[0] & 1) == 1)
+        .count();
+    assert!(
+        odd_count > 50,
+        "expected ~half of 195 BLS12-381 round constants to be odd, got {odd_count}"
+    );
+
+    // Known-answer check against independent reference Grain LFSR + Cauchy MDS.
+    let expected = BlsFE::from_decimal_str(
+        "40041268886046778270784131158597756232170944360194366907394785846593911573735",
+    )
+    .unwrap();
+    assert_eq!(h2, expected);
 }
 
 #[test]
@@ -411,6 +427,9 @@ fn test_goldilocks_hash_not_trivial() {
     let h2 = poseidon_hash(&params, GlFE::from_u64(1), GlFE::from_u64(2));
     assert!(!h2.is_zero());
     assert_ne!(h, h2);
+
+    // Known-answer check against independent reference Grain LFSR + Cauchy MDS.
+    assert_eq!(h2, GlFE::from_u64(10_910_106_269_865_233_280));
 }
 
 #[test]
