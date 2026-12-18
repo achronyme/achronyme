@@ -600,3 +600,29 @@ fn used_tautological_assert_eq_falls_back_with_parity() {
         true,
     );
 }
+
+/// A 200,000-step accumulator (`acc = acc + x`) is a left-deep `Add`
+/// chain: both the reference `decompose_sum` and the fused
+/// `collect_weighted_sum` used to recurse once per link and abort the
+/// process with a stack overflow. Both now walk iteratively under the
+/// same visit cap and agree that it is not a bit pattern.
+#[test]
+fn long_add_chain_does_not_overflow_stack_parity() {
+    let stats = assert_parity(
+        |sink| {
+            let x = input(sink, "x");
+            let out = input(sink, "out");
+            let mut acc = x;
+            for _ in 0..200_000 {
+                acc = sink.intern_pure(InstructionKind::Add {
+                    result: NodeId::PLACEHOLDER,
+                    lhs: acc,
+                    rhs: x,
+                });
+            }
+            assert_eq_effect(sink, acc, out);
+        },
+        false,
+    );
+    assert_eq!(stats.bit_pattern_bounds, 0);
+}

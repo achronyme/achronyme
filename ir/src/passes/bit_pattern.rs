@@ -28,6 +28,7 @@ mod sum;
 
 pub(crate) use detector::detect_bit_patterns_with;
 pub use detector::{detect_bit_patterns, BitPatternResult};
+pub(crate) use sum::weighted_sum_visit_cap;
 
 #[cfg(test)]
 mod tests;

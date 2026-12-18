@@ -165,10 +165,15 @@ pub trait CircomLibraryHandle: std::fmt::Debug + Send + Sync {
     /// template parameters). The ProveIR dispatcher uses this to decide
     /// whether a user-supplied `ArrayLit` should be expanded into
     /// per-element entries before calling [`instantiate_template`].
+    ///
+    /// `prime_id` is the scalar field of the circuit being compiled:
+    /// Circom `var` arithmetic (dimension expressions included) is
+    /// field arithmetic, so the library must fold it in that field.
     fn resolve_input_layout(
         &self,
         template_name: &str,
         template_args: &[FieldConst],
+        prime_id: memory::field::PrimeId,
     ) -> Option<Vec<CircomInputLayout>>;
 
     /// Instantiate a template into a fresh sub-circuit body.
@@ -176,6 +181,11 @@ pub trait CircomLibraryHandle: std::fmt::Debug + Send + Sync {
     /// `parent_prefix` is a caller-chosen unique identifier (e.g.
     /// `"circom_call_7"`) used to mangle all signal and local names
     /// so multiple instantiations never collide.
+    ///
+    /// `prime_id` is the scalar field of the circuit being compiled.
+    /// The template's compile-time `var` arithmetic (`1 / 2`, `-1`,
+    /// signed comparisons) must be folded modulo that prime — never
+    /// modulo a library-side default.
     fn instantiate_template(
         &self,
         template_name: &str,
@@ -183,6 +193,7 @@ pub trait CircomLibraryHandle: std::fmt::Debug + Send + Sync {
         signal_inputs: &HashMap<String, CircuitExpr>,
         parent_prefix: &str,
         span: &Span,
+        prime_id: memory::field::PrimeId,
     ) -> Result<CircomInstantiation, CircomDispatchError>;
 }
 
@@ -235,6 +246,7 @@ pub mod test_support {
             &self,
             template_name: &str,
             template_args: &[FieldConst],
+            _prime_id: memory::field::PrimeId,
         ) -> Option<Vec<CircomInputLayout>> {
             let sig = self.templates.get(template_name)?;
             if template_args.len() != sig.params.len() {
@@ -261,6 +273,7 @@ pub mod test_support {
             signal_inputs: &HashMap<String, CircuitExpr>,
             parent_prefix: &str,
             _span: &Span,
+            _prime_id: memory::field::PrimeId,
         ) -> Result<CircomInstantiation, CircomDispatchError> {
             let sig = self.templates.get(template_name).ok_or_else(|| {
                 CircomDispatchError::UnknownTemplate {

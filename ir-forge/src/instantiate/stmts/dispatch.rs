@@ -195,6 +195,26 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
             CircuitNode::WitnessArrayDecl { name, size, .. } => {
                 let size = self.resolve_array_size(size)?;
 
+                // A declared input array is already bound to its public
+                // / witness wires. Re-declaring it at the root with a
+                // different size would mint a second, private wire
+                // family under the same element names — the declared
+                // inputs would then appear in no constraint at all.
+                if self.active_depth == 0 {
+                    if let Some(&declared) = self.input_array_lens.get(name.as_str()) {
+                        if declared != size {
+                            return Err(ProveIrError::UnsupportedOperation {
+                                description: format!(
+                                    "signal array `{name}` is declared as a circuit input \
+                                     with {declared} element(s) but the circuit body \
+                                     declares it with {size}; the two must agree"
+                                ),
+                                span: self.current_span.clone().map(Box::new),
+                            });
+                        }
+                    }
+                }
+
                 if let Some(InstEnvValue::Array(existing)) = self.env_get(name) {
                     if existing.len() == size {
                         return Ok(());

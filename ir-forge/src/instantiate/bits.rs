@@ -224,6 +224,30 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         self.emit_recompose(&result_bits)
     }
 
+    /// Result of a shift by `shift >= num_bits`: every bit of the
+    /// `num_bits`-wide operand is shifted out, so the value is `0`.
+    ///
+    /// That is only true if the operand really fits in `num_bits` — the
+    /// precondition every other shift amount enforces through its
+    /// `Decompose(operand, num_bits)`. Enforce it here too with a
+    /// `RangeCheck(operand, num_bits)` (`num_bits == 0` pins the operand
+    /// to `0`), so the width contract holds on every branch. A width at
+    /// or above the modulus bit size bounds nothing — every field
+    /// element already fits — and is skipped.
+    ///
+    /// Mirrored by `DirectInternState::feed_symbolic_shift`.
+    fn emit_shifted_out(&mut self, operand: SsaVar, num_bits: u32) -> SsaVar {
+        if num_bits < F::MODULUS_BIT_SIZE {
+            let checked = self.fresh_var();
+            self.push_inst(Instruction::RangeCheck {
+                result: checked,
+                operand,
+                bits: num_bits,
+            });
+        }
+        self.emit_const(FieldElement::<F>::zero())
+    }
+
     /// Emit right shift: decompose, take bits[shift..], recompose.
     pub(super) fn emit_shift_right(
         &mut self,
@@ -232,7 +256,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         num_bits: u32,
     ) -> Result<SsaVar, ProveIrError> {
         if shift >= num_bits {
-            return Ok(self.emit_const(FieldElement::<F>::zero()));
+            return Ok(self.emit_shifted_out(operand, num_bits));
         }
         let bits = self.emit_decompose_bits(operand, num_bits)?;
         // Right shift: drop the lowest `shift` bits
@@ -248,7 +272,7 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
         num_bits: u32,
     ) -> Result<SsaVar, ProveIrError> {
         if shift >= num_bits {
-            return Ok(self.emit_const(FieldElement::<F>::zero()));
+            return Ok(self.emit_shifted_out(operand, num_bits));
         }
         let bits = self.emit_decompose_bits(operand, num_bits)?;
         // Left shift: prepend `shift` zeros, truncate to num_bits

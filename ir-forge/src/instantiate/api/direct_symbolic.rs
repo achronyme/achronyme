@@ -629,6 +629,24 @@ impl DirectInternState {
         self.forget_const(result_var);
 
         if shift >= num_bits {
+            // Every bit is shifted out, so the result is 0 — provided
+            // the operand fits in `num_bits`, which every other shift
+            // amount enforces through its `Decompose`. Enforce it here
+            // with a `RangeCheck` (`num_bits == 0` pins the operand to
+            // 0); a width at or above the modulus bit size bounds
+            // nothing and is skipped. Mirrors
+            // `Instantiator::emit_shifted_out`.
+            if num_bits < F::MODULUS_BIT_SIZE {
+                let Some(op_id) = self.resolve(operand_var) else {
+                    return;
+                };
+                let checked = sink.fresh_id();
+                sink.emit_effect(InstructionKind::RangeCheck {
+                    result: checked,
+                    operand: op_id,
+                    bits: num_bits,
+                });
+            }
             let zero = sink.intern_pure(InstructionKind::Const {
                 result: NodeId::PLACEHOLDER,
                 value: FieldElement::<F>::zero(),

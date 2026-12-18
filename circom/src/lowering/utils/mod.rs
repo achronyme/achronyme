@@ -26,7 +26,7 @@ pub use eval_value::{EvalValue, PrecomputeResult};
 pub use precompute::{
     const_eval_with_arrays, const_eval_with_functions, fc_map_to_bigval, precompute_all,
     precompute_array_vars, precompute_vars, try_eval_expr, try_eval_function_call,
-    try_eval_function_call_to_value, try_eval_stmt_in_place,
+    try_eval_function_call_to_value, try_eval_stmt_in_place, try_eval_stmt_with_arrays,
 };
 
 /// Extract a simple identifier name from an expression.
@@ -212,6 +212,47 @@ pub fn const_eval_ctx(
     let empty_fns = HashMap::new();
     let empty_arrays: HashMap<String, eval_value::EvalValue> = HashMap::new();
     eval::eval_expr(expr, &lookup, &empty_arrays, &empty_fns, 0).map(|v| v.to_field_const())
+}
+
+/// [`const_eval_ctx`] with user-defined function calls enabled.
+///
+/// Same identifier resolution (`param_values`, `known_constants`,
+/// `bound_const_vars`), but `nbits(n)`-style calls are evaluated
+/// through `ctx.functions`. Used where Circom requires a compile-time
+/// constant and a function call is a perfectly ordinary way to spell
+/// one: signal dimensions (`signal output out[nbits(n)]`) and loop
+/// bounds (`for (var i = 0; i < nbits(n); i++)`).
+///
+/// Kept separate from [`const_eval_ctx`] on purpose: that one also
+/// decides whether a `var` initialiser folds to a literal or is lowered
+/// through the function-inlining / witness-lift path, and widening it
+/// would change the IR emitted for existing circuits.
+pub fn const_eval_ctx_with_functions(
+    expr: &Expr,
+    ctx: &super::context::LoweringContext<'_>,
+    env: &super::env::LoweringEnv,
+) -> Option<FieldConst> {
+    let lookup = CtxEnvLookup::new(ctx, env);
+    let empty_arrays: HashMap<String, eval_value::EvalValue> = HashMap::new();
+    eval::eval_expr(expr, &lookup, &empty_arrays, &ctx.functions, 0).map(|v| v.to_field_const())
+}
+
+/// [`const_eval_ctx`] with user-defined function calls **and**
+/// indexing into the compile-time arrays of `env.known_array_values`
+/// (at any depth of the expression: `tbl[0] + 1`, `f(tbl[i])`).
+///
+/// The same evaluator the signal-shape walk uses, against the live
+/// lowering state. `None` whenever the expression reads anything that
+/// is not a compile-time value (a signal, a `var` bound to a circuit
+/// expression, an array that is no longer a known table).
+pub fn const_eval_ctx_full(
+    expr: &Expr,
+    ctx: &super::context::LoweringContext<'_>,
+    env: &super::env::LoweringEnv,
+) -> Option<FieldConst> {
+    let lookup = CtxEnvLookup::new(ctx, env);
+    eval::eval_expr(expr, &lookup, &env.known_array_values, &ctx.functions, 0)
+        .map(|v| v.to_field_const())
 }
 
 #[cfg(test)]

@@ -342,6 +342,11 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     public_inputs: Vec<ProveInputDecl>,
     /// Witness input declarations.
     witness_inputs: Vec<ProveInputDecl>,
+    /// Flattened names of every declared public / witness input. An
+    /// array input `a[n]` is bound element-wise as `a_0 .. a_{n-1}`;
+    /// this registry rejects a scalar (or array) input whose own name
+    /// is spelled like one of those elements.
+    input_flat_names: crate::flat_names::FlatNameRegistry,
     /// Directory of the source file being compiled (for resolving relative imports).
     source_dir: Option<std::path::PathBuf>,
     /// Module loader for resolving imports (shared across recursive loads).

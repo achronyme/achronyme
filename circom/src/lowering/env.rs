@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use ir_forge::types::FieldConst;
 
+use super::error::LoweringError;
 use super::utils::EvalValue;
 
 /// Identifier resolution categories for lowering.
@@ -81,6 +82,25 @@ pub struct LoweringEnv {
     /// instantiator can't resolve (the array isn't a `WitnessArrayDecl`
     /// visible across the inline boundary).
     pub is_inlined: bool,
+    /// Flattened size of every signal array this template declares, as
+    /// evaluated by [`super::signals::compute_signal_shapes`] at the
+    /// `signal` statement. The interface (`ProveInputDecl`s, the
+    /// parent's view of a component) is sized from the same shapes, so
+    /// the body's `SignalDecl` lowering registers exactly this size
+    /// and rejects any disagreement.
+    pub signal_sizes: HashMap<String, usize>,
+    /// Signals, components and `var`s declared in this template scope,
+    /// in the flattened namespace they all share: `a[1]` is emitted as
+    /// `a_1`, so a separately declared `a_1` would silently replace it
+    /// (or be replaced). Every declaration is checked here and the
+    /// lowering fails closed on a collision.
+    pub flat_names: ir_forge::flat_names::FlatNameRegistry,
+    /// `var` names that are spelled like an array element
+    /// (`<base>_<index>`). Kept apart from `flat_names`: a `var` is
+    /// only ever in conflict with an *element* of a signal / component
+    /// array, never with another declaration of its own name (block
+    /// scopes legitimately reuse `var` names with different shapes).
+    pub element_like_vars: HashSet<String>,
 }
 
 impl LoweringEnv {
@@ -98,7 +118,157 @@ impl LoweringEnv {
             known_array_values: HashMap::new(),
             written_nested_literals: HashSet::new(),
             is_inlined: false,
+            signal_sizes: HashMap::new(),
+            flat_names: ir_forge::flat_names::FlatNameRegistry::new(),
+            element_like_vars: HashSet::new(),
         }
+    }
+
+    /// Declare a scalar signal or component in the flattened namespace.
+    pub fn declare_flat_scalar(
+        &mut self,
+        name: &str,
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        self.flat_names
+            .declare_scalar(name)
+            .map_err(|c| flat_name_error(&c, span))
+    }
+
+    /// Declare a signal array with `len` flattened elements
+    /// (`None`: size not known in this lowering — every `name_<i>` is
+    /// then treated as taken).
+    pub fn declare_flat_array(
+        &mut self,
+        name: &str,
+        len: Option<usize>,
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        let len = len.unwrap_or(ir_forge::flat_names::UNKNOWN_ARRAY_LEN);
+        self.check_vars_against_array(name, len, span)?;
+        self.flat_names
+            .declare_array(name, len)
+            .map_err(|c| flat_name_error(&c, span))
+    }
+
+    /// Declare a component array (elements named `name_i`, `name_i_j`, …).
+    ///
+    /// A `var` is checked against every level the registry records for
+    /// the declaration — `d`, and each row `d_<i>…` — so `var d_0_1`
+    /// (an element of the row `d_0` of `component d[2][3]`) is caught
+    /// whichever of the two is declared first.
+    pub fn declare_flat_component_array(
+        &mut self,
+        name: &str,
+        dims: &[Option<usize>],
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        if !self.element_like_vars.is_empty() {
+            let levels: HashMap<String, usize> =
+                ir_forge::flat_names::segmented_array_levels(name, dims)
+                    .into_iter()
+                    .collect();
+            self.check_vars_against_arrays(|base| levels.get(base).copied(), span)?;
+        }
+        self.flat_names
+            .declare_segmented_array(name, dims)
+            .map_err(|c| flat_name_error(&c, span))
+    }
+
+    /// Join the flattened namespaces of the two branches of a runtime
+    /// `if` back into this scope (the branches were lowered against
+    /// separate copies of `self`).
+    ///
+    /// Both branches are emitted into the one flat scope of the
+    /// template, so everything either declares is taken from here on,
+    /// and a name of one branch that aliases an array element of the
+    /// other is a collision. The same declaration in both branches
+    /// (`if (c) { var x = 1; } else { var x = 2; }`, `signal s[2]` in
+    /// each) is not.
+    pub fn merge_branch_flat_names(
+        &mut self,
+        branches: [&LoweringEnv; 2],
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        for branch in branches {
+            self.flat_names
+                .merge(&branch.flat_names)
+                .map_err(|c| flat_name_error(&c, span))?;
+            self.element_like_vars
+                .extend(branch.element_like_vars.iter().cloned());
+        }
+        // Each branch checked its own vars against its own arrays;
+        // what is left is a var of one against an array of the other.
+        let arrays = &self.flat_names;
+        self.check_vars_against_arrays(|base| arrays.array_len(base), span)
+    }
+
+    /// Declare a `var`. Only its spelling as an element of a declared
+    /// signal / component array is a conflict.
+    pub fn declare_flat_var(
+        &mut self,
+        name: &str,
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        let Some((base, index)) = ir_forge::flat_names::split_flat_element_name(name) else {
+            return Ok(());
+        };
+        if let Some(len) = self.flat_names.array_len(base) {
+            if index < len {
+                return Err(flat_name_error(
+                    &ir_forge::flat_names::FlatNameCollision::ElementAlias {
+                        name: name.to_string(),
+                        array: base.to_string(),
+                        len,
+                        index,
+                    },
+                    span,
+                ));
+            }
+        }
+        self.element_like_vars.insert(name.to_string());
+        Ok(())
+    }
+
+    fn check_vars_against_array(
+        &self,
+        array: &str,
+        len: usize,
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        self.check_vars_against_arrays(|base| (base == array).then_some(len), span)
+    }
+
+    /// Reject any element-like `var` spelled as an element of one of
+    /// the arrays `array_len` knows (base name → element count).
+    fn check_vars_against_arrays(
+        &self,
+        array_len: impl Fn(&str) -> Option<usize>,
+        span: &diagnostics::Span,
+    ) -> Result<(), LoweringError> {
+        // Sorted: which collision is reported must not depend on hash
+        // order.
+        let mut vars: Vec<&String> = self.element_like_vars.iter().collect();
+        vars.sort();
+        for var in vars {
+            let Some((base, index)) = ir_forge::flat_names::split_flat_element_name(var) else {
+                continue;
+            };
+            if let Some(len) = array_len(base) {
+                if index < len {
+                    return Err(flat_name_error(
+                        &ir_forge::flat_names::FlatNameCollision::ElementAlias {
+                            name: var.clone(),
+                            array: base.to_string(),
+                            len,
+                            index,
+                        },
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resolve an identifier to its kind, or None if unknown.
@@ -140,4 +310,11 @@ impl LoweringEnv {
             None
         }
     }
+}
+
+fn flat_name_error(
+    collision: &ir_forge::flat_names::FlatNameCollision,
+    span: &diagnostics::Span,
+) -> LoweringError {
+    LoweringError::with_code(format!("name collision: {collision}"), "E215", span)
 }

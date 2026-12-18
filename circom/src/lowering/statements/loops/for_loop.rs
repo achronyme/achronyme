@@ -12,7 +12,7 @@ use super::*;
 pub(in crate::lowering::statements) fn lower_for_loop<'a>(
     init: &Stmt,
     condition: &Expr,
-    step: &Stmt,
+    step: &'a Stmt,
     body: &'a ast::Block,
     span: &diagnostics::Span,
     env: &mut LoweringEnv,
@@ -37,11 +37,110 @@ pub(in crate::lowering::statements) fn lower_for_loop<'a>(
         env.bound_const_vars.remove(name);
         env.known_constants.remove(name);
     }
-    let exit = lower_for_loop_body(init, condition, step, body, span, env, nodes, ctx, pending)?;
+    // `for (var i = …)` declares a loop-scoped iterator: an outer
+    // `var i` is shadowed inside the loop only and holds its own value
+    // again afterwards — the signal-shape walk (`signals::shapes`)
+    // scopes it the same way. Its compile-time entries are set aside
+    // for the duration of the loop (the body must resolve `i` to the
+    // iterator, never to the outer constant) and put back whatever
+    // strategy lowers the loop, and however it ends.
+    let shadowed = match init {
+        Stmt::VarDecl { names, .. } if names.len() == 1 => {
+            let rebinds = body_controls_its_own_schedule(&body.stmts, condition, &names[0]);
+            Some(ShadowedOuterVar::set_aside(
+                &names[0], rebinds, span, env, nodes, ctx,
+            ))
+        }
+        _ => None,
+    };
+    let result = lower_for_loop_body(init, condition, step, body, span, env, nodes, ctx, pending);
+    if let Some(shadowed) = shadowed {
+        shadowed.restore(span, env, nodes, ctx);
+    }
+    let exit = result?;
     if let Some(name) = predeclared {
         bind_predeclared_iterator_exit(name, exit, span, env, nodes, ctx);
     }
     Ok(())
+}
+
+/// The outer `var`, if any, hidden by a `for (var <same name> = …)`
+/// header.
+struct ShadowedOuterVar {
+    name: String,
+    tables: TableEntries,
+    /// Whether a binding of this name was in scope before the loop.
+    existed: bool,
+    /// Whether the loop rebinds the name in the node stream. Only a
+    /// dynamically scheduled loop does (its `i++` is lowered as a
+    /// statement, emitting `Let i = …`); every other strategy keeps the
+    /// iterator out of the SSA bindings.
+    rebinds: bool,
+    /// Fresh name the outer binding was copied to ahead of the loop,
+    /// when its value is not a compile-time constant.
+    saved_as: Option<String>,
+}
+
+impl ShadowedOuterVar {
+    fn set_aside(
+        name: &str,
+        rebinds: bool,
+        span: &diagnostics::Span,
+        env: &mut LoweringEnv,
+        nodes: &mut Vec<CircuitNode>,
+        ctx: &mut LoweringContext<'_>,
+    ) -> Self {
+        let existed = env.locals.contains(name);
+        let tables = TableEntries::take(name, env, ctx);
+        let saved_as = (existed && rebinds && tables.constant().is_none()).then(|| {
+            let saved = format!("__for_outer{}__{name}", ctx.next_anon_id());
+            nodes.push(CircuitNode::Let {
+                name: saved.clone(),
+                value: CircuitExpr::Var(name.to_string()),
+                span: Some(SpanRange::from_span(span)),
+            });
+            env.locals.insert(saved.clone());
+            saved
+        });
+        Self {
+            name: name.to_string(),
+            tables,
+            existed,
+            rebinds,
+            saved_as,
+        }
+    }
+
+    fn restore(
+        self,
+        span: &diagnostics::Span,
+        env: &mut LoweringEnv,
+        nodes: &mut Vec<CircuitNode>,
+        ctx: &mut LoweringContext<'_>,
+    ) {
+        if !self.existed {
+            // No outer `var`: the iterator simply goes out of scope.
+            // (Leaving it in `locals` would make the next loop over
+            // the same name look like it shadows something.)
+            env.locals.remove(&self.name);
+        } else if self.rebinds {
+            // The SSA binding has to follow the tables: `Var(name)`
+            // now reads the iterator's last value.
+            let value = match (self.tables.constant(), self.saved_as) {
+                (Some(value), _) => Some(CircuitExpr::Const(value)),
+                (None, Some(saved)) => Some(CircuitExpr::Var(saved)),
+                (None, None) => None,
+            };
+            if let Some(value) = value {
+                nodes.push(CircuitNode::Let {
+                    name: self.name.clone(),
+                    value,
+                    span: Some(SpanRange::from_span(span)),
+                });
+            }
+        }
+        self.tables.restore(&self.name, env, ctx);
+    }
 }
 
 /// Rebind a pre-declared loop iterator to the value it holds when the
@@ -129,7 +228,7 @@ fn iterator_exit_value(start: u64, end: u64, is_descending: bool) -> IteratorExi
 fn lower_for_loop_body<'a>(
     init: &Stmt,
     condition: &Expr,
-    step: &Stmt,
+    step: &'a Stmt,
     body: &'a ast::Block,
     span: &diagnostics::Span,
     env: &mut LoweringEnv,
@@ -191,6 +290,19 @@ fn lower_for_loop_body<'a>(
             ));
         }
     };
+
+    // Every strategy below fixes the iteration schedule from the header
+    // alone: `start`, the bound resolved once, a unit step. That is
+    // only the loop Circom runs when the body leaves the iterator and
+    // everything the condition reads untouched. `for (...; i < n; i++)
+    // { ...; i++; }`, `n--`, `if (i == 1) { n = 4; }` or `i = 6` in the
+    // body change the schedule, so such a loop is unrolled by actually
+    // running its header against the live compile-time state.
+    if body_controls_its_own_schedule(&body.stmts, condition, &var_name) {
+        return lower_for_loop_dynamic(
+            &var_name, start, condition, step, body, span, env, nodes, ctx, pending,
+        );
+    }
 
     // Extract end bound + direction from condition.
     // Ascending: `i < N` / `i <= N`. Descending: `i != -1`.
@@ -474,5 +586,240 @@ fn lower_for_loop_body<'a>(
         }
     }
 
+    Ok(exit)
+}
+
+/// Most iterations a dynamically scheduled `for` loop may run before
+/// the lowering gives up on it terminating.
+const MAX_DYNAMIC_FOR_ITERS: usize = 1 << 20;
+
+/// `true` if the body can change how many times the loop runs: it
+/// writes the iterator, or a variable the condition reads.
+fn body_controls_its_own_schedule(body: &[Stmt], condition: &Expr, var_name: &str) -> bool {
+    let written = schedule_written_names(body);
+    if written.is_empty() {
+        return false;
+    }
+    written.contains(var_name)
+        || written
+            .iter()
+            .any(|name| expr_references_ident(condition, name))
+}
+
+/// Every name the body can rebind as far as the loop schedule is
+/// concerned: assignments, compound assignments, `++` / `--`, **and
+/// `var` declarations**. A Circom `var` is template-scoped here, so
+/// `var n = 2;` inside the body of `for (…; i < n; …)` rewrites the
+/// very `n` the condition reads, exactly like `n = 2;` (the
+/// signal-shape walk treats it the same way).
+///
+/// Kept apart from [`body_written_var_names`], whose other callers
+/// (the memoization carry analysis) rely on a declaration being a
+/// *reset*, not a carried write.
+fn schedule_written_names(body: &[Stmt]) -> HashSet<String> {
+    let mut written = body_written_var_names(body);
+    written.extend(body_schedule_declared_names(body));
+    written
+}
+
+/// `var` names declared in `stmts` at any depth, except the iterator a
+/// nested `for (var j = …)` header declares: that one is scoped to the
+/// nested loop and restored when it ends, so it never changes a value
+/// the enclosing loop's schedule reads.
+fn body_schedule_declared_names(stmts: &[Stmt]) -> HashSet<String> {
+    fn walk(stmt: &Stmt, acc: &mut HashSet<String>) {
+        match stmt {
+            Stmt::VarDecl { names, .. } => acc.extend(names.iter().cloned()),
+            Stmt::IfElse {
+                then_body,
+                else_body,
+                ..
+            } => {
+                then_body.stmts.iter().for_each(|s| walk(s, acc));
+                match else_body {
+                    Some(ElseBranch::Block(b)) => b.stmts.iter().for_each(|s| walk(s, acc)),
+                    Some(ElseBranch::IfElse(s)) => walk(s, acc),
+                    None => {}
+                }
+            }
+            Stmt::Block(b) => b.stmts.iter().for_each(|s| walk(s, acc)),
+            Stmt::For { init, body, .. } => {
+                if !matches!(init.as_ref(), Stmt::VarDecl { .. }) {
+                    walk(init, acc);
+                }
+                body.stmts.iter().for_each(|s| walk(s, acc));
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                body.stmts.iter().for_each(|s| walk(s, acc))
+            }
+            _ => {}
+        }
+    }
+    let mut declared = HashSet::new();
+    stmts.iter().for_each(|s| walk(s, &mut declared));
+    declared
+}
+
+/// The three compile-time tables' entries for one name.
+struct TableEntries {
+    param: Option<FieldConst>,
+    known: Option<FieldConst>,
+    bound: Option<FieldConst>,
+}
+
+impl TableEntries {
+    /// The compile-time value these entries resolve to, in lookup
+    /// precedence order.
+    fn constant(&self) -> Option<FieldConst> {
+        self.param.or(self.known).or(self.bound)
+    }
+
+    fn take(name: &str, env: &mut LoweringEnv, ctx: &mut LoweringContext<'_>) -> Self {
+        Self {
+            param: ctx.param_values.remove(name),
+            known: env.known_constants.remove(name),
+            bound: env.bound_const_vars.remove(name),
+        }
+    }
+
+    fn restore(self, name: &str, env: &mut LoweringEnv, ctx: &mut LoweringContext<'_>) {
+        fn put(table: &mut HashMap<String, FieldConst>, name: &str, value: Option<FieldConst>) {
+            match value {
+                Some(v) => {
+                    table.insert(name.to_string(), v);
+                }
+                None => {
+                    table.remove(name);
+                }
+            }
+        }
+        put(&mut ctx.param_values, name, self.param);
+        put(&mut env.known_constants, name, self.known);
+        put(&mut env.bound_const_vars, name, self.bound);
+    }
+}
+
+/// Unroll a `for` loop whose body writes its iterator or a variable of
+/// its condition, by executing the header for real:
+///
+/// 1. the iterator is seeded with `start` in the compile-time tables;
+/// 2. the condition is evaluated against the **live** tables — the
+///    loop ends the first time it is 0;
+/// 3. the body is lowered statement by statement (its `i++`, `n--`,
+///    `i = 6`, `n = 4` update the tables as they go);
+/// 4. the header step is lowered as an ordinary statement, on top of
+///    whatever value the body left in the iterator.
+///
+/// The iterator and the condition's variables therefore have to stay
+/// compile-time constants throughout; if the body makes one of them
+/// depend on a signal, the condition (or the step) stops being
+/// evaluable and the loop is rejected with `E208` — a circuit's shape
+/// cannot depend on a witness value.
+///
+/// Returns the iterator's exit value (for a pre-declared iterator,
+/// which outlives the loop).
+#[allow(clippy::too_many_arguments)]
+fn lower_for_loop_dynamic<'a>(
+    var_name: &str,
+    start: u64,
+    condition: &Expr,
+    step: &'a Stmt,
+    body: &'a ast::Block,
+    span: &diagnostics::Span,
+    env: &mut LoweringEnv,
+    nodes: &mut Vec<CircuitNode>,
+    ctx: &mut LoweringContext<'a>,
+    pending: &mut HashMap<String, PendingComponent<'a>>,
+) -> Result<Option<IteratorExit>, LoweringError> {
+    let not_constant = |what: &str| {
+        LoweringError::with_code(
+            format!(
+                "for loop {what} is not a compile-time constant: the loop body \
+                 assigns the iterator `{var_name}` or a variable of the loop \
+                 condition, and the value it assigns is not known at compile time"
+            ),
+            "E208",
+            span,
+        )
+    };
+    let eval_const = |expr: &Expr, env: &LoweringEnv, ctx: &LoweringContext<'a>| {
+        crate::lowering::utils::const_eval_ctx(expr, ctx, env)
+            .or_else(|| crate::lowering::utils::const_eval_ctx_with_functions(expr, ctx, env))
+    };
+
+    env.locals.insert(var_name.to_string());
+    let outer = TableEntries::take(var_name, env, ctx);
+    let start = FieldConst::from_u64(start);
+    ctx.param_values.insert(var_name.to_string(), start);
+    env.known_constants.insert(var_name.to_string(), start);
+    env.bound_const_vars.insert(var_name.to_string(), start);
+
+    // Names whose compound assignments must stay compile-time for the
+    // schedule to remain decidable (see the `CompoundAssign` lowering).
+    let mut control: Vec<String> = vec![var_name.to_string()];
+    for name in schedule_written_names(&body.stmts) {
+        if name != var_name && expr_references_ident(condition, &name) {
+            control.push(name);
+        }
+    }
+    let added: Vec<String> = control
+        .into_iter()
+        .filter(|name| ctx.schedule_vars.insert(name.clone()))
+        .collect();
+
+    let mut run = || -> Result<(), LoweringError> {
+        let mut iterations = 0usize;
+        loop {
+            let cond = eval_const(condition, env, ctx).ok_or_else(|| not_constant("condition"))?;
+            if cond.is_zero() {
+                return Ok(());
+            }
+            if iterations == MAX_DYNAMIC_FOR_ITERS {
+                return Err(LoweringError::with_code(
+                    format!(
+                        "for loop did not terminate within {MAX_DYNAMIC_FOR_ITERS} \
+                         iterations during compile-time unrolling"
+                    ),
+                    "E208",
+                    span,
+                ));
+            }
+            iterations += 1;
+            for stmt in body.stmts.iter().chain(std::iter::once(step)) {
+                let pre_len = nodes.len();
+                super::super::lower_stmt(stmt, env, nodes, ctx, pending)?;
+                // Same per-statement splice as the direct unroll.
+                if !ctx.pending_nodes.is_empty() {
+                    let pending_nodes: Vec<_> = ctx.pending_nodes.drain(..).collect();
+                    nodes.splice(pre_len..pre_len, pending_nodes);
+                }
+            }
+            // The step must have left the iterator a known constant.
+            if eval_const(
+                &Expr::Ident {
+                    name: var_name.to_string(),
+                    span: span.clone(),
+                },
+                env,
+                ctx,
+            )
+            .is_none()
+            {
+                return Err(not_constant("step"));
+            }
+        }
+    };
+    let result = run();
+
+    for name in &added {
+        ctx.schedule_vars.remove(name);
+    }
+    let exit = ctx
+        .param_values
+        .get(var_name)
+        .copied()
+        .map(IteratorExit::Value);
+    outer.restore(var_name, env, ctx);
+    result?;
     Ok(exit)
 }

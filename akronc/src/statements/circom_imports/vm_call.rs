@@ -169,6 +169,15 @@ impl CircomVmCallEmitter for Compiler {
             library.as_ref(),
             &template_name,
             &template_const_args,
+            // VM-mode circom calls execute on BN254: the runtime
+            // handler (`DefaultCircomWitnessHandler`) evaluates every
+            // template in `Bn254Fr` and resolves the layout it
+            // unflattens these registers with in that field,
+            // regardless of `--prime`. Resolving here in
+            // `self.prime_id` would let the two layouts disagree
+            // under e.g. `ach run --prime bls12-381` for a dimension
+            // whose value depends on the field.
+            memory::field::PrimeId::Bn254,
         )
         .ok_or_else(|| {
             CompilerError::CompileError(

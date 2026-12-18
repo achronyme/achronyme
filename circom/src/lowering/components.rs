@@ -15,6 +15,7 @@
 //! `component_field` (single underscore separator).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ir_forge::types::mangle::mangle_nodes;
 use ir_forge::types::{CircuitBinOp, CircuitExpr, CircuitNode, FieldConst};
@@ -24,7 +25,7 @@ use crate::ast::TemplateDef;
 use super::context::LoweringContext;
 use super::env::LoweringEnv;
 use super::error::LoweringError;
-use super::signals::{collect_signal_names, extract_signal_array_sizes, extract_signal_strides};
+use super::signals::{collect_signal_names, compute_signal_shapes, SignalShapes};
 use super::statements::lower_stmts;
 use super::utils::EvalValue;
 
@@ -44,6 +45,7 @@ pub fn inline_component_body<'a>(
     comp_name: &str,
     template: &'a TemplateDef,
     template_args: &[CircuitExpr],
+    parent_env: &LoweringEnv,
     ctx: &mut LoweringContext<'a>,
     span: &diagnostics::Span,
 ) -> Result<Vec<CircuitNode>, LoweringError> {
@@ -52,6 +54,7 @@ pub fn inline_component_body<'a>(
         template,
         template_args,
         &HashMap::new(),
+        parent_env,
         ctx,
         span,
     )
@@ -72,6 +75,7 @@ pub fn inline_component_body_with_arrays<'a>(
     template: &'a TemplateDef,
     template_args: &[CircuitExpr],
     array_args: &HashMap<String, EvalValue>,
+    parent_env: &LoweringEnv,
     ctx: &mut LoweringContext<'a>,
     span: &diagnostics::Span,
 ) -> Result<Vec<CircuitNode>, LoweringError> {
@@ -81,18 +85,21 @@ pub fn inline_component_body_with_arrays<'a>(
         template_args,
         array_args,
         &HashMap::new(),
+        parent_env,
         ctx,
         span,
     )
 }
 
 /// Inline with constant signal input propagation.
+#[allow(clippy::too_many_arguments)]
 pub fn inline_component_body_with_const_inputs<'a>(
     comp_name: &str,
     template: &'a TemplateDef,
     template_args: &[CircuitExpr],
     array_args: &HashMap<String, EvalValue>,
     const_inputs: &HashMap<String, FieldConst>,
+    parent_env: &LoweringEnv,
     ctx: &mut LoweringContext<'a>,
     span: &diagnostics::Span,
 ) -> Result<Vec<CircuitNode>, LoweringError> {
@@ -102,17 +109,20 @@ pub fn inline_component_body_with_const_inputs<'a>(
         template_args,
         array_args,
         const_inputs,
+        parent_env,
         ctx,
         span,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_component_body_impl<'a>(
     comp_name: &str,
     template: &'a TemplateDef,
     template_args: &[CircuitExpr],
     array_args: &HashMap<String, EvalValue>,
     const_inputs: &HashMap<String, FieldConst>,
+    parent_env: &LoweringEnv,
     ctx: &mut LoweringContext<'a>,
     span: &diagnostics::Span,
 ) -> Result<Vec<CircuitNode>, LoweringError> {
@@ -151,26 +161,21 @@ fn inline_component_body_impl<'a>(
         }
     }
 
-    // Extract param values from template args for cache key + stride computation.
-    let mut param_values: HashMap<String, FieldConst> = HashMap::new();
-    for (i, param) in template.params.iter().enumerate() {
-        if let Some(arg) = template_args.get(i) {
-            match arg {
-                CircuitExpr::Const(fc) => {
-                    param_values.insert(param.clone(), *fc);
-                }
-                CircuitExpr::Capture(name) | CircuitExpr::Var(name) => {
-                    if let Some(&val) = ctx.param_values.get(name) {
-                        param_values.insert(param.clone(), val);
-                    }
-                }
-                other => {
-                    if let Some(val) = try_eval_circuit_expr_fc(other, &ctx.param_values) {
-                        param_values.insert(param.clone(), val);
-                    }
-                }
-            }
-        }
+    // Param values from the template args (cache key + signal shapes),
+    // resolved by the same helper the parent used when it registered
+    // this component.
+    let param_values = resolve_template_param_values(template, template_args, parent_env, ctx);
+
+    // Signal shapes of this instance — the single source of truth for
+    // its array sizes and strides. The parent registered `comp.sig`
+    // from the shapes it saw at the declaration; the two views must be
+    // identical, or the parent would wire / read flat slots the body
+    // does not define. Checked before the cache lookup so a deferred
+    // `ComponentCall` is covered too.
+    let shapes = component_signal_shapes(template, &param_values, array_args, ctx);
+    if let Err(e) = check_parent_agrees(comp_name, template, &shapes, parent_env, span) {
+        ctx.inline_depth -= 1;
+        return Err(e);
     }
 
     // Check body cache: only cache when const_inputs and array_args are empty,
@@ -282,25 +287,28 @@ fn inline_component_body_impl<'a>(
         env.known_array_values.insert(name, val);
     }
 
-    // Register multi-dimensional array strides for linearized indexing
-    let stride_map = extract_signal_strides(template, &ctx.param_values);
-    for (name, strides) in &stride_map {
-        env.strides.insert(name.clone(), strides.clone());
-    }
-
-    // Register signal array sizes so that resolve_array_element works
-    // (e.g., `xL[i-1]` resolves to `xL_4` during loop unrolling)
-    let array_sizes = extract_signal_array_sizes(template, &ctx.param_values);
-    for (signal_name, total_size) in array_sizes {
-        env.arrays.insert(signal_name.clone(), total_size);
-        for i in 0..total_size {
-            env.locals.insert(format!("{signal_name}_{i}"));
+    // Register signal array sizes (so that `resolve_array_element`
+    // works: `xL[i-1]` resolves to `xL_4` during loop unrolling) and
+    // multi-dimensional strides, from the shapes. A signal with an
+    // inner dimension that is not known here gets no strides; any
+    // multi-dimensional access to it is rejected.
+    for shape in shapes.decls() {
+        if let Some(total_size) = shape.total() {
+            env.signal_sizes.insert(shape.name.clone(), total_size);
+            env.arrays.insert(shape.name.clone(), total_size);
+            for i in 0..total_size {
+                env.locals.insert(format!("{}_{i}", shape.name));
+            }
+        }
+        if let Some(strides) = shape.strides() {
+            env.strides.insert(shape.name.clone(), strides);
         }
     }
 
     // Remove reassigned vars from `ctx.param_values` before body lowering so
     // accumulators / mutated vars never read a stale precomputed constant
-    // (strides and array sizes above already resolved using precomputed dims).
+    // (signal shapes above were evaluated against the exact value at
+    // each declaration).
     for name in &reassigned {
         if !param_values.contains_key(name) {
             ctx.param_values.remove(name);
@@ -343,61 +351,176 @@ fn inline_component_body_impl<'a>(
     Ok(mangled)
 }
 
-/// Register a component's output and intermediate signals as locals in the
-/// parent environment (with mangled names).
+/// Register a component's signals in the parent environment (with
+/// mangled names): locals, array sizes, per-element names and
+/// multi-dimensional strides.
+///
+/// Sizes and strides come from [`component_signal_shapes`] — the very
+/// shapes `inline_component_body_*` sizes the sub-template body with —
+/// so `c.out[r][i]` in the parent addresses the flat slot the body
+/// defines. A signal whose dimensions are not compile-time constants
+/// even though every template argument is known is an error; one whose
+/// dimensions depend on an argument with no known value here is left
+/// without size/strides (multi-dimensional accesses to it are then
+/// rejected instead of being linearised with a made-up stride).
 pub fn register_component_locals(
     comp_name: &str,
     template: &TemplateDef,
     template_args: &[CircuitExpr],
+    array_args: &HashMap<String, EvalValue>,
     parent_env: &mut LoweringEnv,
-) {
-    let signals = collect_signal_names(&template.body.stmts);
-    for (name, sig_type) in &signals {
-        match sig_type {
-            crate::ast::SignalType::Input
-            | crate::ast::SignalType::Output
-            | crate::ast::SignalType::Intermediate => {
-                parent_env.locals.insert(format!("{comp_name}.{name}"));
+    ctx: &mut LoweringContext<'_>,
+) -> Result<(), LoweringError> {
+    let param_values = resolve_template_param_values(template, template_args, parent_env, ctx);
+    let shapes = component_signal_shapes(template, &param_values, array_args, ctx);
+
+    for shape in shapes.decls() {
+        for (pos, dim) in shape.dims.iter().enumerate() {
+            if *dim == super::signals::DimShape::Unresolved {
+                return Err(super::signals::unresolved_dimension_error(shape, pos));
             }
         }
     }
 
-    // Propagate stride info for multi-dim arrays to parent env
-    let param_values: HashMap<String, FieldConst> = template
-        .params
-        .iter()
-        .enumerate()
-        .filter_map(|(i, param)| {
-            template_args
-                .get(i)
-                .and_then(|arg| {
-                    if let CircuitExpr::Const(fc) = arg {
-                        Some(*fc)
-                    } else {
-                        None
-                    }
-                })
-                .map(|val| (param.clone(), val))
-        })
-        .collect();
-
-    let stride_map = extract_signal_strides(template, &param_values);
-    for (signal_name, strides) in stride_map {
-        parent_env
-            .strides
-            .insert(format!("{comp_name}.{signal_name}"), strides);
+    let signals = collect_signal_names(&template.body.stmts);
+    for (name, _) in &signals {
+        parent_env.locals.insert(format!("{comp_name}.{name}"));
     }
 
-    // Register array sizes and individual element names for component signals
-    let array_sizes = extract_signal_array_sizes(template, &param_values);
-    for (signal_name, total_size) in array_sizes {
-        let mangled_array = format!("{comp_name}.{signal_name}");
-        parent_env.arrays.insert(mangled_array.clone(), total_size);
-        // Register individual elements as locals: mux.out_0, mux.out_1, ...
-        for i in 0..total_size {
-            parent_env.locals.insert(format!("{mangled_array}_{i}"));
+    for shape in shapes.decls() {
+        let mangled_array = format!("{comp_name}.{}", shape.name);
+        if let Some(strides) = shape.strides() {
+            parent_env.strides.insert(mangled_array.clone(), strides);
+        }
+        if let Some(total_size) = shape.total() {
+            parent_env.arrays.insert(mangled_array.clone(), total_size);
+            // Register individual elements as locals: mux.out_0, mux.out_1, ...
+            for i in 0..total_size {
+                parent_env.locals.insert(format!("{mangled_array}_{i}"));
+            }
         }
     }
+    Ok(())
+}
+
+/// Values of a template's parameters, from the lowered argument
+/// expressions of one instantiation.
+///
+/// The one resolver for both sides of a component boundary (the
+/// parent's registration and the body's inlining): a constant, a name
+/// with a known compile-time value, or arithmetic over those. A
+/// parameter whose argument does not resolve is simply absent.
+///
+/// A name is looked up in the parent's `bound_const_vars` first — the
+/// live value of a `var` at this point of the body, including one
+/// declared inside a taken `if` branch (`if (n > 1) { var w = 3; c =
+/// T(w); }`), which the up-front precompute never sees — then in
+/// `ctx.param_values`.
+fn resolve_template_param_values(
+    template: &TemplateDef,
+    template_args: &[CircuitExpr],
+    parent_env: &LoweringEnv,
+    ctx: &LoweringContext<'_>,
+) -> HashMap<String, FieldConst> {
+    let lookup = |name: &str| {
+        parent_env
+            .bound_const_vars
+            .get(name)
+            .or_else(|| ctx.param_values.get(name))
+            .copied()
+    };
+    let mut param_values: HashMap<String, FieldConst> = HashMap::new();
+    for (i, param) in template.params.iter().enumerate() {
+        if let Some(arg) = template_args.get(i) {
+            if let Some(val) = try_eval_circuit_expr_fc(arg, &lookup) {
+                param_values.insert(param.clone(), val);
+            }
+        }
+    }
+    param_values
+}
+
+/// Signal shapes of `template` instantiated with `param_values` /
+/// `array_args` — see [`compute_signal_shapes`]. Cached per
+/// `(template, params, array arguments)`, so the parent's registration
+/// of a component and the inlining of its body share one evaluation
+/// (and are, by construction, the same shapes).
+fn component_signal_shapes(
+    template: &TemplateDef,
+    param_values: &HashMap<String, FieldConst>,
+    array_args: &HashMap<String, EvalValue>,
+    ctx: &mut LoweringContext<'_>,
+) -> Rc<SignalShapes> {
+    let mut cache_key = build_cache_key(&template.name, param_values);
+    if !array_args.is_empty() {
+        // Array arguments are part of the instance's identity: spell
+        // them out (sorted by parameter name) after a separator no
+        // scalar key contains.
+        use std::fmt::Write;
+        let mut arrays: Vec<_> = array_args.iter().collect();
+        arrays.sort_by_key(|(name, _)| name.as_str());
+        for (name, value) in arrays {
+            let _ = write!(cache_key, "|{name}={value:?}");
+        }
+    }
+    if let Some(shapes) = ctx.signal_shape_cache.get(&cache_key) {
+        return Rc::clone(shapes);
+    }
+    let shapes = Rc::new(compute_signal_shapes(
+        &template.body.stmts,
+        &template.params,
+        param_values,
+        array_args,
+        &ctx.functions,
+    ));
+    ctx.signal_shape_cache.insert(cache_key, Rc::clone(&shapes));
+    shapes
+}
+
+/// Verify that the parent's registered view of `comp_name`'s signal
+/// arrays (sizes and strides under `comp.sig`) is the one the body is
+/// about to be lowered with.
+fn check_parent_agrees(
+    comp_name: &str,
+    template: &TemplateDef,
+    shapes: &SignalShapes,
+    parent_env: &LoweringEnv,
+    span: &diagnostics::Span,
+) -> Result<(), LoweringError> {
+    for shape in shapes.decls() {
+        let mangled = format!("{comp_name}.{}", shape.name);
+        // The parent registered nothing where the body has a size /
+        // strides (`(None, Some(_))`) is a disagreement too: the
+        // parent would address `comp.sig[i][j]` without the layout the
+        // body defines its slots with. The converse (`(Some(_),
+        // None)`) cannot be told apart from a parent-side array of
+        // another origin and is caught when the body declares the
+        // signal.
+        let size_differs = match (parent_env.arrays.get(&mangled), shape.total()) {
+            (Some(parent), Some(child)) => *parent != child,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let strides_differ = match (parent_env.strides.get(&mangled), shape.strides()) {
+            (Some(parent), Some(child)) => *parent != child,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if size_differs || strides_differ {
+            return Err(LoweringError::with_code(
+                format!(
+                    "component `{comp_name}` (template `{}`): signal `{}` has a different \
+                     shape at its instantiation than at the point its inputs were \
+                     wired; the template arguments must be the same compile-time \
+                     constants at both points",
+                    template.name, shape.name
+                ),
+                "E214",
+                span,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Try to evaluate a `CircuitExpr` to a `FieldConst` using a context of known values.
@@ -406,12 +529,12 @@ pub fn register_component_locals(
 /// Used to resolve expression-valued template args like `(r+1)*t`.
 fn try_eval_circuit_expr_fc(
     expr: &CircuitExpr,
-    context: &HashMap<String, FieldConst>,
+    context: &dyn Fn(&str) -> Option<FieldConst>,
 ) -> Option<FieldConst> {
     use super::utils::BigVal;
     match expr {
         CircuitExpr::Const(fc) => Some(*fc),
-        CircuitExpr::Var(name) | CircuitExpr::Capture(name) => context.get(name).copied(),
+        CircuitExpr::Var(name) | CircuitExpr::Capture(name) => context(name),
         CircuitExpr::BinOp { op, lhs, rhs } => {
             let l = BigVal::from_field_const(try_eval_circuit_expr_fc(lhs, context)?);
             let r = BigVal::from_field_const(try_eval_circuit_expr_fc(rhs, context)?);

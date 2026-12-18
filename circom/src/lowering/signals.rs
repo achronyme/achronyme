@@ -15,7 +15,11 @@ use ir_forge::types::{ArraySize, FieldConst, ProveInputDecl};
 use crate::ast::{Expr, MainComponent, SignalType, Stmt, TemplateDef};
 
 use super::error::LoweringError;
-use super::utils::{const_eval_u64, const_eval_with_params};
+use super::utils::const_eval_u64;
+
+pub mod shapes;
+
+pub use shapes::{compute_signal_shapes, DimShape, SignalShape, SignalShapes};
 
 /// Collected signal declarations from a template, categorized by role.
 #[derive(Debug)]
@@ -37,23 +41,19 @@ pub struct SignalLayout {
 #[derive(Debug)]
 pub struct OutputSignal {
     pub name: String,
+    /// The dimensions that resolved to a literal at the declaration.
     pub dimensions: Vec<u64>,
+    /// Flattened size of the public output wire family: `None` for a
+    /// scalar, exactly like an input signal's `ProveInputDecl`.
+    pub array_size: Option<ArraySize>,
 }
 
 impl OutputSignal {
     /// Convert to a `ProveInputDecl` for use as a public output wire.
     pub fn to_input_decl(&self) -> ProveInputDecl {
-        let array_size = match self.dimensions.len() {
-            0 => None,
-            1 => Some(ArraySize::Literal(self.dimensions[0] as usize)),
-            _ => {
-                let total: u64 = self.dimensions.iter().product();
-                Some(ArraySize::Literal(total as usize))
-            }
-        };
         ProveInputDecl {
             name: self.name.clone(),
-            array_size,
+            array_size: self.array_size.clone(),
             ir_type: IrType::Field,
         }
     }
@@ -71,9 +71,9 @@ pub struct IntermediateSignal {
 ///
 /// Thin wrapper over [`extract_signal_layout_with_captures`] that
 /// derives captures and the public-signals list from the main
-/// component's AST. Kept as the legacy entry point for the
-/// `compile_file` path; the library-mode caller uses the captures
-/// version directly.
+/// component's AST, and evaluates the signal shapes with `known_vars`
+/// as additional known values. Test entry point; the lowering pipeline
+/// computes the shapes once and uses the captures version directly.
 pub fn extract_signal_layout(
     template: &TemplateDef,
     main: Option<&MainComponent>,
@@ -90,11 +90,28 @@ pub fn extract_signal_layout(
         })
         .collect();
     let public_signals: Vec<String> = main.map(|m| m.public_signals.clone()).unwrap_or_default();
-    extract_signal_layout_with_captures(template, &captures, &public_signals, known_vars)
+    let mut params = captures.clone();
+    for (name, &val) in known_vars {
+        params.insert(name.clone(), val);
+    }
+    let shapes = compute_signal_shapes(
+        &template.body.stmts,
+        &template.params,
+        &params,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    extract_signal_layout_with_captures(template, &captures, &public_signals, &shapes)
 }
 
-/// Extract signal layout from a template using an explicit captures
-/// map and public-signals list, without touching a `MainComponent`.
+/// Build the signal layout of a template from its signal shapes.
+///
+/// `shapes` must come from [`compute_signal_shapes`] over this
+/// template's body: every size here is the one the dimension
+/// expressions evaluate to **at the `signal` statement**, which is the
+/// same value the body lowering sees. `captures` are the template
+/// parameter values known in this lowering — a dimension is only ever
+/// left symbolic (`ArraySize::Capture`) for a parameter that has none.
 ///
 /// This is the library-mode entry point used by
 /// [`super::template::lower_template_with_captures`]. Callers pass
@@ -104,18 +121,11 @@ pub fn extract_signal_layout_with_captures(
     template: &TemplateDef,
     captures: &HashMap<String, FieldConst>,
     public_signals: &[String],
-    known_vars: &HashMap<String, FieldConst>,
+    shapes: &SignalShapes,
 ) -> Result<SignalLayout, LoweringError> {
     let public_set: HashSet<&str> = public_signals.iter().map(|s| s.as_str()).collect();
 
     let template_params: HashSet<String> = template.params.iter().cloned().collect();
-
-    // Merge captures and pre-computed vars into a single lookup map
-    // for dimension resolution.
-    let mut param_values: HashMap<String, FieldConst> = captures.clone();
-    for (name, &val) in known_vars {
-        param_values.insert(name.clone(), val);
-    }
 
     let mut layout = SignalLayout {
         public_inputs: Vec::new(),
@@ -124,54 +134,37 @@ pub fn extract_signal_layout_with_captures(
         intermediates: Vec::new(),
     };
 
-    for stmt in &template.body.stmts {
-        if let Stmt::SignalDecl {
-            signal_type,
-            declarations,
-            span,
-            ..
-        } = stmt
-        {
-            for decl in declarations {
-                let dimensions =
-                    eval_dimensions(&decl.dimensions, &template_params, &param_values, span)?;
+    for shape in shapes.decls() {
+        let dimensions = resolve_layout_dimensions(shape, &template_params, captures)?;
+        let dim_literals: Vec<u64> = dimensions
+            .iter()
+            .filter_map(|d| match d {
+                ResolvedDim::Literal(n) => Some(*n),
+                ResolvedDim::Capture(_) => None,
+            })
+            .collect();
 
-                match signal_type {
-                    SignalType::Input => {
-                        let input_decl = make_input_decl(&decl.name, &dimensions);
-                        if public_set.contains(decl.name.as_str()) {
-                            layout.public_inputs.push(input_decl);
-                        } else {
-                            layout.witness_inputs.push(input_decl);
-                        }
-                    }
-                    SignalType::Output => {
-                        let dim_literals: Vec<u64> = dimensions
-                            .iter()
-                            .filter_map(|d| match d {
-                                ResolvedDim::Literal(n) => Some(*n),
-                                ResolvedDim::Capture(_) => None,
-                            })
-                            .collect();
-                        layout.outputs.push(OutputSignal {
-                            name: decl.name.clone(),
-                            dimensions: dim_literals,
-                        });
-                    }
-                    SignalType::Intermediate => {
-                        let dim_literals: Vec<u64> = dimensions
-                            .iter()
-                            .filter_map(|d| match d {
-                                ResolvedDim::Literal(n) => Some(*n),
-                                ResolvedDim::Capture(_) => None,
-                            })
-                            .collect();
-                        layout.intermediates.push(IntermediateSignal {
-                            name: decl.name.clone(),
-                            dimensions: dim_literals,
-                        });
-                    }
+        match shape.signal_type {
+            SignalType::Input => {
+                let input_decl = make_input_decl(&shape.name, &dimensions);
+                if public_set.contains(shape.name.as_str()) {
+                    layout.public_inputs.push(input_decl);
+                } else {
+                    layout.witness_inputs.push(input_decl);
                 }
+            }
+            SignalType::Output => {
+                layout.outputs.push(OutputSignal {
+                    name: shape.name.clone(),
+                    dimensions: dim_literals,
+                    array_size: dims_to_array_size(&dimensions),
+                });
+            }
+            SignalType::Intermediate => {
+                layout.intermediates.push(IntermediateSignal {
+                    name: shape.name.clone(),
+                    dimensions: dim_literals,
+                });
             }
         }
     }
@@ -186,77 +179,123 @@ enum ResolvedDim {
     Capture(String),
 }
 
-/// Evaluate signal dimension expressions.
+/// Turn a signal's shape into layout dimensions.
 ///
-/// Dimensions can be:
-/// - Literal numbers: `signal input x[4]`
-/// - Template parameter identifiers: `signal input x[n]`
-/// - Expressions over params: `signal output x[n+1]` (evaluated with param_values)
-fn eval_dimensions(
-    dims: &[Expr],
+/// - [`DimShape::Known`] → a literal.
+/// - [`DimShape::Deferred`] (some template parameter has no value in
+///   this lowering): an expression over template parameters is kept
+///   symbolic as a capture; anything else is an error.
+/// - [`DimShape::Unresolved`] → an error. Every parameter is known and
+///   the dimension still is not a compile-time constant at the
+///   declaration; there is no sound size to assume.
+fn resolve_layout_dimensions(
+    shape: &SignalShape,
     template_params: &HashSet<String>,
-    param_values: &HashMap<String, FieldConst>,
-    parent_span: &diagnostics::Span,
+    captures: &HashMap<String, FieldConst>,
 ) -> Result<Vec<ResolvedDim>, LoweringError> {
-    let mut result = Vec::with_capacity(dims.len());
-    for dim in dims {
-        // 1. Try pure constant (no params needed)
-        if let Some(n) = const_eval_u64(dim) {
-            result.push(ResolvedDim::Literal(n));
-        }
-        // 2. Simple template param identifier or pre-computed var
-        else if let Expr::Ident { name, .. } = dim {
-            if template_params.contains(name) {
-                // If we have the value, resolve eagerly
-                if let Some(val) = param_values.get(name).and_then(|fc| fc.to_u64()) {
-                    result.push(ResolvedDim::Literal(val));
-                } else if param_values.contains_key(name) {
-                    // Value exists but doesn't fit u64 — invalid for dimensions
+    let mut result = Vec::with_capacity(shape.dims.len());
+    // Driven by `dims` alone: zipping with `dim_exprs` would silently
+    // drop every dimension past the shorter of the two and hand back a
+    // *scalar* layout for a signal that has dimensions.
+    for (pos, dim) in shape.dims.iter().enumerate() {
+        match dim {
+            DimShape::Known(n) => result.push(ResolvedDim::Literal(*n)),
+            DimShape::Unresolved => return Err(unresolved_dimension_error(shape, pos)),
+            DimShape::Deferred => {
+                let Some(expr) = shape.dim_exprs.get(pos) else {
                     return Err(LoweringError::new(
-                        format!("signal array dimension `{name}` value exceeds u64 range"),
-                        parent_span,
+                        "signal array dimension must be a compile-time constant or \
+                         template parameter",
+                        &shape.span,
                     ));
-                } else {
-                    result.push(ResolvedDim::Capture(name.clone()));
+                };
+                if let Expr::Ident { name, .. } = expr {
+                    if template_params.contains(name) {
+                        if captures.contains_key(name) {
+                            // Value exists but did not evaluate to a
+                            // `u64` — invalid for a dimension.
+                            return Err(LoweringError::new(
+                                format!("signal array dimension `{name}` value exceeds u64 range"),
+                                &shape.span,
+                            ));
+                        }
+                        result.push(ResolvedDim::Capture(name.clone()));
+                        continue;
+                    }
+                    return Err(LoweringError::new(
+                        format!(
+                            "signal array dimension `{name}` is not a compile-time constant \
+                             or template parameter"
+                        ),
+                        &shape.span,
+                    ));
                 }
-            } else if let Some(val) = param_values.get(name.as_str()).and_then(|fc| fc.to_u64()) {
-                // Pre-computed var (e.g., `var nb = nbits(...)`)
-                result.push(ResolvedDim::Literal(val));
-            } else {
-                return Err(LoweringError::new(
-                    format!(
-                        "signal array dimension `{name}` is not a compile-time constant \
-                         or template parameter"
-                    ),
-                    parent_span,
-                ));
+                // Expression with unknown params — valid only if every
+                // variable in it is a template parameter. Stored as the
+                // first unknown param (best effort — works for simple
+                // cases).
+                let unknown_param = expr_uses_only_params(expr, template_params)
+                    .then(|| find_first_param(expr, template_params))
+                    .flatten();
+                match unknown_param {
+                    Some(name) => result.push(ResolvedDim::Capture(name)),
+                    None => {
+                        return Err(LoweringError::new(
+                            "signal array dimension must be a compile-time constant or \
+                             template parameter",
+                            &shape.span,
+                        ));
+                    }
+                }
             }
         }
-        // 3. Expression involving params (e.g., n+1, n*2)
-        else if let Some(n) = const_eval_with_params(dim, param_values).and_then(|fc| fc.to_u64())
-        {
-            result.push(ResolvedDim::Literal(n));
-        }
-        // 4. Expression with unknown params — check if all vars are params
-        else if expr_uses_only_params(dim, template_params) {
-            // Valid expression but param values not available yet.
-            // Store the first param as capture (best effort — works for simple cases).
-            if let Some(name) = find_first_param(dim, template_params) {
-                result.push(ResolvedDim::Capture(name));
-            } else {
-                return Err(LoweringError::new(
-                    "signal array dimension must be a compile-time constant or template parameter",
-                    parent_span,
-                ));
-            }
-        } else {
-            return Err(LoweringError::new(
-                "signal array dimension must be a compile-time constant or template parameter",
-                parent_span,
-            ));
+    }
+    // The flattened size is `prod(dims)`: reject a product that does
+    // not fit `usize` here, once, so no consumer has to multiply
+    // unchecked.
+    let mut total: usize = 1;
+    for dim in &result {
+        if let ResolvedDim::Literal(n) = dim {
+            total = usize::try_from(*n)
+                .ok()
+                .and_then(|n| total.checked_mul(n))
+                .ok_or_else(|| {
+                    LoweringError::with_code(
+                        format!(
+                            "signal array `{}` is too large: the product of its \
+                             dimensions overflows the addressable size",
+                            shape.name
+                        ),
+                        "E214",
+                        &shape.span,
+                    )
+                })?;
         }
     }
     Ok(result)
+}
+
+/// The error for a signal dimension that is not a compile-time
+/// constant at its declaration even though every template parameter is
+/// known.
+///
+/// `pos` is the index of the offending dimension in `shape.dims`.
+pub(super) fn unresolved_dimension_error(shape: &SignalShape, pos: usize) -> LoweringError {
+    let what = match shape.dim_exprs.get(pos) {
+        Some(Expr::Ident { name, .. }) => format!("`{name}`"),
+        _ => "expression".to_string(),
+    };
+    LoweringError::with_code(
+        format!(
+            "dimension {what} of signal `{}` is not a compile-time constant at the \
+             signal declaration; a signal array must be sized by constants, template \
+             parameters, or `var`s whose value is known at compile time when the \
+             `signal` statement is reached",
+            shape.name
+        ),
+        "E214",
+        shape.dim_span(pos),
+    )
 }
 
 /// Check if an expression only references template parameters (no unknown vars).
@@ -289,21 +328,27 @@ fn dims_to_array_size(dims: &[ResolvedDim]) -> Option<ArraySize> {
     match dims.len() {
         0 => None,
         1 => match &dims[0] {
-            ResolvedDim::Literal(n) => Some(ArraySize::Literal(*n as usize)),
+            ResolvedDim::Literal(n) => Some(ArraySize::Literal(
+                usize::try_from(*n).unwrap_or(usize::MAX),
+            )),
             ResolvedDim::Capture(name) => Some(ArraySize::Capture(name.clone())),
         },
         _ => {
             // Multi-dimensional: flatten if all literal.
-            let mut total: u64 = 1;
+            // The product was already checked to fit `usize` when the
+            // dimensions were resolved (`resolve_layout_dimensions`).
+            let mut total: usize = 1;
             for d in dims {
                 match d {
-                    ResolvedDim::Literal(n) => total *= n,
+                    ResolvedDim::Literal(n) => {
+                        total = total.saturating_mul(usize::try_from(*n).unwrap_or(usize::MAX));
+                    }
                     ResolvedDim::Capture(name) => {
                         return Some(ArraySize::Capture(name.clone()));
                     }
                 }
             }
-            Some(ArraySize::Literal(total as usize))
+            Some(ArraySize::Literal(total))
         }
     }
 }
@@ -315,96 +360,6 @@ fn make_input_decl(name: &str, dims: &[ResolvedDim]) -> ProveInputDecl {
         array_size: dims_to_array_size(dims),
         ir_type: IrType::Field,
     }
-}
-
-/// Extract multi-dimensional array stride info from a template's signal declarations.
-///
-/// For each signal with 2+ dimensions, computes the inner dimension strides.
-/// Used during component inlining to enable linearized multi-dim indexing.
-///
-/// `param_values` maps template param names to their concrete values.
-pub fn extract_signal_strides(
-    template: &TemplateDef,
-    param_values: &HashMap<String, FieldConst>,
-) -> HashMap<String, Vec<usize>> {
-    let mut strides = HashMap::new();
-
-    for stmt in &template.body.stmts {
-        if let Stmt::SignalDecl { declarations, .. } = stmt {
-            for decl in declarations {
-                if decl.dimensions.len() >= 2 {
-                    // Resolve each dimension to a concrete size
-                    let resolved: Vec<Option<u64>> = decl
-                        .dimensions
-                        .iter()
-                        .map(|dim| {
-                            const_eval_u64(dim).or_else(|| {
-                                const_eval_with_params(dim, param_values).and_then(|fc| fc.to_u64())
-                            })
-                        })
-                        .collect();
-
-                    // Compute strides from right to left:
-                    // For dims [d0, d1, d2], strides = [d1*d2, d2]
-                    let n = resolved.len();
-                    let mut dim_strides = Vec::with_capacity(n - 1);
-                    let mut product: usize = 1;
-                    for i in (1..n).rev() {
-                        if let Some(d) = resolved[i] {
-                            product *= d as usize;
-                        }
-                        dim_strides.push(product);
-                    }
-                    dim_strides.reverse();
-                    // Only the first n-1 dimensions have strides
-                    // (the last dimension has implicit stride 1)
-
-                    if dim_strides.iter().all(|&s| s > 0) {
-                        strides.insert(decl.name.clone(), dim_strides);
-                    }
-                }
-            }
-        }
-    }
-
-    strides
-}
-
-/// Extract total array sizes for all array signals in a template.
-///
-/// Returns a map of signal name → total flattened element count.
-/// Used during component inlining to register arrays in the env.
-pub fn extract_signal_array_sizes(
-    template: &TemplateDef,
-    param_values: &HashMap<String, FieldConst>,
-) -> HashMap<String, usize> {
-    let mut sizes = HashMap::new();
-
-    for stmt in &template.body.stmts {
-        if let Stmt::SignalDecl { declarations, .. } = stmt {
-            for decl in declarations {
-                if !decl.dimensions.is_empty() {
-                    let mut total: usize = 1;
-                    let mut resolved = true;
-                    for dim in &decl.dimensions {
-                        if let Some(n) = const_eval_u64(dim).or_else(|| {
-                            const_eval_with_params(dim, param_values).and_then(|fc| fc.to_u64())
-                        }) {
-                            total *= n as usize;
-                        } else {
-                            resolved = false;
-                            break;
-                        }
-                    }
-                    if resolved && total > 0 {
-                        sizes.insert(decl.name.clone(), total);
-                    }
-                }
-            }
-        }
-    }
-
-    sizes
 }
 
 /// Collect all signal names declared in a template body (non-recursive, top-level only).

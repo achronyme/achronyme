@@ -58,6 +58,17 @@ pub struct LoweringContext<'a> {
     /// replay is a no-op and a hit behaves exactly like the
     /// no-constant-output case). Keyed like [`Self::body_cache`].
     pub body_const_outputs: HashMap<String, Vec<(String, FieldConst)>>,
+    /// Signal shapes per `(template, params, array arguments)` (the
+    /// [`Self::body_cache`] key, extended with the array arguments
+    /// when there are any), so the parent's registration of a
+    /// component and the inlining of its body share one evaluation.
+    pub signal_shape_cache: HashMap<String, std::rc::Rc<super::signals::SignalShapes>>,
+    /// Vars that decide the iteration schedule of a `for` loop being
+    /// unrolled dynamically (its iterator and the condition variables
+    /// its body writes). A compound assignment to one of them with a
+    /// compile-time right-hand side keeps the compile-time tables in
+    /// step instead of evicting the name.
+    pub schedule_vars: HashSet<String>,
     /// Side-channel for [`CircuitNode`]s produced during expression
     /// lowering that must land in the enclosing body *before* the
     /// statement whose expression emitted them. Populated by the
@@ -160,6 +171,8 @@ impl<'a> LoweringContext<'a> {
             body_cache: HashMap::new(),
             component_bodies: HashMap::new(),
             body_const_outputs: HashMap::new(),
+            signal_shape_cache: HashMap::new(),
+            schedule_vars: HashSet::new(),
             pending_nodes: Vec::new(),
             flush_tracker: FlushTracker::default(),
             placeholder_loop_var: None,
@@ -260,6 +273,8 @@ impl<'a> LoweringContext<'a> {
             body_cache: HashMap::new(),
             component_bodies: HashMap::new(),
             body_const_outputs: HashMap::new(),
+            signal_shape_cache: HashMap::new(),
+            schedule_vars: HashSet::new(),
             param_values: HashMap::new(),
             bus_names: HashSet::new(),
             anon_counter: 0,

@@ -38,7 +38,14 @@ pub(super) fn lower_var_assign<'a>(
         if let Some(call) = extract_component_call(value, env, ctx)? {
             if let Some(template) = ctx.templates.get(call.template_name.as_str()) {
                 let template = *template;
-                register_component_locals(&comp_name, template, &call.scalar_args, env);
+                register_component_locals(
+                    &comp_name,
+                    template,
+                    &call.scalar_args,
+                    &call.array_args,
+                    env,
+                    ctx,
+                )?;
 
                 let signals = collect_signal_names(&template.body.stmts);
                 let input_signals: HashSet<String> = signals
@@ -53,6 +60,7 @@ pub(super) fn lower_var_assign<'a>(
                         template,
                         &call.scalar_args,
                         &call.array_args,
+                        env,
                         ctx,
                         span,
                     )?;
@@ -126,6 +134,11 @@ pub(super) fn lower_var_assign<'a>(
     // result under the target name so subsequent `table[i][j]` reads
     // resolve via `env.known_array_values`.
     if let Some(eval_val) = super::super::arrays::try_eval_array_init(value, env, ctx) {
+        env.declare_flat_array(
+            &name,
+            super::super::vars::eval_value_flat_len(&eval_val),
+            span,
+        )?;
         super::super::arrays::expand_eval_value_to_nodes(&name, &eval_val, nodes, env, sr);
         env.known_array_values.insert(name.clone(), eval_val);
         env.locals.insert(name);
@@ -144,7 +157,14 @@ pub(super) fn lower_var_assign<'a>(
                 if let Some(call) = extract_component_call(value, env, ctx)? {
                     if let Some(template) = ctx.templates.get(call.template_name.as_str()) {
                         let template = *template;
-                        register_component_locals(&name, template, &call.scalar_args, env);
+                        register_component_locals(
+                            &name,
+                            template,
+                            &call.scalar_args,
+                            &call.array_args,
+                            env,
+                            ctx,
+                        )?;
                         let signals = collect_signal_names(&template.body.stmts);
                         let input_signals: HashSet<String> = signals
                             .iter()
@@ -157,6 +177,7 @@ pub(super) fn lower_var_assign<'a>(
                                 template,
                                 &call.scalar_args,
                                 &call.array_args,
+                                env,
                                 ctx,
                                 span,
                             )?;

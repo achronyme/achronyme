@@ -17,7 +17,6 @@ use ir_forge::{
 };
 
 use super::instantiate::{instantiate_template_into, InstantiationError, TemplateOutput};
-use super::metadata::resolve_entry;
 use super::types::{CircomLibrary, DimensionExpr};
 use super::LibraryError;
 
@@ -41,6 +40,7 @@ impl CircomLibraryHandle for CircomLibrary {
         &self,
         template_name: &str,
         template_args: &[FieldConst],
+        prime_id: memory::field::PrimeId,
     ) -> Option<Vec<CircomInputLayout>> {
         let entry = self.template(template_name)?;
         if template_args.len() != entry.params.len() {
@@ -50,7 +50,9 @@ impl CircomLibraryHandle for CircomLibrary {
         for (name, fc) in entry.params.iter().zip(template_args.iter()) {
             known_params.insert(name.clone(), *fc);
         }
-        let resolved = resolve_entry(entry, &known_params);
+        // Dimension expressions are Circom `var` arithmetic: fold them
+        // in the caller's field.
+        let resolved = super::metadata::resolve_entry_in_field(entry, &known_params, prime_id);
         let mut out = Vec::with_capacity(resolved.inputs.len());
         for sig in &resolved.inputs {
             let mut dims = Vec::with_capacity(sig.dimensions.len());
@@ -75,15 +77,22 @@ impl CircomLibraryHandle for CircomLibrary {
         signal_inputs: &HashMap<String, CircuitExpr>,
         parent_prefix: &str,
         span: &Span,
+        prime_id: memory::field::PrimeId,
     ) -> Result<CircomInstantiation, CircomDispatchError> {
-        match instantiate_template_into(
-            self,
-            template_name,
-            template_args,
-            signal_inputs,
-            parent_prefix,
-            span,
-        ) {
+        // Lower under the caller's prime so every compile-time `var`
+        // fold (`BigVal` field arithmetic, `const_fold`, bit widths,
+        // the Artik lift) happens modulo the field of the circuit the
+        // template is being inlined into.
+        match crate::lowering::const_fold::with_active_prime(prime_id, || {
+            instantiate_template_into(
+                self,
+                template_name,
+                template_args,
+                signal_inputs,
+                parent_prefix,
+                span,
+            )
+        }) {
             Ok(inst) => {
                 let outputs = inst
                     .outputs
@@ -245,6 +254,7 @@ mod tests {
             &inputs,
             "c0",
             &empty_span(),
+            memory::field::PrimeId::Bn254,
         )
         .expect("instantiation should succeed");
 
@@ -265,6 +275,7 @@ mod tests {
             &HashMap::new(),
             "c0",
             &empty_span(),
+            memory::field::PrimeId::Bn254,
         )
         .unwrap_err();
         assert!(matches!(err, CircomDispatchError::UnknownTemplate { .. }));
@@ -287,6 +298,7 @@ mod tests {
             &HashMap::new(),
             "c0",
             &empty_span(),
+            memory::field::PrimeId::Bn254,
         )
         .unwrap_err();
         assert!(matches!(

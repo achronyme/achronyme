@@ -116,19 +116,50 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
     // Input declarations
     // -------------------------------------------------------------------
 
+    /// Declare one public / witness input: emit its `Input` wire(s) and
+    /// bind them in the env.
+    ///
+    /// Inputs are bound by flattened name (`a[i]` → `a_i`), so every
+    /// name must be claimed exactly once. `declared` tracks the names
+    /// already taken by earlier inputs of this ProveIR; a second claim
+    /// — a duplicate input, or a scalar `a_1` next to an array `a[2]`
+    /// — would overwrite the first binding and leave its wire detached
+    /// from every constraint, so it is a hard error here regardless of
+    /// which frontend produced the ProveIR.
     pub(super) fn declare_input(
         &mut self,
         decl: &ProveInputDecl,
         visibility: Visibility,
+        declared: &mut crate::flat_names::FlatNameRegistry,
     ) -> Result<(), ProveIrError> {
         let ir_type = decl.ir_type;
 
         match &decl.array_size {
             Some(array_size) => {
                 let size = self.resolve_array_size(array_size)?;
+                declared
+                    .declare_array(&decl.name, size)
+                    .map_err(|collision| ProveIrError::InputNameCollision {
+                        collision,
+                        span: None,
+                    })?;
+                if self.env.contains_key(decl.name.as_str()) {
+                    return Err(ProveIrError::DuplicateInput {
+                        name: decl.name.clone(),
+                        span: None,
+                    });
+                }
                 let mut elem_vars = Vec::with_capacity(size);
                 for i in 0..size {
                     let elem_name = format!("{}_{i}", decl.name);
+                    // Backstop for the registry: no element may land on
+                    // a name that is already bound.
+                    if self.env.contains_key(elem_name.as_str()) {
+                        return Err(ProveIrError::DuplicateInput {
+                            name: elem_name,
+                            span: None,
+                        });
+                    }
                     let v = self.emit_input(&elem_name, visibility, ir_type);
                     self.env
                         .insert(Cow::Owned(elem_name), InstEnvValue::Scalar(v));
@@ -140,6 +171,18 @@ impl<'a, F: FieldBackend> Instantiator<'a, F> {
                 );
             }
             None => {
+                declared.declare_scalar(&decl.name).map_err(|collision| {
+                    ProveIrError::InputNameCollision {
+                        collision,
+                        span: None,
+                    }
+                })?;
+                if self.env.contains_key(decl.name.as_str()) {
+                    return Err(ProveIrError::DuplicateInput {
+                        name: decl.name.clone(),
+                        span: None,
+                    });
+                }
                 let v = self.emit_input(&decl.name, visibility, ir_type);
                 self.env
                     .insert(Cow::Owned(decl.name.clone()), InstEnvValue::Scalar(v));

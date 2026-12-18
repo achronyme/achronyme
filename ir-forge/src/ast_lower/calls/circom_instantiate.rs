@@ -112,7 +112,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         // wire them individually.
         let input_layouts = callable
             .library
-            .resolve_input_layout(&callable.template_name, &template_const_args)
+            .resolve_input_layout(&callable.template_name, &template_const_args, F::PRIME_ID)
             .ok_or_else(|| ProveIrError::CircomDispatch {
                 kind: CircomDispatchErrorKind::LoweringFailed {
                     template: callable.template_name.clone(),
@@ -190,6 +190,7 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 &signal_input_map,
                 &prefix,
                 span,
+                F::PRIME_ID,
             )
             .map_err(|e| {
                 use crate::CircomDispatchError as CircomErr;

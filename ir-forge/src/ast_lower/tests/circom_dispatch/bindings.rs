@@ -124,6 +124,7 @@ impl CircomLibraryHandle for ArrayOutputLibrary {
         &self,
         template_name: &str,
         _template_args: &[FieldConst],
+        _prime_id: memory::field::PrimeId,
     ) -> Option<Vec<crate::CircomInputLayout>> {
         if template_name != self.name {
             return None;
@@ -141,6 +142,7 @@ impl CircomLibraryHandle for ArrayOutputLibrary {
         _signal_inputs: &HashMap<String, CircuitExpr>,
         parent_prefix: &str,
         _span: &Span,
+        _prime_id: memory::field::PrimeId,
     ) -> Result<CircomInstantiation, crate::CircomDispatchError> {
         let total: u64 = self.dims.iter().product();
         let values: Vec<CircuitExpr> = (0..total)

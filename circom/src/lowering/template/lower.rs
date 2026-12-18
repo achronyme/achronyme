@@ -90,13 +90,22 @@ pub(crate) fn lower_template_with_ctx<'a>(
     let precomputed =
         utils::precompute_all(&template.body.stmts, &ctx.param_values, &ctx.functions);
 
-    // 1. Extract signal layout (with pre-computed vars for dimension resolution)
-    let layout = signals::extract_signal_layout_with_captures(
-        template,
-        captures,
-        public_signals,
-        &precomputed.scalars,
-    )?;
+    // 1. Signal shapes, then the layout derived from them. The shapes
+    //    are evaluated by walking the body in order, so a dimension
+    //    sees the value its `var`s hold *at the `signal` statement*
+    //    (`var m = 2; m = m + 1; signal input in[m];` is 3 wide), not
+    //    the initial-value snapshot `precompute_all` takes. Everything
+    //    below — the public interface, `env.arrays`, strides and the
+    //    body's own `SignalDecl` lowering — is sized from these.
+    let shapes = signals::compute_signal_shapes(
+        &template.body.stmts,
+        &template.params,
+        &ctx.param_values,
+        array_captures,
+        &ctx.functions,
+    );
+    let layout =
+        signals::extract_signal_layout_with_captures(template, captures, public_signals, &shapes)?;
 
     // Add pre-computed vars to param_values so they're available during body lowering.
     // Also inject into env.known_constants so that `Expr::Ident` lowering folds
@@ -178,22 +187,24 @@ pub(crate) fn lower_template_with_ctx<'a>(
             .or_insert_with(|| val.clone());
     }
 
-    // Register multi-dimensional signal-array strides so that indexed
-    // accesses like `pubkey[1][idx]` linearise as `row * cols + idx`.
-    // Without this the body lowering falls back to stride 1 and reads
-    // the wrong flat slot for every non-leading dimension. Component
-    // inlining seeds these the same way; the top-level template needs
-    // it too, since its own `signal input m[2][k]` declarations are
-    // only visible here.
-    let stride_map = signals::extract_signal_strides(template, &ctx.param_values);
-    for (name, strides) in stride_map {
-        env.strides.insert(name, strides);
+    // Register signal-array sizes and multi-dimensional strides so
+    // that indexed accesses like `pubkey[1][idx]` linearise as
+    // `row * cols + idx`. A signal whose inner dimensions are not known
+    // in this lowering gets no strides, and any multi-dimensional
+    // access to it is rejected rather than linearised with stride 1.
+    for shape in shapes.decls() {
+        if let Some(total) = shape.total() {
+            env.signal_sizes.insert(shape.name.clone(), total);
+        }
+        if let Some(strides) = shape.strides() {
+            env.strides.insert(shape.name.clone(), strides);
+        }
     }
 
     // Remove reassigned vars from `ctx.param_values` before body lowering so
     // accumulators / mutated vars never read their initial precomputed value
-    // as a compile-time constant after being updated (signal strides above
-    // still see precomputed dims like `nBlocks`).
+    // as a compile-time constant after being updated (signal shapes above
+    // were evaluated against the exact value at each declaration).
     for name in &reassigned {
         if !captures.contains_key(name) {
             ctx.param_values.remove(name);
@@ -202,6 +213,27 @@ pub(crate) fn lower_template_with_ctx<'a>(
 
     // 3. Lower body statements
     let body = lower_stmts(&template.body.stmts, &mut env, ctx)?;
+
+    // Invariant: the body registered every input array with exactly the
+    // size the interface declares. A disagreement would mean the body's
+    // constraints address elements the declared inputs do not have (or
+    // leave declared inputs unconstrained).
+    for input in layout.public_inputs.iter().chain(&layout.witness_inputs) {
+        if let Some(ir_forge::types::ArraySize::Literal(declared)) = &input.array_size {
+            let registered = env.arrays.get(&input.name).copied();
+            if registered != Some(*declared) {
+                return Err(LoweringError::new(
+                    format!(
+                        "internal: input signal array `{}` is declared with {declared} \
+                         element(s) but the template body registered {}",
+                        input.name,
+                        registered.map_or_else(|| "none".to_string(), |n| n.to_string()),
+                    ),
+                    &template.span,
+                ));
+            }
+        }
+    }
 
     // 4. Classify captures.
     // Pass the array-capture param names so they are excluded from the

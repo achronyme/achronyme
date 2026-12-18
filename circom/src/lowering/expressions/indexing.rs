@@ -110,6 +110,22 @@ pub(super) fn lower_multi_index(
         ));
     }
 
+    // A multi-dimensional access is linearised with the strides of the
+    // declared shape. Without them (an inner dimension that is not
+    // known in this lowering) there is no correct flat slot: a missing
+    // stride is never treated as 1, which would alias distinct
+    // elements onto the same wire.
+    if n > 1 && strides_slice.is_none_or(|s| s.len() < n - 1) {
+        return Err(missing_strides_error(base_name, n, indices[0].span()));
+    }
+    let stride_at = |dim: usize| -> usize {
+        if dim < n - 1 {
+            strides_slice.map_or(1, |s| s[dim])
+        } else {
+            1
+        }
+    };
+
     // Try full constant evaluation for direct resolution (using known_constants for loop vars).
     // Skip entirely when the placeholder is in any slot — see comment above.
     if !any_slot_has_placeholder {
@@ -117,20 +133,22 @@ pub(super) fn lower_multi_index(
             .iter()
             .map(|idx| {
                 const_eval_u64(idx)
-                    .map(|v| v as usize)
+                    .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
                     .or_else(|| eval_index_expr(idx, env, ctx))
             })
             .collect();
         if let Some(vals) = const_vals {
-            let mut linear: usize = 0;
-            for (dim, &val) in vals.iter().enumerate() {
-                let stride = if dim < n - 1 {
-                    strides_slice.and_then(|s| s.get(dim)).copied().unwrap_or(1)
-                } else {
-                    1
-                };
-                linear += val * stride;
-            }
+            // Checked: an overflowing index is out of range, never a
+            // wrapped-around slot of the array.
+            let linear = vals
+                .iter()
+                .enumerate()
+                .try_fold(0usize, |acc, (dim, &val)| {
+                    acc.checked_add(val.checked_mul(stride_at(dim))?)
+                });
+            let Some(linear) = linear else {
+                return Err(index_overflow_error(base_name, indices[0].span()));
+            };
             if let Some(elem_name) = env.resolve_array_element(base_name, linear) {
                 return Ok(CircuitExpr::Var(elem_name));
             }
@@ -141,11 +159,7 @@ pub(super) fn lower_multi_index(
     let mut result: Option<CircuitExpr> = None;
     for (dim, idx) in indices.iter().enumerate() {
         let lowered = lower_expr(idx, env, ctx)?;
-        let stride = if dim < n - 1 {
-            strides_slice.and_then(|s| s.get(dim)).copied().unwrap_or(1)
-        } else {
-            1
-        };
+        let stride = stride_at(dim);
 
         let term = if stride == 1 {
             lowered
@@ -315,7 +329,41 @@ pub(super) fn eval_index_expr(
     ctx: &LoweringContext,
 ) -> Option<usize> {
     let fc = super::super::utils::const_eval_ctx(expr, ctx, env)?;
-    Some(fc.to_u64()? as usize)
+    usize::try_from(fc.to_u64()?).ok()
+}
+
+/// The error for an `n`-dimensional access to an array whose strides are
+/// not known.
+pub(in crate::lowering) fn missing_strides_error(
+    base_name: &str,
+    n: usize,
+    span: &diagnostics::Span,
+) -> LoweringError {
+    LoweringError::with_code(
+        format!(
+            "cannot resolve the {n}-dimensional access to `{base_name}`: its inner \
+             dimensions are not compile-time constants here, so the element offset \
+             cannot be computed"
+        ),
+        "E214",
+        span,
+    )
+}
+
+/// The error for a constant multi-dimensional index whose flat offset
+/// (`sum(index_k * stride_k)`) does not fit the address space.
+pub(in crate::lowering) fn index_overflow_error(
+    base_name: &str,
+    span: &diagnostics::Span,
+) -> LoweringError {
+    LoweringError::with_code(
+        format!(
+            "index into `{base_name}` is out of range: its flattened element offset \
+             overflows the addressable size"
+        ),
+        "E214",
+        span,
+    )
 }
 
 /// Derive row-major strides for an `n_dims`-dimensional access against
@@ -383,7 +431,10 @@ pub(in crate::lowering) fn derive_strides_from_kav(
     }
     let mut strides = Vec::with_capacity(n_dims - 1);
     for i in 0..n_dims - 1 {
-        let s: usize = dims[i + 1..].iter().product();
+        // Real, materialised dimensions — but never multiply unchecked.
+        let s = dims[i + 1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
         strides.push(s);
     }
     Some(strides)

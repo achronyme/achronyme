@@ -34,7 +34,7 @@ pub use error::LibraryError;
 pub use instantiate::{
     instantiate_template_into, InstantiationError, TemplateInstantiation, TemplateOutput,
 };
-pub use metadata::{extract_template_metadata, resolve_entry};
+pub use metadata::{extract_template_metadata, resolve_entry, resolve_entry_in_field};
 pub use types::{CircomLibrary, CircomTemplateEntry, DimensionExpr, SignalSig};
 pub use witness_eval::{evaluate_template_witness, TemplateOutputValue, WitnessEvalError};
 

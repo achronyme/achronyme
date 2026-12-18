@@ -326,7 +326,7 @@ fn insert_written_bases(target: &Expr, acc: &mut HashSet<String>) {
 /// Every `var` name the body can rebind: `=`, compound assign,
 /// `++` / `--`, tuple destructuring — at any depth, including nested
 /// loop headers. Signal writes are not included.
-pub(in crate::lowering::statements) fn body_written_var_names(stmts: &[Stmt]) -> HashSet<String> {
+pub(in crate::lowering) fn body_written_var_names(stmts: &[Stmt]) -> HashSet<String> {
     let mut written = HashSet::new();
     for s in stmts {
         collect_written_names(s, &mut written);
@@ -739,7 +739,7 @@ fn stmt_branches_on(stmt: &Stmt, names: &HashSet<String>) -> bool {
 
 /// Every name the body declares with `var` (at any depth, including a
 /// nested `for (var j = …)` header).
-pub(in crate::lowering::statements) fn body_declared_var_names(stmts: &[Stmt]) -> HashSet<String> {
+pub(in crate::lowering) fn body_declared_var_names(stmts: &[Stmt]) -> HashSet<String> {
     fn all(stmts: &[Stmt], acc: &mut HashSet<String>) {
         for s in stmts {
             walk(s, acc);

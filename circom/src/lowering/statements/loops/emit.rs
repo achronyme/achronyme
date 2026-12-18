@@ -25,6 +25,9 @@ pub(super) fn resolve_bound_to_u64(
                 )
             }),
         LoopBound::Expr(expr) => crate::lowering::utils::const_eval_ctx(expr, ctx, env)
+            // A function call is an ordinary way to spell a constant
+            // bound (`i < nbits(n)`).
+            .or_else(|| crate::lowering::utils::const_eval_ctx_with_functions(expr, ctx, env))
             .and_then(|fc| fc.to_u64())
             .ok_or_else(|| {
                 LoweringError::new(
@@ -83,11 +86,20 @@ pub(super) fn emit_for_node<'a>(
             end_capture: name,
         },
         LoopBound::Expr(ast_expr) => {
-            // Try to resolve the expression to a constant using known param values
-            // (e.g., `nb` from `var nb = nbits(n)` where n is known)
-            if let Some(end) =
-                crate::lowering::utils::const_eval_with_params(&ast_expr, &ctx.param_values)
-                    .and_then(|fc| fc.to_u64())
+            // Try to resolve the expression to a constant against the
+            // live compile-time state — `ctx.param_values`,
+            // `env.known_constants` and `env.bound_const_vars`, exactly
+            // what `resolve_bound_to_u64` consults (e.g. `nb` from
+            // `var nb = nbits(n)` where n is known). A bound `var` that
+            // is reassigned somewhere after the loop lives only in
+            // `bound_const_vars`; folding against `param_values` alone
+            // left the range as `WithExpr(Var("n"))`, which the witness
+            // evaluator cannot resolve.
+            if let Some(end) = crate::lowering::utils::const_eval_ctx(&ast_expr, ctx, env)
+                .or_else(|| {
+                    crate::lowering::utils::const_eval_ctx_with_functions(&ast_expr, ctx, env)
+                })
+                .and_then(|fc| fc.to_u64())
             {
                 ForRange::Literal { start, end }
             } else {

@@ -43,26 +43,11 @@ impl BigVal {
         }
     }
 
-    /// True iff this value, interpreted as a BN254 field element,
-    /// lies in the "negative" half: `(p/2, p)`. Assumes the value
-    /// is already canonicalized to `[0, p)`.
+    /// True iff this value, interpreted as an element of the active
+    /// field (`const_fold::active_prime()`), lies in the "negative"
+    /// half: `(p/2, p)`. Assumes the value is already canonicalized to
+    /// `[0, p)`.
     pub fn is_field_negative(self) -> bool {
-        self.cmp_unsigned(Self::bn254_half_order()) == Ordering::Greater
-    }
-
-    /// `(p-1)/2` for the BN254 scalar field, cached after first use.
-    /// Values strictly greater than this half are treated as
-    /// negative under circom's `var` comparison semantics.
-    fn bn254_half_order() -> Self {
-        use memory::FieldBackend;
-        use std::sync::OnceLock;
-        static HALF: OnceLock<BigVal> = OnceLock::new();
-        *HALF.get_or_init(|| {
-            let mod_bytes = memory::Bn254Fr::modulus_le_bytes();
-            let fc = ir_forge::types::FieldConst::from_le_bytes(mod_bytes);
-            let p = Self::from_field_const(fc);
-            let p_minus_one = p.sub(Self::ONE);
-            p_minus_one.shr(1)
-        })
+        self.cmp_unsigned(Self::active_half_order()) == Ordering::Greater
     }
 }

@@ -44,7 +44,14 @@ pub(super) fn lower_if_else<'a>(
 ) -> Result<(), LoweringError> {
     // Try compile-time branch selection: if the condition resolves
     // to a known constant, only lower the taken branch.
-    if let Some(cond_val) = super::super::utils::const_eval_ctx(condition, ctx, env) {
+    //
+    // Evaluated with user functions and known compile-time arrays, like
+    // the signal-shape walk (`signals::shapes`): `if (is_wide(n)) { m =
+    // 3; }` or `if (tbl[0]) { m = 3; }` are compile-time branches
+    // there, and must be here too — taking them as runtime `If`s would
+    // evict `m` and disagree with the shape `signal input in[m]` was
+    // sized with. Anything touching a signal still evaluates to `None`.
+    if let Some(cond_val) = super::super::utils::const_eval_ctx_full(condition, ctx, env) {
         if !cond_val.is_zero() {
             for stmt in &then_body.stmts {
                 lower_stmt(stmt, env, nodes, ctx, pending)?;
@@ -138,6 +145,11 @@ pub(super) fn lower_if_else<'a>(
             env.bound_const_vars.remove(name);
             env.known_array_values.remove(name);
         }
+        // The flattened namespace is not branch-local either: both
+        // bodies land in the template's one flat scope, so a `var a_1`
+        // or `signal a_1` declared in a branch must still be seen by a
+        // later `signal input a[2]` (and vice versa).
+        env.merge_branch_flat_names([&then_env, &else_env], span)?;
         nodes.push(CircuitNode::If {
             cond,
             then_body: then_nodes,

@@ -249,6 +249,21 @@ pub fn try_eval_stmt_in_place(
     Some(())
 }
 
+/// Evaluate a single statement in-place against persistent scalar
+/// **and** array state. Returns `None` when the statement cannot be
+/// fully evaluated at compile time; for a compound statement the two
+/// maps may then hold a partial update, so the caller must discard
+/// every name the statement can write.
+pub fn try_eval_stmt_with_arrays(
+    stmt: &Stmt,
+    vars: &mut HashMap<String, BigVal>,
+    arrays: &mut HashMap<String, EvalValue>,
+    functions: &HashMap<&str, &FunctionDef>,
+) -> Option<()> {
+    super::eval::eval_stmt(stmt, vars, arrays, functions, 0)?;
+    Some(())
+}
+
 /// Evaluate an expression to a BigVal value.
 pub fn try_eval_expr(
     expr: &Expr,
