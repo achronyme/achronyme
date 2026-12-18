@@ -50,6 +50,13 @@ pub struct ResolvedProgram {
     pub annotations: HashMap<AnnotationKey, SymbolId>,
     /// Statically known targets for calls through a dynamic fn-valued local.
     pub call_targets: HashMap<AnnotationKey, Vec<SymbolId>>,
+    /// Calls whose callee resolves to a block-local `Stmt::FnDecl`.
+    /// Maps `(module, call_expr_id)` to the local function's index in
+    /// [`Self::local_fn_names`].
+    pub local_fn_calls: HashMap<AnnotationKey, usize>,
+    /// Names of block-local `Stmt::FnDecl`s in the exact pre-order walk
+    /// produced by [`annotate_program`].
+    pub local_fn_names: Vec<String>,
     /// Calls syntactically rooted at a selective or namespace `.circom`
     /// import. Circom libraries are intentionally outside ModuleGraph, so
     /// this side table preserves their compile-time effect classification.
@@ -136,6 +143,8 @@ pub fn annotate_program(graph: &ModuleGraph, table: &SymbolTable) -> ResolvedPro
             prefix,
             annotations: &mut out.annotations,
             call_targets: &mut out.call_targets,
+            local_fn_calls: &mut out.local_fn_calls,
+            local_fn_names: &mut out.local_fn_names,
             circom_calls: &mut out.circom_calls,
             diagnostics: &mut out.diagnostics,
             circom_namespaces: &circom_namespaces,

@@ -43,6 +43,10 @@ pub(super) enum LocalKind {
     /// on `m` inside a prove block emits
     /// [`UnsupportedShape::RuntimeMapAccess`].
     RuntimeMap,
+    /// Block-local `fn name(...) { ... }` declaration (nested inside a
+    /// `prove {}`, `circuit {}`, or enclosing `fn` body). The payload is
+    /// the local function's index in `ResolvedProgram::local_fn_names`.
+    LocalFn(usize),
 }
 
 /// Per-module walker state. Holds read-only refs to the graph/table/
@@ -59,6 +63,10 @@ pub(super) struct AnnotateCtx<'a> {
     pub(super) annotations: &'a mut HashMap<AnnotationKey, SymbolId>,
     /// Statically known target sets for dynamic call expressions.
     pub(super) call_targets: &'a mut HashMap<AnnotationKey, Vec<SymbolId>>,
+    /// Call expressions targeting a block-local `Stmt::FnDecl`.
+    pub(super) local_fn_calls: &'a mut HashMap<AnnotationKey, usize>,
+    /// Names of block-local `Stmt::FnDecl`s in pre-order declaration index.
+    pub(super) local_fn_names: &'a mut Vec<String>,
     pub(super) circom_calls: &'a mut HashSet<AnnotationKey>,
     /// Accumulated diagnostics. The walker currently only pushes
     /// [`ResolveError::ProveBlockUnsupportedShape`] variants; future

@@ -138,8 +138,15 @@ impl VM {
                 .get_map(map_handle)
                 .ok_or(RuntimeError::stale_heap("Map", "prove capture"))?;
 
+            // Process entries in deterministic key order and reject any
+            // collision between a list's expanded element key `{key}_{i}`
+            // and another scalar/expanded key instead of letting HashMap
+            // iteration order silently pick a winner.
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+
             let mut field_map = HashMap::new();
-            for (key, val) in map.iter() {
+            for (key, val) in entries {
                 if val.is_list() {
                     // Expand list elements into individual scalar captures:
                     // "path" → [a, b] becomes "path_0" → a, "path_1" → b
@@ -163,7 +170,14 @@ impl VM {
                                 "prove: element `{key}[{i}]` is not a numeric/field type"
                             ))
                         })?;
-                        field_map.insert(format!("{key}_{i}"), fe);
+                        let elem_key = format!("{key}_{i}");
+                        if field_map.insert(elem_key.clone(), fe).is_some() {
+                            return Err(RuntimeError::prove_block_failed(
+                                ProveError::IrLowering(format!(
+                                    "capture name collision: `{elem_key}` collides with element `{key}[{i}]`"
+                                )),
+                            ));
+                        }
                     }
                 } else {
                     let fe = value_to_field_element(&self.heap, *val).ok_or_else(|| {
@@ -171,7 +185,13 @@ impl VM {
                             "prove: variable `{key}` is not a numeric/field type"
                         ))
                     })?;
-                    field_map.insert(key.clone(), fe);
+                    if field_map.insert(key.clone(), fe).is_some() {
+                        return Err(RuntimeError::prove_block_failed(
+                            ProveError::IrLowering(format!(
+                                "capture name collision: scalar `{key}` collides with an expanded array element"
+                            )),
+                        ));
+                    }
                 }
             }
             field_map

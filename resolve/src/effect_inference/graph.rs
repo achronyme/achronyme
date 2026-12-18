@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use achronyme_parser::ast::{Block, ElseBranch, Expr, ForIterable, Stmt};
 
-use super::{EffectCause, EffectInferenceResult};
+use super::{EffectCause, EffectInferenceResult, LocalEffectCause};
 use crate::annotate::ResolvedProgram;
 use crate::module_graph::{ModuleGraph, ModuleId};
 use crate::symbol::{CallableKind, SymbolId};
@@ -11,6 +11,7 @@ use crate::{EffectSet, SymbolTable};
 #[derive(Clone, Debug, Default)]
 pub(super) struct CallTargets {
     pub(super) symbols: Vec<SymbolId>,
+    pub(super) local_fns: Vec<usize>,
     pub(super) unknown: bool,
     pub(super) intrinsic: EffectSet,
 }
@@ -61,6 +62,19 @@ pub(super) fn infer(
         function_ids.push(symbol);
     }
 
+    let local_bodies = crate::annotate::collect_local_fn_bodies(graph);
+    debug_assert_eq!(
+        local_bodies.len(),
+        resolved.local_fn_names.len(),
+        "local fn body walk diverged from annotate_program"
+    );
+    let mut local_infos: Vec<FunctionInfo> = Vec::with_capacity(local_bodies.len());
+    for (module, _name, body) in &local_bodies {
+        let mut info = FunctionInfo::default();
+        collect_block(&mut info, body, *module, resolved);
+        local_infos.push(info);
+    }
+
     let mut result = EffectInferenceResult::default();
     for symbol in &function_ids {
         let info = &infos[symbol];
@@ -71,6 +85,21 @@ pub(super) fn infer(
                 via: None,
                 label: label.clone(),
             });
+        }
+    }
+    for (local_id, info) in local_infos.iter().enumerate() {
+        result.local_functions.insert(local_id, info.direct_effects);
+        for (effects, label) in &info.direct_causes {
+            result
+                .local_causes
+                .entry(local_id)
+                .or_default()
+                .push(LocalEffectCause {
+                    effects: *effects,
+                    via_symbol: None,
+                    via_local: None,
+                    label: label.clone(),
+                });
         }
     }
 
@@ -128,9 +157,111 @@ pub(super) fn infer(
                         &label,
                     );
                 }
+                for &local_target in &call.local_fns {
+                    let target_effects = result
+                        .local_functions
+                        .get(&local_target)
+                        .copied()
+                        .unwrap_or_default();
+                    let label = resolved
+                        .local_fn_names
+                        .get(local_target)
+                        .map(|n| format!("local fn `{n}`"))
+                        .unwrap_or_else(|| format!("local fn #{local_target}"));
+                    add_cause(
+                        &mut result,
+                        *symbol,
+                        &mut current,
+                        target_effects,
+                        None,
+                        &label,
+                    );
+                }
             }
             if current != result.functions[symbol] {
                 result.functions.insert(*symbol, current);
+                changed = true;
+            }
+        }
+        for (local_id, info) in local_infos.iter().enumerate() {
+            let mut current = result.local_functions[&local_id];
+            for call in &info.calls {
+                if !call.intrinsic.is_empty() {
+                    add_local_cause(
+                        &mut result,
+                        local_id,
+                        &mut current,
+                        call.intrinsic,
+                        None,
+                        None,
+                        "circom template call",
+                    );
+                }
+                if call.unknown {
+                    add_local_cause(
+                        &mut result,
+                        local_id,
+                        &mut current,
+                        EffectSet::UNKNOWN_HOST,
+                        None,
+                        None,
+                        "unresolved dynamic call",
+                    );
+                }
+                for target in &call.symbols {
+                    let resolved_target = table.resolve_alias(*target).unwrap_or(*target);
+                    let target_effects =
+                        effects_for_symbol(table, &result.functions, resolved_target);
+                    let (via, label) = match table.try_get(resolved_target) {
+                        Some(CallableKind::UserFn { qualified_name, .. }) => {
+                            (Some(resolved_target), qualified_name.clone())
+                        }
+                        Some(CallableKind::Builtin { entry_index }) => {
+                            let name = table
+                                .builtin_registry()
+                                .get(*entry_index)
+                                .map_or("unknown builtin", |entry| entry.name);
+                            (None, format!("builtin `{name}`"))
+                        }
+                        Some(CallableKind::CircomTemplate { template_name, .. }) => {
+                            (None, format!("circuit `{template_name}`"))
+                        }
+                        _ => (None, format!("symbol {resolved_target}")),
+                    };
+                    add_local_cause(
+                        &mut result,
+                        local_id,
+                        &mut current,
+                        target_effects,
+                        via,
+                        None,
+                        &label,
+                    );
+                }
+                for &local_target in &call.local_fns {
+                    let target_effects = result
+                        .local_functions
+                        .get(&local_target)
+                        .copied()
+                        .unwrap_or_default();
+                    let label = resolved
+                        .local_fn_names
+                        .get(local_target)
+                        .map(|n| format!("local fn `{n}`"))
+                        .unwrap_or_else(|| format!("local fn #{local_target}"));
+                    add_local_cause(
+                        &mut result,
+                        local_id,
+                        &mut current,
+                        target_effects,
+                        None,
+                        Some(local_target),
+                        &label,
+                    );
+                }
+            }
+            if current != result.local_functions[&local_id] {
+                result.local_functions.insert(local_id, current);
                 changed = true;
             }
         }
@@ -141,6 +272,32 @@ pub(super) fn infer(
 
     super::expressions::collect(table, graph, resolved, &mut result);
     result
+}
+
+fn add_local_cause(
+    result: &mut EffectInferenceResult,
+    local_id: usize,
+    current: &mut EffectSet,
+    effects: EffectSet,
+    via_symbol: Option<SymbolId>,
+    via_local: Option<usize>,
+    label: &str,
+) {
+    let added = effects.difference(*current);
+    if added.is_empty() {
+        return;
+    }
+    *current |= added;
+    result
+        .local_causes
+        .entry(local_id)
+        .or_default()
+        .push(LocalEffectCause {
+            effects: added,
+            via_symbol,
+            via_local,
+            label: label.to_string(),
+        });
 }
 
 fn add_cause(
@@ -309,13 +466,23 @@ pub(super) fn call_targets(
     if resolved.circom_calls.contains(&(module, call_id)) {
         return CallTargets {
             symbols: Vec::new(),
+            local_fns: Vec::new(),
             unknown: false,
             intrinsic: EffectSet::CIRCUIT,
+        };
+    }
+    if let Some(&local_id) = resolved.local_fn_calls.get(&(module, call_id)) {
+        return CallTargets {
+            symbols: Vec::new(),
+            local_fns: vec![local_id],
+            unknown: false,
+            intrinsic: EffectSet::empty(),
         };
     }
     if let Some(targets) = resolved.call_targets.get(&(module, call_id)) {
         return CallTargets {
             symbols: targets.clone(),
+            local_fns: Vec::new(),
             unknown: false,
             intrinsic: EffectSet::empty(),
         };
@@ -323,12 +490,14 @@ pub(super) fn call_targets(
     if let Some(symbol) = resolved.annotations.get(&(module, callee.id())) {
         return CallTargets {
             symbols: vec![*symbol],
+            local_fns: Vec::new(),
             unknown: false,
             intrinsic: EffectSet::empty(),
         };
     }
     CallTargets {
         symbols: Vec::new(),
+        local_fns: Vec::new(),
         unknown: matches!(callee, Expr::Ident { .. } | Expr::FnExpr { .. }),
         intrinsic: EffectSet::empty(),
     }
@@ -382,4 +551,41 @@ pub(super) fn chain(
         }
     }
     chain
+}
+
+pub(super) fn local_chain(
+    result: &EffectInferenceResult,
+    table: &SymbolTable,
+    resolved: &ResolvedProgram,
+    local_id: usize,
+    effect: EffectSet,
+) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut current = local_id;
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(current) {
+        let name = resolved
+            .local_fn_names
+            .get(current)
+            .map(|n| format!("local fn `{n}`"))
+            .unwrap_or_else(|| format!("local fn #{current}"));
+        path.push(name);
+        let Some(cause) = result
+            .local_causes
+            .get(&current)
+            .and_then(|causes| causes.iter().find(|c| c.effects.intersects(effect)))
+        else {
+            break;
+        };
+        if let Some(sym) = cause.via_symbol {
+            path.extend(chain(result, table, sym, effect));
+            break;
+        } else if let Some(next_local) = cause.via_local {
+            current = next_local;
+        } else {
+            path.push(cause.label.clone());
+            break;
+        }
+    }
+    path
 }

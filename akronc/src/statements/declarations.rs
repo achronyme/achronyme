@@ -80,6 +80,7 @@ impl DeclarationCompiler for Compiler {
                     type_ann: effective_ann,
                     is_mutable: false,
                     param_names: None,
+                    circuit_ir_handle: None,
                 },
             );
             self.emit_abx(OpCode::DefGlobalLet, reg, idx)?;
@@ -134,6 +135,7 @@ impl DeclarationCompiler for Compiler {
                     type_ann: type_ann.cloned(),
                     is_mutable: true,
                     param_names: None,
+                    circuit_ir_handle: None,
                 },
             );
             self.emit_abx(OpCode::DefGlobalVar, reg, idx)?;

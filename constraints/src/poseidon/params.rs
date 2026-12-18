@@ -143,10 +143,11 @@ impl PoseidonParams<memory::Bn254Fr> {
 
     /// Paper-compliant BN254 parameters: t=3, R_f=8, R_p=57, α=5
     ///
-    /// Round constants generated via Grain LFSR. MDS via Cauchy construction.
-    ///
-    /// **WARNING**: These constants do NOT match circomlibjs. Use
-    /// [`Self::bn254_t3`] for production circuits.
+    /// Round constants match the reference Grain LFSR encoding (identical to
+    /// `CIRCOMLIB_RC` in [`Self::bn254_t3`]). The MDS matrix uses the fixed
+    /// Cauchy construction `1/(i + j + t)` rather than circomlibjs's Grain-
+    /// sampled MDS, so full hashes differ from [`Self::bn254_t3`]. Use
+    /// [`Self::bn254_t3`] for circomlibjs-compatible BN254 circuits.
     pub fn bn254_t3_lfsr() -> Self {
         Self::from_lfsr(3, 8, 57, 5, 254)
     }
@@ -159,8 +160,11 @@ impl PoseidonParams<memory::Bn254Fr> {
 impl PoseidonParams<Bls12_381Fr> {
     /// BLS12-381 parameters: t=3, R_f=8, R_p=57, α=5
     ///
-    /// LFSR-generated (paper-compliant). For ecosystem interoperability with
-    /// filecoin/neptune, use hardcoded constants from that library instead.
+    /// Round constants generated via the reference Grain LFSR encoding
+    /// (`sbox = x^alpha`, 255-bit exact big-endian packing); MDS uses the
+    /// fixed Cauchy construction `1/(i + j + t)`. For interoperability with
+    /// filecoin/neptune, supply that library's explicit parameters via
+    /// [`Self::new`].
     pub fn bls12_381_t3() -> Self {
         Self::from_lfsr(3, 8, 57, 5, 255)
     }
@@ -176,7 +180,9 @@ impl PoseidonParams<GoldilocksFr> {
     /// α=7 because gcd(5, p-1) ≠ 1 for the Goldilocks prime (5 divides p-1),
     /// making x^5 non-invertible. α=7 is invertible since gcd(7, p-1) = 1.
     ///
-    /// LFSR-generated (paper-compliant). r_p=22 follows Plonky2 convention.
+    /// Round constants generated via the reference Grain LFSR encoding
+    /// (`sbox = x^alpha`, 64-bit exact packing); MDS uses the fixed Cauchy
+    /// construction `1/(i + j + t)`. r_p=22 follows the Plonky2 convention.
     pub fn goldilocks_t3() -> Self {
         Self::from_lfsr(3, 8, 22, 7, 64)
     }

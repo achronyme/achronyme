@@ -93,24 +93,41 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                     array_size: Some(ArraySize::Literal(size)),
                     ir_type,
                 });
-                // Explicit public/witness inputs override any outer-scope
-                // capture sharing the same ABI name (see note above):
-                // `claim_input_name` clears `capture_elements` too, so
-                // array element readers don't still resolve them as
-                // `Capture`.
-                self.claim_input_name(&decl.name);
-                let elem_names = self.declare_array(&decl.name, &decl.name, size);
+                // Explicit public/witness array inputs override any outer-scope
+                // array capture sharing the same ABI name: clear the array's
+                // elements from `capture_elements` so readers don't still
+                // resolve them as `Capture`.
+                self.overridden_outer_arrays.insert(decl.name.clone());
+                self.claim_input_name(&decl.name, true);
+                let elem_names: Vec<String> =
+                    (0..size).map(|i| format!("{}_{i}", decl.name)).collect();
                 for ename in &elem_names {
-                    self.claim_input_name(ename);
+                    self.claim_input_name(ename, true);
                     self.set_var_type(ename, tracked_type);
+                    // Preserve any outer scalar capture `arr_0` in `self.env`
+                    // instead of silently overwriting it with `Scalar("arr_0")`:
+                    // `arr[0]` still resolves through `resolve_array_element` to
+                    // `Var("arr_0")` (since `claim_input_name` cleared it from
+                    // `capture_elements`), while a direct read of bare `arr_0`
+                    // hits `CompEnvValue::Capture("arr_0")` and is caught by the
+                    // flat-name collision check instead of aliasing `arr[0]`.
+                    if !matches!(self.env.get(ename), Some(CompEnvValue::Capture(_))) {
+                        self.declare(ename, CompEnvValue::Scalar(ename.clone()));
+                    }
                 }
+                self.declare(&decl.name, CompEnvValue::Array(elem_names));
             } else {
                 inputs.push(ProveInputDecl {
                     name: decl.name.clone(),
                     array_size: None,
                     ir_type,
                 });
-                self.claim_input_name(&decl.name);
+                // A scalar input like `public arr_0` must NOT silently strip
+                // `arr_0` from `capture_elements`: if an outer array `arr` is
+                // also captured in this block, `arr[0]` must still record the
+                // array capture so the flat-name collision check rejects the
+                // ambiguous block instead of aliasing `arr[0]` to `arr_0`.
+                self.claim_input_name(&decl.name, false);
                 self.set_var_type(&decl.name, tracked_type);
                 self.declare(&decl.name, CompEnvValue::Scalar(decl.name.clone()));
             }
@@ -121,11 +138,10 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     /// Take `name` for an input: the instantiator binds inputs by their
     /// own name, whatever was emitted under it before. Reserving it
     /// also stops a later rolled `for` loop from reusing it for its
-    /// variable (see `rolled_loop_var_name`), and the name no longer
-    /// reads as an outer-scope capture.
-    fn claim_input_name(&mut self, name: &str) {
+    /// variable (see `rolled_loop_var_name`).
+    fn claim_input_name(&mut self, name: &str, clear_array_capture_elem: bool) {
         self.reserve_name(name);
-        if self.capture_elements.contains(name) {
+        if clear_array_capture_elem && self.capture_elements.contains(name) {
             std::sync::Arc::make_mut(&mut self.capture_elements).remove(name);
         }
     }

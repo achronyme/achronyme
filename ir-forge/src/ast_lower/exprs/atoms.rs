@@ -83,8 +83,17 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 span: to_span(span),
             }),
             Some(CompEnvValue::Capture(cap_name)) => {
+                let cap_name = cap_name.clone();
                 self.captured_names.insert(cap_name.clone());
-                Ok(CircuitExpr::Capture(cap_name.clone()))
+                self.captured_scalar_names.insert(cap_name.clone());
+                Ok(CircuitExpr::Capture(cap_name))
+            }
+            Some(CompEnvValue::ArrayElemCapture { elem, array }) => {
+                let elem = elem.clone();
+                let array = array.clone();
+                self.captured_names.insert(elem.clone());
+                self.used_outer_arrays.insert(array);
+                Ok(CircuitExpr::Capture(elem))
             }
             None => Err(ProveIrError::UndeclaredVariable {
                 name: name.into(),

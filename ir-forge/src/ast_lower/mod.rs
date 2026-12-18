@@ -66,8 +66,10 @@ enum CompEnvValue {
     Scalar(String),
     /// A local array variable.
     Array(Vec<String>),
-    /// A captured value from the outer scope.
+    /// A captured scalar value from the outer scope.
     Capture(String),
+    /// A captured element of an outer-scope array (e.g. `for x in arr`).
+    ArrayElemCapture { elem: String, array: String },
 }
 
 /// Type information for a variable in the outer (VM) scope.
@@ -306,13 +308,26 @@ pub struct ProveIrCompiler<F: FieldBackend = Bn254Fr> {
     result_type_override: Option<Option<ir_core::IrType>>,
     /// Tracks which names are captured from the outer scope.
     captured_names: HashSet<String>,
-    /// All outer-scope capture names (scalars and expanded array elements)
-    /// registered at compile start. Consulted when resolving internal array
-    /// element names so a user scalar like `let arr_0 = 999` shadowing
-    /// `self.env["arr_0"]` cannot corrupt an array value or hide its capture.
+    /// Tracks outer-scope scalar captures read directly by identifier
+    /// (distinct from array element captures `arr[i]` / `for x in arr`).
+    captured_scalar_names: HashSet<String>,
+    /// Outer-scope array names whose elements were actually captured
+    /// during lowering.
+    used_outer_arrays: HashSet<String>,
+    /// Outer-scope array names explicitly overridden by `public arr[N]`
+    /// or `witness arr[N]` inside the block.
+    overridden_outer_arrays: HashSet<String>,
+    /// Maps each outer-scope array element name (`"arr_0"`) to its owning
+    /// outer-scope array name (`"arr"`). Shared via `Arc` for cheap rolled
+    /// attempt snapshots.
+    outer_array_elem_owner: std::sync::Arc<HashMap<String, String>>,
+    /// All outer-scope captured array element names registered at compile
+    /// start. Consulted when resolving internal array element names so a
+    /// user scalar like `let arr_0 = 999` shadowing `self.env["arr_0"]`
+    /// cannot corrupt an array value or hide its capture.
     ///
     /// Shared so a rolled `for` attempt can snapshot it for free; only
-    /// an input declaration ever changes it after setup.
+    /// an array input declaration ever changes it after setup.
     capture_elements: std::sync::Arc<HashSet<String>>,
     /// Number of `arr[i] = v` assignments lowered so far whose index is
     /// not a constant at lower time (see

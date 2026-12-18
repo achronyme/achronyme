@@ -189,6 +189,14 @@ impl<F: FieldBackend> PlonkishCompiler<F> {
         operand: CellRef,
         bits: u32,
     ) -> Result<(), PlonkishError> {
+        if bits > Self::MAX_RANGE_TABLE_BITS {
+            // Tables of size 2^bits are impractical past 16 bits; fall back to
+            // bit-decomposition (already formally verified in
+            // `formal/Achronyme/Gadgets/Plonkish.lean`), which enforces
+            // `bits <= modulus_bit_size - 1`.
+            return self.enforce_n_range(operand, bits);
+        }
+
         self.ensure_range_table(bits)?;
 
         let row = self.alloc_row();

@@ -239,6 +239,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
             for elem in elems {
                 if self.capture_elements.contains(elem) {
                     self.captured_names.insert(elem.clone());
+                    if let Some(owner) = self.outer_array_elem_owner.get(elem) {
+                        self.used_outer_arrays.insert(owner.clone());
+                    }
                 }
             }
         }

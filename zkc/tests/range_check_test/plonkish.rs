@@ -161,15 +161,102 @@ fn test_plonkish_range_check_0bit_invalid() {
 }
 
 #[test]
-fn test_plonkish_range_check_253bit_rejected() {
-    // Plonkish uses lookup tables: bits=253 exceeds the max table size (2^16).
-    // The compiler must reject this with an error, not panic.
+fn test_plonkish_range_check_wide_bits_fallback() {
+    // Bit widths > 16 fall back from lookup tables to bit-decomposition
+    // (`enforce_n_range`), matching R1CS up to the field safe ceiling (253).
+    for (bits, valid_max, overflow) in [
+        (
+            17u32,
+            FieldElement::<Bn254Fr>::from_u64((1u64 << 17) - 1),
+            FieldElement::<Bn254Fr>::from_u64(1u64 << 17),
+        ),
+        (
+            32u32,
+            FieldElement::<Bn254Fr>::from_u64(u32::MAX as u64),
+            FieldElement::<Bn254Fr>::from_u64(1u64 << 32),
+        ),
+        (
+            64u32,
+            FieldElement::<Bn254Fr>::from_u64(u64::MAX),
+            FieldElement::<Bn254Fr>::from_u64(1u64 << 32).mul(&FieldElement::from_u64(1u64 << 32)),
+        ),
+    ] {
+        let src = format!("range_check(x, {bits})");
+        let program = lower_circuit::<Bn254Fr>(&src, &[], &["x"]).unwrap();
+
+        let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
+        compiler.compile_ir(&program).unwrap();
+        assert!(
+            compiler.system.lookup_tables.is_empty(),
+            "{bits}-bit range check must use bit-decomposition, not a 2^{bits} lookup table"
+        );
+
+        let mut inputs = HashMap::new();
+        inputs.insert("x".to_string(), valid_max);
+        let wg = PlonkishWitnessGenerator::from_compiler(&compiler);
+        wg.generate(&inputs, &mut compiler.system.assignments)
+            .unwrap();
+        compiler
+            .system
+            .verify()
+            .unwrap_or_else(|e| panic!("{bits}-bit max should verify: {e:?}"));
+
+        let mut bad_compiler = PlonkishCompiler::<Bn254Fr>::new();
+        bad_compiler.compile_ir(&program).unwrap();
+        let mut bad_inputs = HashMap::new();
+        bad_inputs.insert("x".to_string(), overflow);
+        let bad_wg = PlonkishWitnessGenerator::from_compiler(&bad_compiler);
+        bad_wg
+            .generate(&bad_inputs, &mut bad_compiler.system.assignments)
+            .unwrap();
+        assert!(
+            bad_compiler.system.verify().is_err(),
+            "2^{bits} must be rejected by {bits}-bit Plonkish range check"
+        );
+    }
+
+    // 253-bit check (BN254 safe ceiling: 2^253 < p): valid max passes, 2^253 fails.
     let program = lower_circuit::<Bn254Fr>("range_check(x, 253)", &[], &["x"]).unwrap();
+    let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
+    compiler.compile_ir(&program).unwrap();
+    assert!(compiler.system.lookup_tables.is_empty());
+
+    let two_to_253 = {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 1 << 5; // bit 253 = byte 31, bit 5
+        FieldElement::<Bn254Fr>::from_le_bytes(&bytes).unwrap()
+    };
+    let max_253 = two_to_253.sub(&FieldElement::ONE);
+
+    let mut ok_inputs = HashMap::new();
+    ok_inputs.insert("x".to_string(), max_253);
+    PlonkishWitnessGenerator::from_compiler(&compiler)
+        .generate(&ok_inputs, &mut compiler.system.assignments)
+        .unwrap();
+    compiler.system.verify().unwrap();
+
+    let mut bad_compiler = PlonkishCompiler::<Bn254Fr>::new();
+    bad_compiler.compile_ir(&program).unwrap();
+    let mut bad_inputs = HashMap::new();
+    bad_inputs.insert("x".to_string(), two_to_253);
+    PlonkishWitnessGenerator::from_compiler(&bad_compiler)
+        .generate(&bad_inputs, &mut bad_compiler.system.assignments)
+        .unwrap();
+    assert!(
+        bad_compiler.system.verify().is_err(),
+        "2^253 must be rejected by 253-bit Plonkish range check"
+    );
+}
+
+#[test]
+fn test_plonkish_range_check_254bit_rejected() {
+    // 254 bits overflows BN254's safe ceiling (2^254 > p_BN254).
+    let program = lower_circuit::<Bn254Fr>("range_check(x, 254)", &[], &["x"]).unwrap();
     let mut compiler = PlonkishCompiler::<Bn254Fr>::new();
     let result = compiler.compile_ir(&program);
     assert!(
         result.is_err(),
-        "Plonkish should reject 253-bit range check (table too large)"
+        "Plonkish must reject 254-bit range check on BN254"
     );
 }
 

@@ -53,6 +53,7 @@ mod walker;
 
 pub use program::{annotate_program, AnnotationKey, ResolvedProgram};
 pub use register::{register_all, register_builtins, register_module};
+pub(crate) use walker::collect_local_fn_bodies;
 
 #[cfg(test)]
 mod tests;

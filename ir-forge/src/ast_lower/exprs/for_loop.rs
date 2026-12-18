@@ -32,6 +32,9 @@ struct RolledAttempt {
     dynamic_indexed_assignments: u64,
     /// The outer sets, swapped out for the duration of the attempt.
     captured_names: HashSet<String>,
+    captured_scalar_names: HashSet<String>,
+    used_outer_arrays: HashSet<String>,
+    overridden_outer_arrays: HashSet<String>,
     component_bodies: HashMap<String, Vec<CircuitNode>>,
     capture_elements: Arc<HashSet<String>>,
     /// Lengths to truncate back to.
@@ -88,20 +91,32 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // Dynamic end bound: compile to WithCapture or WithExpr.
                 // Simple capture name → WithCapture; expression → WithExpr.
                 if let Expr::Ident { name, .. } = end.as_ref() {
-                    if matches!(self.env.get(name.as_str()), Some(CompEnvValue::Capture(_))) {
-                        self.captured_names.insert(name.clone());
-                        ForRange::WithCapture {
-                            start: *start,
-                            end_capture: name.clone(),
+                    match self.env.get(name.as_str()).cloned() {
+                        Some(CompEnvValue::Capture(cap_name)) => {
+                            self.captured_names.insert(cap_name.clone());
+                            self.captured_scalar_names.insert(cap_name.clone());
+                            ForRange::WithCapture {
+                                start: *start,
+                                end_capture: cap_name,
+                            }
                         }
-                    } else {
-                        return Err(ProveIrError::UnsupportedOperation {
-                            description: format!(
-                                "dynamic loop bound `{name}` must be a captured variable \
-                                 (from outer scope)"
-                            ),
-                            span: to_span(span),
-                        });
+                        Some(CompEnvValue::ArrayElemCapture { elem, array }) => {
+                            self.captured_names.insert(elem.clone());
+                            self.used_outer_arrays.insert(array);
+                            ForRange::WithCapture {
+                                start: *start,
+                                end_capture: elem,
+                            }
+                        }
+                        _ => {
+                            return Err(ProveIrError::UnsupportedOperation {
+                                description: format!(
+                                    "dynamic loop bound `{name}` must be a captured variable \
+                                     (from outer scope)"
+                                ),
+                                span: to_span(span),
+                            });
+                        }
                     }
                 } else {
                     // Compile the end expression to a CircuitExpr
@@ -245,6 +260,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
         RolledAttempt {
             dynamic_indexed_assignments: self.dynamic_indexed_assignments,
             captured_names: std::mem::take(&mut self.captured_names),
+            captured_scalar_names: std::mem::take(&mut self.captured_scalar_names),
+            used_outer_arrays: std::mem::take(&mut self.used_outer_arrays),
+            overridden_outer_arrays: self.overridden_outer_arrays.clone(),
             capture_elements: self.capture_elements.clone(),
             component_bodies: std::mem::take(&mut self.component_bodies),
             resolver_hits: self.resolver_hits.len(),
@@ -259,6 +277,13 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     fn keep_rolled_attempt(&mut self, attempt: RolledAttempt) {
         let added = std::mem::replace(&mut self.captured_names, attempt.captured_names);
         self.captured_names.extend(added);
+        let added = std::mem::replace(
+            &mut self.captured_scalar_names,
+            attempt.captured_scalar_names,
+        );
+        self.captured_scalar_names.extend(added);
+        let added = std::mem::replace(&mut self.used_outer_arrays, attempt.used_outer_arrays);
+        self.used_outer_arrays.extend(added);
         let added = std::mem::replace(&mut self.component_bodies, attempt.component_bodies);
         self.component_bodies.extend(added);
     }
@@ -271,6 +296,9 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
     fn discard_rolled_attempt(&mut self, attempt: RolledAttempt) {
         self.dynamic_indexed_assignments = attempt.dynamic_indexed_assignments;
         self.captured_names = attempt.captured_names;
+        self.captured_scalar_names = attempt.captured_scalar_names;
+        self.used_outer_arrays = attempt.used_outer_arrays;
+        self.overridden_outer_arrays = attempt.overridden_outer_arrays;
         self.capture_elements = attempt.capture_elements;
         self.component_bodies = attempt.component_bodies;
         self.resolver_hits.truncate(attempt.resolver_hits);
@@ -421,7 +449,13 @@ impl<F: FieldBackend> ProveIrCompiler<F> {
                 // direct alias entry suffices for the body's `Var(var)`
                 // reads.
                 let binding = if this.capture_elements.contains(elem_name) {
-                    CompEnvValue::Capture(elem_name.clone())
+                    match this.outer_array_elem_owner.get(elem_name) {
+                        Some(owner) => CompEnvValue::ArrayElemCapture {
+                            elem: elem_name.clone(),
+                            array: owner.clone(),
+                        },
+                        None => CompEnvValue::Capture(elem_name.clone()),
+                    }
                 } else {
                     CompEnvValue::Scalar(elem_name.clone())
                 };

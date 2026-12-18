@@ -263,3 +263,106 @@ fn resolver_build_uses_external_native_metadata() {
         [ResolveError::RestrictedEffect { effects, .. }] if effects.contains(EffectSet::IO_CLOCK)
     ));
 }
+
+#[test]
+fn pure_local_fn_inside_circuit_and_prove_is_accepted() {
+    let (table, graph, resolved, effects) = analyze(
+        "circuit c(x: Public) {\n\
+             fn sq(a) { a * a }\n\
+             fn quad(a) { sq(sq(a)) }\n\
+             assert_eq(quad(x), 81)\n\
+         }\n\
+         prove(y: Public) {\n\
+             fn inc(v) { v + 1 }\n\
+             assert_eq(inc(y), 4)\n\
+         }",
+    );
+    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
+    assert!(
+        resolved.diagnostics.is_empty(),
+        "{:?}",
+        resolved.diagnostics
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(resolved.local_fn_names, vec!["sq", "quad", "inc"]);
+    assert!(!effects
+        .expressions
+        .values()
+        .any(|e| e.contains(EffectSet::UNKNOWN_HOST)));
+}
+
+#[test]
+fn impure_local_fn_inside_or_outside_prove_is_rejected() {
+    // Impure local fn declared directly inside a circuit body.
+    let (table, graph, resolved, effects) = analyze(
+        "circuit c(x: Public) {\n\
+             fn bad(a) { print(a); a }\n\
+             assert_eq(bad(x), 1)\n\
+         }",
+    );
+    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
+    assert!(
+        diagnostics.iter().any(|d| matches!(
+            d,
+            ResolveError::RestrictedEffect {
+                context: "circuit",
+                effects,
+                ..
+            } if effects.contains(EffectSet::IO_CONSOLE)
+        )),
+        "expected IO_CONSOLE RestrictedEffect in circuit, got: {diagnostics:?}"
+    );
+
+    // Impure local fn declared in enclosing host fn and called inside prove {}.
+    let (table, graph, resolved, effects) = analyze(
+        "fn outer(x) {\n\
+             fn bad(a) { print(a); a }\n\
+             fn wrap(a) { bad(a) }\n\
+             prove(x: Public) { assert_eq(wrap(x), 1) }\n\
+         }",
+    );
+    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
+    assert!(
+        diagnostics.iter().any(|d| matches!(
+            d,
+            ResolveError::RestrictedEffect {
+                context: "prove",
+                effects,
+                ..
+            } if effects.contains(EffectSet::IO_CONSOLE)
+        )),
+        "expected transitive IO_CONSOLE RestrictedEffect from host local fn, got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn pure_local_fn_shadowing_impure_outer_fn_is_accepted_and_dynamic_local_still_rejected() {
+    let (table, graph, resolved, effects) = analyze(
+        "fn helper(a) { print(a); a }\n\
+         circuit c(x: Public) {\n\
+             fn helper(a) { a * a }\n\
+             assert_eq(helper(x), 9)\n\
+         }",
+    );
+    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // Plain local variable called as function must STILL produce UNKNOWN_HOST.
+    let (table, graph, resolved, effects) = analyze(
+        "fn outer(cb) {\n\
+             prove { cb(1) }\n\
+         }",
+    );
+    let diagnostics = validate_effects(&table, &graph, &resolved, &effects);
+    assert!(
+        diagnostics.iter().any(|d| matches!(
+            d,
+            ResolveError::RestrictedEffect {
+                context: "prove",
+                effects,
+                ..
+            } if effects.contains(EffectSet::UNKNOWN_HOST)
+        )),
+        "dynamic local call must remain UNKNOWN_HOST, got: {diagnostics:?}"
+    );
+}

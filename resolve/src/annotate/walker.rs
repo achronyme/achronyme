@@ -39,7 +39,20 @@ pub(super) fn walk_stmt(ctx: &mut AnnotateCtx, stmt: &Stmt) {
             walk_expr(ctx, target);
             walk_expr(ctx, value);
         }
-        Stmt::FnDecl { params, body, .. } => {
+        Stmt::FnDecl {
+            name, params, body, ..
+        } => {
+            // A nested `fn` inside any lexical scope (prove/circuit block,
+            // enclosing fn, plain block, if/for arm) is registered in the
+            // enclosing scope before walking its body so calls to it —
+            // including recursive calls — resolve to `LocalKind::LocalFn`
+            // instead of falling through to `UNKNOWN_HOST` or an outer
+            // shadowed symbol.
+            if !ctx.scope.is_empty() {
+                let local_id = ctx.local_fn_names.len();
+                ctx.local_fn_names.push(name.clone());
+                ctx.add_local(name, LocalKind::LocalFn(local_id));
+            }
             // Params and the body share one scope in Achronyme — a
             // top-level `let` inside the body shadows a param.
             ctx.push_scope();
@@ -276,9 +289,16 @@ pub(super) fn walk_call(
         ctx.circom_calls.insert((ctx.module.id, call_id));
     }
     if let Expr::Ident { name, .. } = callee {
-        if let Some(LocalKind::DynamicFn(targets)) = ctx.lookup_local(name) {
-            ctx.call_targets
-                .insert((ctx.module.id, call_id), targets.clone());
+        match ctx.lookup_local(name) {
+            Some(LocalKind::DynamicFn(targets)) => {
+                ctx.call_targets
+                    .insert((ctx.module.id, call_id), targets.clone());
+            }
+            Some(LocalKind::LocalFn(local_id)) => {
+                ctx.local_fn_calls
+                    .insert((ctx.module.id, call_id), *local_id);
+            }
+            _ => {}
         }
     }
     if ctx.in_prove_depth > 0 {
@@ -352,4 +372,141 @@ fn is_circom_callee(ctx: &AnnotateCtx<'_>, callee: &Expr) -> bool {
         Expr::Call { callee, .. } => is_circom_callee(ctx, callee),
         _ => false,
     }
+}
+
+/// Collect every block-local `Stmt::FnDecl` body in `graph` in the exact
+/// pre-order traversal used by [`walk_stmt`] when assigning
+/// `ResolvedProgram::local_fn_names` indices.
+pub(crate) fn collect_local_fn_bodies(
+    graph: &crate::module_graph::ModuleGraph,
+) -> Vec<(crate::module_graph::ModuleId, &str, &Block)> {
+    fn visit_stmt<'a>(
+        module: crate::module_graph::ModuleId,
+        stmt: &'a Stmt,
+        scope_depth: u32,
+        out: &mut Vec<(crate::module_graph::ModuleId, &'a str, &'a Block)>,
+    ) {
+        match stmt {
+            Stmt::LetDecl { value, .. } | Stmt::MutDecl { value, .. } => {
+                visit_expr(module, value, scope_depth, out);
+            }
+            Stmt::Assignment { target, value, .. } => {
+                visit_expr(module, target, scope_depth, out);
+                visit_expr(module, value, scope_depth, out);
+            }
+            Stmt::FnDecl { name, body, .. } => {
+                if scope_depth > 0 {
+                    out.push((module, name.as_str(), body));
+                }
+                visit_block(module, body, scope_depth + 1, out);
+            }
+            Stmt::CircuitDecl { body, .. } => {
+                visit_block(module, body, scope_depth + 1, out);
+            }
+            Stmt::Print { value, .. } => visit_expr(module, value, scope_depth, out),
+            Stmt::Return { value: Some(v), .. } | Stmt::Expr(v) => {
+                visit_expr(module, v, scope_depth, out);
+            }
+            Stmt::Export { inner, .. } => visit_stmt(module, inner, scope_depth, out),
+            _ => {}
+        }
+    }
+
+    fn visit_block<'a>(
+        module: crate::module_graph::ModuleId,
+        block: &'a Block,
+        scope_depth: u32,
+        out: &mut Vec<(crate::module_graph::ModuleId, &'a str, &'a Block)>,
+    ) {
+        for stmt in &block.stmts {
+            visit_stmt(module, stmt, scope_depth, out);
+        }
+    }
+
+    fn visit_expr<'a>(
+        module: crate::module_graph::ModuleId,
+        expr: &'a Expr,
+        scope_depth: u32,
+        out: &mut Vec<(crate::module_graph::ModuleId, &'a str, &'a Block)>,
+    ) {
+        match expr {
+            Expr::Number { .. }
+            | Expr::FieldLit { .. }
+            | Expr::BigIntLit { .. }
+            | Expr::Bool { .. }
+            | Expr::StringLit { .. }
+            | Expr::Nil { .. }
+            | Expr::Ident { .. }
+            | Expr::StaticAccess { .. }
+            | Expr::Error { .. } => {}
+            Expr::BinOp { lhs, rhs, .. } => {
+                visit_expr(module, lhs, scope_depth, out);
+                visit_expr(module, rhs, scope_depth, out);
+            }
+            Expr::UnaryOp { operand, .. } => visit_expr(module, operand, scope_depth, out),
+            Expr::Call { callee, args, .. } => {
+                visit_expr(module, callee, scope_depth, out);
+                for arg in args {
+                    visit_expr(module, &arg.value, scope_depth, out);
+                }
+            }
+            Expr::Index { object, index, .. } => {
+                visit_expr(module, object, scope_depth, out);
+                visit_expr(module, index, scope_depth, out);
+            }
+            Expr::DotAccess { object, .. } => visit_expr(module, object, scope_depth, out),
+            Expr::If {
+                condition,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                visit_expr(module, condition, scope_depth, out);
+                visit_block(module, then_block, scope_depth + 1, out);
+                match else_branch {
+                    Some(ElseBranch::Block(b)) => visit_block(module, b, scope_depth + 1, out),
+                    Some(ElseBranch::If(e)) => visit_expr(module, e, scope_depth, out),
+                    None => {}
+                }
+            }
+            Expr::For { iterable, body, .. } => {
+                match iterable {
+                    ForIterable::Range { .. } => {}
+                    ForIterable::ExprRange { end, .. } => visit_expr(module, end, scope_depth, out),
+                    ForIterable::Expr(e) => visit_expr(module, e, scope_depth, out),
+                }
+                visit_block(module, body, scope_depth + 1, out);
+            }
+            Expr::While {
+                condition, body, ..
+            } => {
+                visit_expr(module, condition, scope_depth, out);
+                visit_block(module, body, scope_depth + 1, out);
+            }
+            Expr::Forever { body, .. }
+            | Expr::Block { block: body, .. }
+            | Expr::FnExpr { body, .. }
+            | Expr::Prove { body, .. } => {
+                visit_block(module, body, scope_depth + 1, out);
+            }
+            Expr::Array { elements, .. } => {
+                for e in elements {
+                    visit_expr(module, e, scope_depth, out);
+                }
+            }
+            Expr::Map { pairs, .. } => {
+                for (_, v) in pairs {
+                    visit_expr(module, v, scope_depth, out);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for module in graph.iter() {
+        for stmt in &module.program.stmts {
+            visit_stmt(module.id, stmt, 0, &mut out);
+        }
+    }
+    out
 }
